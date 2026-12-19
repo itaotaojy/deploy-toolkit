@@ -1,0 +1,6 @@
+/build/
+/dist/
+*.exe
+*.old
+*.log
+!internal/**/*.go

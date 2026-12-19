@@ -1,0 +1,935 @@
+// Package pipeline 部署流水线：BEFORE → BUILD → ARTIFACT → UPLOAD(并行) → EXEC → HEALTH。
+// 与 Rust 版语义一致：默认强制构建（可跳过）、多机并行（信号量）、失败汇总而非首错即停。
+// 对应 Rust 版 src/pipeline.rs。
+//
+// Java 视角对照：
+//   - context.Context 贯穿整条任务：类似可取消的执行上下文，用户点“停止”时取消子进程/远端命令。
+//   - sync.WaitGroup 接近 Java CountDownLatch：等所有主机 goroutine 完成后再汇总结果。
+//   - 带缓冲 channel struct{}{} 作为信号量，控制同时并行的主机数量（MaxParallel）。
+//   - atomic.Bool 是无锁原子布尔，接近 AtomicBoolean，用于记录“是否全部成功”。
+//   - 每个主机一个 goroutine；主机内部再按产物顺序上传/执行命令。
+package pipeline
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"deploy-toolkit-go/internal/artifact"
+	"deploy-toolkit-go/internal/build"
+	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/hook"
+	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/ssh"
+	"deploy-toolkit-go/internal/ssh/sftp"
+	"deploy-toolkit-go/internal/store"
+)
+
+// Deps 后台共享依赖（store/ssh/事件通道/目录/停止信号/insecure 开关）。
+// 多个流水线任务和后台命令共享同一组依赖，避免每个任务重复持有数据库/连接池。
+type Deps struct {
+	Store    *store.Store        // 持久化层：配置、主机、运行记录、定时任务、设置
+	SSH      *ssh.Pool           // SSH 连接池：复用客户端连接
+	Evt      chan events.UiEvent // 后台 → UI 的事件通道；界面只消费事件，不直接回调后台
+	DataDir  string              // 用户数据目录（~/.deploy-toolkit-rs）
+	RunsDir  string              // 部署运行日志目录 logs/runs
+	Insecure atomic.Bool         // 是否跳过主机密钥校验（设置页开关）
+
+	// mu 保护 stopMap；stopMap 记录 runID 到取消函数的映射。
+	mu      sync.Mutex
+	stopMap map[string]context.CancelFunc
+}
+
+// NewDeps 创建依赖集合。
+func NewDeps(s *store.Store, pool *ssh.Pool, evt chan events.UiEvent, dataDir, runsDir string) *Deps {
+	return &Deps{
+		Store:   s,
+		SSH:     pool,
+		Evt:     evt,
+		DataDir: dataDir,
+		RunsDir: runsDir,
+		stopMap: map[string]context.CancelFunc{},
+	}
+}
+
+// RegisterStop 登记一次运行的停止信号。
+func (d *Deps) RegisterStop(runID string, cancel context.CancelFunc) {
+	d.mu.Lock()
+	d.stopMap[runID] = cancel
+	d.mu.Unlock()
+}
+
+// RemoveStop 移除运行的停止信号。
+func (d *Deps) RemoveStop(runID string) {
+	d.mu.Lock()
+	delete(d.stopMap, runID)
+	d.mu.Unlock()
+}
+
+// Stop 中止指定运行（未登记则忽略）。
+func (d *Deps) Stop(runID string) {
+	d.mu.Lock()
+	cancel, ok := d.stopMap[runID]
+	d.mu.Unlock()
+	if ok {
+		cancel()
+	}
+}
+
+// HostSummary 单台主机部署结果汇总。
+type HostSummary struct {
+	HostID     string
+	HostName   string
+	OK         bool
+	Message    string
+	DurationMS uint64
+}
+
+// runLog 运行日志文件（互斥写）。
+type runLog struct {
+	mu sync.Mutex
+	f  *os.File
+}
+
+// logLine 写一行日志：UI 事件 + run 日志文件 + slog。
+func logLine(deps *Deps, runID string, rl *runLog, line string, level events.LogLevel) {
+	deps.Evt <- events.DeployLog{RunID: runID, Line: line, Level: level}
+	if rl != nil {
+		rl.mu.Lock()
+		fmt.Fprintf(rl.f, "[%s] %s\n", time.Now().Format("15:04:05"), line)
+		rl.mu.Unlock()
+	}
+	switch level {
+	case events.LevelError:
+		slog.Error(line, "run", runID)
+	case events.LevelWarn:
+		slog.Warn(line, "run", runID)
+	default:
+		slog.Info(line, "run", runID)
+	}
+}
+
+func (d *Deps) settingString(key, def string) string {
+	v, err := d.Store.GetSetting(key)
+	if err != nil || strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+// prepareRun 创建运行记录、日志文件与停止信号。
+func prepareRun(deps *Deps, config *model.DeployConfig, trigger string) (string, *runLog, context.Context, context.CancelFunc, error) {
+	if err := os.MkdirAll(deps.RunsDir, 0o700); err != nil {
+		return "", nil, nil, nil, fmt.Errorf("创建运行日志目录失败: %w", err)
+	}
+	runID, err := deps.Store.CreateRun(config.ID, trigger)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	logPath := filepath.Join(deps.RunsDir, runID+".log")
+	if err := deps.Store.SetRunLogPath(runID, logPath); err != nil {
+		return "", nil, nil, nil, err
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", nil, nil, nil, fmt.Errorf("打开 run 日志失败: %w", err)
+	}
+	rl := &runLog{f: f}
+	ctx, cancel := context.WithCancel(context.Background())
+	deps.RegisterStop(runID, cancel)
+	return runID, rl, ctx, cancel, nil
+}
+
+// finalizeRun 写结果 / Webhook / UI 事件（部署与仅重启共用）。
+func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLog, summaries []HostSummary, resErr error) {
+	var ok bool
+	var summary, detail string
+	switch {
+	case resErr != nil:
+		msg := resErr.Error()
+		logLine(deps, runID, rl, "[ERROR] "+msg, events.LevelError)
+		slog.Error("run 任务失败", "run", runID, "err", resErr)
+		ok = false
+		detail = msg
+	default:
+		ok = true
+		for _, h := range summaries {
+			if !h.OK {
+				ok = false
+			}
+			state := "成功"
+			if !h.OK {
+				state = "失败"
+			}
+			detail += fmt.Sprintf("%s %s(%dms)、", h.HostName, state, h.DurationMS)
+		}
+		detail = strings.TrimSuffix(detail, "、")
+		summary = summarizeJSON(summaries)
+	}
+	if err := deps.Store.FinishRun(runID, ok, summary); err != nil {
+		slog.Error("写入运行结果失败", "run", runID, "err", err)
+	}
+	deps.RemoveStop(runID)
+
+	// Webhook 通知（配置 hook_url 时，任务完成后推送）。
+	if hookURL := strings.TrimSpace(config.HookURL); hookURL != "" {
+		hookDetail := detail
+		if hookDetail == "" {
+			hookDetail = "-"
+		}
+		hookText := fmt.Sprintf("【Deploy Toolkit】%s 部署%s：%s", config.Name, statusText(ok), hookDetail)
+		go func() {
+			if s, err := hook.Send(hookURL, hookText); err != nil {
+				slog.Error("webhook 通知失败", "run", runID, "err", err)
+				logLine(deps, runID, rl, "[HOOK] [ERROR] 通知失败: "+err.Error(), events.LevelError)
+			} else {
+				slog.Info("webhook 通知已发送", "run", runID, "resp", s)
+				logLine(deps, runID, rl, "[HOOK] 通知已发送 ("+s+")", events.LevelInfo)
+			}
+		}()
+	}
+	if rl != nil {
+		_ = rl.f.Close()
+	}
+	deps.Evt <- events.DeployFinished{RunID: runID, OK: ok}
+}
+
+func statusText(ok bool) string {
+	if ok {
+		return "成功"
+	}
+	return "失败"
+}
+
+// summarizeJSON 主机结果序列化（与 Rust 版 summary 字段一致）。
+func summarizeJSON(list []HostSummary) string {
+	var b strings.Builder
+	b.WriteString("[")
+	for i, h := range list {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"host_id":%q,"host_name":%q,"ok":%t,"message":%q,"duration_ms":%d}`,
+			h.HostID, h.HostName, h.OK, h.Message, h.DurationMS)
+	}
+	b.WriteString("]")
+	return b.String()
+}
+
+// StartDeploy 部署入口：创建 run 记录、准备日志文件与停止信号，后台执行。
+func StartDeploy(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, skipBuild bool, trigger string) (string, error) {
+	if len(entries) == 0 {
+		return "", fmt.Errorf("部署配置「%s」未关联任何主机", config.Name)
+	}
+	runID, rl, ctx, cancel, err := prepareRun(deps, config, trigger)
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		summaries, resErr := execute(deps, config, entries, skipBuild, trigger, runID, rl, ctx)
+		finalizeRun(deps, config, runID, rl, summaries, resErr)
+		cancel()
+	}()
+	return runID, nil
+}
+
+// entryTarget 记录一个产物条目与某台主机的对应关系：
+// idx 是 entries 切片下标，remoteDir 是该主机独立的远端目录。
+type entryTarget struct {
+	idx       int
+	remoteDir string
+}
+
+// hostGroup 把多个产物条目按主机聚合：同一台主机上的所有上传/重启命令归到一组并发任务。
+type hostGroup struct {
+	host  model.Host
+	items []entryTarget
+}
+
+// execute 实际执行部署流水线。
+func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, skipBuild bool, trigger, runID string, rl *runLog, ctx context.Context) ([]HostSummary, error) {
+	t0 := time.Now()
+	logLine(deps, runID, rl, fmt.Sprintf("=== 部署开始 config=%s trigger=%s 产物品目=%d 构建=%s",
+		config.Name, trigger, len(entries), skipState(skipBuild)), events.LevelInfo)
+
+	// ---- BEFORE（本地前置命令）----
+	if len(config.Before) > 0 {
+		logLine(deps, runID, rl, "[BEFORE] 执行本地前置命令...", events.LevelInfo)
+		for _, cmd := range config.Before {
+			if strings.TrimSpace(cmd) == "" {
+				continue
+			}
+			logLine(deps, runID, rl, "[BEFORE] $ "+cmd, events.LevelInfo)
+			if err := runLocalShell(deps, runID, rl, cmd, ctx); err != nil {
+				return nil, fmt.Errorf("[BEFORE] %w", err)
+			}
+		}
+	}
+
+	// ---- BUILD ----
+	javaHome := deps.settingString("java_home", "")
+	if skipBuild {
+		logLine(deps, runID, rl, "[BUILD] 已跳过构建（skip-build）", events.LevelInfo)
+	} else {
+		plugin := build.ByID(config.BuildType)
+		logLine(deps, runID, rl, fmt.Sprintf("[BUILD] 构建开始（%s）goal=%s", plugin.Label(), strings.TrimSpace(config.BuildGoal)), events.LevelInfo)
+		modules := splitCSV(config.BuildModules)
+		req := &build.BuildRequest{
+			ProjectDir:     config.ProjectDir,
+			EntryFile:      config.PomPath,
+			Goal:           config.BuildGoal,
+			SkipTests:      config.SkipTests,
+			Threads:        config.BuildThreads,
+			Modules:        modules,
+			ConfiguredTool: deps.settingString("maven_path", ""),
+			JavaHome:       javaHome,
+			HeapSize:       deps.settingString("maven_heap", ""),
+			Offline:        config.BuildOffline,
+			BuildCache:     config.BuildCache,
+			StopDaemon:     deps.settingBool("maven_stop_daemon", true),
+			OnLine: func(line string) {
+				logLine(deps, runID, rl, line, events.FromLine(line))
+			},
+			Stop: ctx,
+		}
+		if err := plugin.Run(req); err != nil {
+			return nil, fmt.Errorf("[BUILD] %w", err)
+		}
+		logLine(deps, runID, rl, "[BUILD] 构建完成", events.LevelInfo)
+	}
+
+	// ---- ARTIFACT：逐条目解析产物 ----
+	artifacts := make([]string, 0, len(entries))
+	for i, e := range entries {
+		p, err := resolveEntryArtifact(deps, runID, rl, config.ProjectDir, strings.TrimSpace(e.Artifact))
+		if err != nil {
+			return nil, fmt.Errorf("[ARTIFACT] 产物#%d %w", i+1, err)
+		}
+		artifacts = append(artifacts, p)
+	}
+
+	// ---- 按主机分组 ----
+	groups := groupByHost(entries)
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("所有产物品目都没有绑定目标主机")
+	}
+
+	execTimeout := clampInt64(deps.settingInt64("exec_timeout_secs", 120), 1, 3600)
+	parallel := int(config.MaxParallel)
+	if parallel < 1 {
+		parallel = 1
+	}
+	// sem 是容量为 parallel 的通道：先取一个槽位才能启动主机 goroutine，
+	// 任务结束后释放槽位；效果等同信号量限流。
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup // 等待所有主机 goroutine 结束后再汇总结果
+	var okAll atomic.Bool // 所有主机是否成功；任一主机失败即置为 false
+	okAll.Store(true)
+	results := make([]HostSummary, len(groups))
+	insecure := deps.Insecure.Load()
+
+	for gi, g := range groups {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(gi int, g hostGroup) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			hostID := g.host.ID
+			hostName := g.host.Name
+			started := time.Now()
+			stage := func(stage string, st events.StageStatus) {
+				deps.Evt <- events.Stage{RunID: runID, HostID: hostID, Stage: stage, Status: st}
+			}
+
+			msg, execErr := func() (string, error) {
+				client, err := deps.SSH.Get(deps.Store, &g.host, insecure)
+				if err != nil {
+					return "", fmt.Errorf("[UPLOAD] %w", err)
+				}
+				for _, item := range g.items {
+					entry := &entries[item.idx]
+					artifactPath := artifacts[item.idx]
+					remoteDir := strings.TrimSuffix(strings.TrimSpace(item.remoteDir), "/")
+					if remoteDir == "" {
+						remoteDir = strings.TrimSuffix(strings.TrimSpace(config.RemotePath), "/")
+					}
+					artName := filepath.Base(artifactPath)
+
+					// UPLOAD
+					stage("UPLOAD", events.StageRunning)
+					if config.Backup && fileIsFile(artifactPath) {
+						remoteTarget := remoteDir + "/" + artName
+						bak := remoteTarget + ".bak"
+						cmd := fmt.Sprintf("if [ -f '%s' ]; then mv -f '%s' '%s'; fi", remoteTarget, remoteTarget, bak)
+						finalCmd := ssh.PrepareCommand(deps.Store, cmd)
+						logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] 备份远端旧文件 host=%s %s -> %s", hostName, artName, bak), events.LevelInfo)
+						if _, err := deps.SSH.Exec(deps.Store, &g.host, finalCmd, 30, insecure); err != nil {
+							logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] [WARN] 备份失败（忽略并继续）: %v", err), events.LevelWarn)
+						}
+					}
+					if fileIsDir(artifactPath) {
+						count, total, err := sftp.UploadDir(client, hostName, artifactPath, remoteDir,
+							func(rel string, size, count uint64) {
+								logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s/%s (%dB，已完成文件)", hostName, artName, rel, size), events.LevelInfo)
+							})
+						if err != nil {
+							return "", fmt.Errorf("[UPLOAD] %w", err)
+						}
+						logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] 目录上传完成 host=%s %s %d 个文件 %d 字节", hostName, artName, count, total), events.LevelInfo)
+					} else {
+						remoteTarget := remoteDir + "/" + artName
+						var lastPct uint64
+						_, err := sftp.UploadFile(client, hostName, artifactPath, remoteTarget, func(done, total uint64) {
+							if total > 0 {
+								pct := done * 100 / total
+								if pct >= lastPct+10 {
+									lastPct = pct
+									logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s 进度 %d%% (%d/%dB)", hostName, artName, pct, done, total), events.LevelInfo)
+								}
+							}
+						})
+						if err != nil {
+							return "", fmt.Errorf("[UPLOAD] %w", err)
+						}
+						logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] 上传完成 host=%s %s -> %s", hostName, artName, remoteDir), events.LevelInfo)
+					}
+					stage("UPLOAD", events.StageDone)
+
+					// EXEC（条目级上传后命令）
+					if hasAfterCmd(entry.AfterCmd) {
+						stage("EXEC", events.StageRunning)
+						if err := execEntryAfterCmds(deps, runID, rl, &g.host, hostName, entry, remoteDir, execTimeout); err != nil {
+							return "", err
+						}
+						stage("EXEC", events.StageDone)
+					}
+				}
+
+				// HEALTH（配置级，该主机所有产物传完后执行一次）
+				if strings.TrimSpace(config.HealthCmd) != "" {
+					stage("HEALTH", events.StageRunning)
+					remoteCmd := ssh.WithRemoteCwd(strings.TrimSpace(config.HealthCmd), config.RemotePath)
+					finalCmd := ssh.PrepareCommand(deps.Store, remoteCmd)
+					logLine(deps, runID, rl, fmt.Sprintf("[HEALTH] host=%s $ %s", hostName, finalCmd), events.LevelInfo)
+					res, err := deps.SSH.Exec(deps.Store, &g.host, finalCmd, execTimeout, insecure)
+					if err != nil {
+						return "", fmt.Errorf("[HEALTH] %w", err)
+					}
+					for _, line := range strings.Split(res.Stdout, "\n") {
+						if line != "" {
+							logLine(deps, runID, rl, line, events.FromLine(line))
+						}
+					}
+					if res.ExitCode != 0 {
+						for _, line := range strings.Split(res.Stderr, "\n") {
+							if line != "" {
+								logLine(deps, runID, rl, line, events.LevelError)
+							}
+						}
+						msg := fmt.Sprintf("健康检查失败 exit=%d: %s", res.ExitCode, finalCmd)
+						logLine(deps, runID, rl, fmt.Sprintf("[HEALTH] [ERROR] host=%s %s", hostName, msg), events.LevelError)
+						return "", fmt.Errorf("[HEALTH] %s", msg)
+					}
+					stage("HEALTH", events.StageDone)
+				}
+				return fmt.Sprintf("成功（%d 个产物）", len(g.items)), nil
+			}()
+
+			durationMS := uint64(time.Since(started).Milliseconds())
+			ok := true
+			message := msg
+			if execErr != nil {
+				ok = false
+				message = execErr.Error()
+				slog.Warn("host 部署失败", "host", hostName, "err", execErr)
+			}
+			if !ok {
+				okAll.Store(false)
+			}
+			level := events.LevelInfo
+			if !ok {
+				level = events.LevelError
+			}
+			logLine(deps, runID, rl, fmt.Sprintf("=== host=%s %s (%dms) %s", hostName, statusText(ok), durationMS, message), level)
+			deps.Evt <- events.HostResult{RunID: runID, HostID: hostID, OK: ok, Message: message, DurationMS: durationMS}
+			results[gi] = HostSummary{HostID: hostID, HostName: hostName, OK: ok, Message: message, DurationMS: durationMS}
+		}(gi, g)
+	}
+	wg.Wait()
+
+	ok := okAll.Load()
+	logLine(deps, runID, rl, fmt.Sprintf("=== 部署结束 %s 总耗时 %dms", statusText(ok), time.Since(t0).Milliseconds()), levelByOK(ok))
+	return results, nil
+}
+
+// StartUpload 仅上传入口：不构建、不执行上传后命令与健康检查，只上传已有产物。
+func StartUpload(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, trigger string) (string, error) {
+	if len(entries) == 0 {
+		return "", fmt.Errorf("部署配置「%s」未关联任何主机", config.Name)
+	}
+	runID, rl, ctx, cancel, err := prepareRun(deps, config, trigger)
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		summaries, resErr := executeUpload(deps, config, entries, trigger, runID, rl, ctx)
+		finalizeRun(deps, config, runID, rl, summaries, resErr)
+		cancel()
+	}()
+	return runID, nil
+}
+
+// executeUpload 仅上传流水线：解析已有产物并按主机上传（含可选远端备份）。
+func executeUpload(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, trigger, runID string, rl *runLog, ctx context.Context) ([]HostSummary, error) {
+	t0 := time.Now()
+	logLine(deps, runID, rl, fmt.Sprintf("=== 上传开始 config=%s trigger=%s 产物品目=%d", config.Name, trigger, len(entries)), events.LevelInfo)
+
+	artifacts := make([]string, 0, len(entries))
+	for i, e := range entries {
+		p, err := resolveEntryArtifact(deps, runID, rl, config.ProjectDir, strings.TrimSpace(e.Artifact))
+		if err != nil {
+			return nil, fmt.Errorf("[ARTIFACT] 产物#%d %w", i+1, err)
+		}
+		artifacts = append(artifacts, p)
+	}
+
+	groups := groupByHost(entries)
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("所有产物品目都没有绑定目标主机")
+	}
+	parallel := int(config.MaxParallel)
+	if parallel < 1 {
+		parallel = 1
+	}
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	var okAll atomic.Bool
+	okAll.Store(true)
+	results := make([]HostSummary, len(groups))
+	insecure := deps.Insecure.Load()
+
+	for gi, g := range groups {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(gi int, g hostGroup) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			hostID := g.host.ID
+			hostName := g.host.Name
+			started := time.Now()
+			msg, execErr := func() (string, error) {
+				client, err := deps.SSH.Get(deps.Store, &g.host, insecure)
+				if err != nil {
+					return "", fmt.Errorf("[UPLOAD] %w", err)
+				}
+				for _, item := range g.items {
+					// 上传前检查是否已中止
+					if err := ctx.Err(); err != nil {
+						return "", fmt.Errorf("[UPLOAD] 已中止")
+					}
+					artifactPath := artifacts[item.idx]
+					remoteDir := strings.TrimSuffix(strings.TrimSpace(item.remoteDir), "/")
+					if remoteDir == "" {
+						remoteDir = strings.TrimSuffix(strings.TrimSpace(config.RemotePath), "/")
+					}
+					artName := filepath.Base(artifactPath)
+
+					deps.Evt <- events.Stage{RunID: runID, HostID: hostID, Stage: "UPLOAD", Status: events.StageRunning}
+					if config.Backup && fileIsFile(artifactPath) {
+						remoteTarget := remoteDir + "/" + artName
+						bak := remoteTarget + ".bak"
+						cmd := fmt.Sprintf("if [ -f '%s' ]; then mv -f '%s' '%s'; fi", remoteTarget, remoteTarget, bak)
+						finalCmd := ssh.PrepareCommand(deps.Store, cmd)
+						logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] 备份远端旧文件 host=%s %s -> %s", hostName, artName, bak), events.LevelInfo)
+						if _, err := deps.SSH.Exec(deps.Store, &g.host, finalCmd, 30, insecure); err != nil {
+							logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] [WARN] 备份失败（忽略并继续）: %v", err), events.LevelWarn)
+						}
+					}
+					if fileIsDir(artifactPath) {
+						count, total, err := sftp.UploadDir(client, hostName, artifactPath, remoteDir,
+							func(rel string, size, count uint64) {
+								logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s/%s (%dB，已完成文件)", hostName, artName, rel, size), events.LevelInfo)
+							})
+						if err != nil {
+							return "", fmt.Errorf("[UPLOAD] %w", err)
+						}
+						logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] 目录上传完成 host=%s %s %d 个文件 %d 字节", hostName, artName, count, total), events.LevelInfo)
+					} else {
+						remoteTarget := remoteDir + "/" + artName
+						var lastPct uint64
+						_, err := sftp.UploadFile(client, hostName, artifactPath, remoteTarget, func(done, total uint64) {
+							if total > 0 {
+								pct := done * 100 / total
+								if pct >= lastPct+10 {
+									lastPct = pct
+									logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s 进度 %d%% (%d/%dB)", hostName, artName, pct, done, total), events.LevelInfo)
+								}
+							}
+						})
+						if err != nil {
+							return "", fmt.Errorf("[UPLOAD] %w", err)
+						}
+						logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] 上传完成 host=%s %s -> %s", hostName, artName, remoteDir), events.LevelInfo)
+					}
+					deps.Evt <- events.Stage{RunID: runID, HostID: hostID, Stage: "UPLOAD", Status: events.StageDone}
+				}
+				return fmt.Sprintf("成功（%d 个产物）", len(g.items)), nil
+			}()
+
+			durationMS := uint64(time.Since(started).Milliseconds())
+			ok := execErr == nil
+			message := msg
+			if execErr != nil {
+				message = execErr.Error()
+				okAll.Store(false)
+				slog.Warn("host 仅上传失败", "host", hostName, "err", execErr)
+			}
+			level := levelByOK(ok)
+			logLine(deps, runID, rl, fmt.Sprintf("=== host=%s %s (%dms) %s", hostName, statusText(ok), durationMS, message), level)
+			deps.Evt <- events.HostResult{RunID: runID, HostID: hostID, OK: ok, Message: message, DurationMS: durationMS}
+			results[gi] = HostSummary{HostID: hostID, HostName: hostName, OK: ok, Message: message, DurationMS: durationMS}
+		}(gi, g)
+	}
+	wg.Wait()
+
+	ok := okAll.Load()
+	logLine(deps, runID, rl, fmt.Sprintf("=== 上传结束 %s 总耗时 %dms", statusText(ok), time.Since(t0).Milliseconds()), levelByOK(ok))
+	return results, nil
+}
+
+// StartRestart 仅重启入口：不构建、不上传，只执行各产物的上传后命令。
+func StartRestart(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, trigger string) (string, error) {
+	hasCmd := false
+	for _, e := range entries {
+		if hasAfterCmd(e.AfterCmd) && len(e.Targets) > 0 {
+			hasCmd = true
+			break
+		}
+	}
+	if !hasCmd {
+		return "", fmt.Errorf("配置「%s」没有配置「上传后命令」的目标产物，无法重启", config.Name)
+	}
+	runID, rl, ctx, cancel, err := prepareRun(deps, config, trigger)
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		summaries, resErr := executeRestart(deps, config, entries, trigger, runID, rl, ctx)
+		finalizeRun(deps, config, runID, rl, summaries, resErr)
+		cancel()
+	}()
+	return runID, nil
+}
+
+// executeRestart 仅重启：按主机并行，只跑上传后命令（EXEC 阶段）。
+func executeRestart(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, trigger, runID string, rl *runLog, ctx context.Context) ([]HostSummary, error) {
+	t0 := time.Now()
+	logLine(deps, runID, rl, fmt.Sprintf("=== 重启开始 config=%s trigger=%s 产物品目=%d", config.Name, trigger, len(entries)), events.LevelInfo)
+
+	parallel := int(config.MaxParallel)
+	if parallel < 1 {
+		parallel = 1
+	}
+	execTimeout := clampInt64(deps.settingInt64("exec_timeout_secs", 120), 1, 3600)
+	groups := groupByHostFiltered(entries, func(e *model.ArtifactEntry) bool { return hasAfterCmd(e.AfterCmd) })
+	if len(groups) == 0 {
+		return nil, fmt.Errorf("配置「%s」的「上传后命令」没有绑定目标主机", config.Name)
+	}
+
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	var okAll atomic.Bool
+	okAll.Store(true)
+	results := make([]HostSummary, len(groups))
+
+	for gi, g := range groups {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(gi int, g hostGroup) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			hostID := g.host.ID
+			hostName := g.host.Name
+			started := time.Now()
+			stage := func(stage string, st events.StageStatus) {
+				deps.Evt <- events.Stage{RunID: runID, HostID: hostID, Stage: stage, Status: st}
+			}
+
+			result := func() error {
+				stage("EXEC", events.StageRunning)
+				for _, item := range g.items {
+					remoteDir := strings.TrimSuffix(strings.TrimSpace(item.remoteDir), "/")
+					if remoteDir == "" {
+						remoteDir = strings.TrimSuffix(strings.TrimSpace(config.RemotePath), "/")
+					}
+					if err := execEntryAfterCmds(deps, runID, rl, &g.host, hostName, &entries[item.idx], remoteDir, execTimeout); err != nil {
+						return err
+					}
+				}
+				stage("EXEC", events.StageDone)
+				return nil
+			}()
+
+			durationMS := uint64(time.Since(started).Milliseconds())
+			ok := true
+			message := fmt.Sprintf("成功（%d 个命令项）", len(g.items))
+			if result != nil {
+				ok = false
+				message = result.Error()
+				slog.Warn("host 仅重启失败", "host", hostName, "err", result)
+			}
+			if !ok {
+				okAll.Store(false)
+			}
+			level := events.LevelInfo
+			if !ok {
+				level = events.LevelError
+			}
+			logLine(deps, runID, rl, fmt.Sprintf("=== host=%s %s (%dms) %s", hostName, statusText(ok), durationMS, message), level)
+			deps.Evt <- events.HostResult{RunID: runID, HostID: hostID, OK: ok, Message: message, DurationMS: durationMS}
+			results[gi] = HostSummary{HostID: hostID, HostName: hostName, OK: ok, Message: message, DurationMS: durationMS}
+		}(gi, g)
+	}
+	wg.Wait()
+
+	ok := okAll.Load()
+	logLine(deps, runID, rl, fmt.Sprintf("=== 重启结束 %s 总耗时 %dms", statusText(ok), time.Since(t0).Milliseconds()), levelByOK(ok))
+	return results, nil
+}
+
+// execEntryAfterCmds 在指定主机执行一个产物的上传后命令（部署与仅重启共用）。
+func execEntryAfterCmds(deps *Deps, runID string, rl *runLog, host *model.Host, hostName string, entry *model.ArtifactEntry, remoteDir string, execTimeout uint64) error {
+	afterCmds := nonEmptyLines(entry.AfterCmd)
+	if len(afterCmds) == 0 {
+		return nil
+	}
+	insecure := deps.Insecure.Load()
+	for _, cmd := range afterCmds {
+		remoteCmd := ssh.WithRemoteCwd(cmd, remoteDir)
+		finalCmd := ssh.PrepareCommand(deps.Store, remoteCmd)
+		logLine(deps, runID, rl, fmt.Sprintf("[EXEC] host=%s $ %s", hostName, finalCmd), events.LevelInfo)
+		res, err := deps.SSH.Exec(deps.Store, host, finalCmd, execTimeout, insecure)
+		if err != nil {
+			return fmt.Errorf("[EXEC] %w", err)
+		}
+		for _, line := range strings.Split(res.Stdout, "\n") {
+			if line != "" {
+				logLine(deps, runID, rl, line, events.FromLine(line))
+			}
+		}
+		for _, line := range strings.Split(res.Stderr, "\n") {
+			if line != "" {
+				logLine(deps, runID, rl, line, events.LevelError)
+			}
+		}
+		if res.ExitCode != 0 {
+			msg := fmt.Sprintf("命令失败 exit=%d: %s", res.ExitCode, finalCmd)
+			logLine(deps, runID, rl, fmt.Sprintf("[EXEC] [ERROR] host=%s %s", hostName, msg), events.LevelError)
+			return fmt.Errorf("[EXEC] %s", msg)
+		}
+	}
+	return nil
+}
+
+// resolveEntryArtifact 解析条目的 jar 位置：路径存在→文件/目录（目录取最新 jar）；否则按 glob 匹配。
+func resolveEntryArtifact(deps *Deps, runID string, rl *runLog, projectDir, spec string) (string, error) {
+	if strings.TrimSpace(spec) == "" {
+		return "", fmt.Errorf("未填写 jar 位置")
+	}
+	p := spec
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(projectDir, p)
+	}
+	if info, err := os.Stat(p); err == nil {
+		logLine(deps, runID, rl, "[ARTIFACT] 使用指定产物 "+spec, events.LevelInfo)
+		if info.IsDir() {
+			jar, err := artifact.FindLatestJarIn(p)
+			if err != nil {
+				return "", err
+			}
+			logLine(deps, runID, rl, fmt.Sprintf("[ARTIFACT] 目录模式：取最新产物 %s", jar), events.LevelInfo)
+			return jar, nil
+		}
+		return p, nil
+	}
+	logLine(deps, runID, rl, "[ARTIFACT] 路径不存在，按 glob 查找："+spec, events.LevelInfo)
+	a, err := artifact.FindArtifact(projectDir, spec)
+	if err != nil {
+		return "", err
+	}
+	logLine(deps, runID, rl, "[ARTIFACT] 使用产物 "+a, events.LevelInfo)
+	return a, nil
+}
+
+// runLocalShell 本地 shell 命令（Windows: cmd /c；其他: bash -lc），输出流式写日志。
+// 停止信号触发后杀掉子进程并中止。
+func runLocalShell(deps *Deps, runID string, rl *runLog, command string, ctx context.Context) error {
+	var prog string
+	var args []string
+	if runtime.GOOS == "windows" {
+		prog = "cmd"
+		args = []string{"/c", command}
+	} else {
+		prog = "bash"
+		args = []string{"-lc", command}
+	}
+	cmd := exec.CommandContext(ctx, prog, args...)
+	applyNoWindow(cmd)
+	stdout, _ := cmd.StdoutPipe()
+	stderr, _ := cmd.StderrPipe()
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动本地命令失败: %s: %w", command, err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			logLine(deps, runID, rl, sc.Text(), events.FromLine(sc.Text()))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			logLine(deps, runID, rl, sc.Text(), events.LevelError)
+		}
+	}()
+	err := cmd.Wait()
+	wg.Wait()
+	if ctx.Err() != nil {
+		slog.Error("本地前置命令被用户中止", "cmd", command)
+		return fmt.Errorf("本地命令已被用户中止")
+	}
+	if err != nil {
+		code := -1
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+		slog.Error("本地前置命令失败", "exit", code, "cmd", command)
+		return fmt.Errorf("本地命令失败 exit=%d: %s", code, command)
+	}
+	return nil
+}
+
+// groupByHost 按主机分组条目目标（保持条目首次出现顺序）。
+func groupByHost(entries []model.ArtifactEntry) []hostGroup {
+	return groupByHostFiltered(entries, func(*model.ArtifactEntry) bool { return true })
+}
+
+func groupByHostFiltered(entries []model.ArtifactEntry, keep func(*model.ArtifactEntry) bool) []hostGroup {
+	var groups []hostGroup
+	for idx := range entries {
+		e := &entries[idx]
+		if !keep(e) {
+			continue
+		}
+		for _, t := range e.Targets {
+			placed := false
+			for gi := range groups {
+				if groups[gi].host.ID == t.Host.ID {
+					groups[gi].items = append(groups[gi].items, entryTarget{idx: idx, remoteDir: t.RemoteDir})
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				groups = append(groups, hostGroup{host: t.Host, items: []entryTarget{{idx: idx, remoteDir: t.RemoteDir}}})
+			}
+		}
+	}
+	return groups
+}
+
+// settingInt64 读取数值设置；读取失败时回退默认值。
+func (d *Deps) settingInt64(key string, def int64) int64 {
+	v, _ := d.Store.GetSettingInt64(key, def)
+	return v
+}
+
+// settingBool 读取布尔设置；缺失/非法回退 default。
+func (d *Deps) settingBool(key string, def bool) bool {
+	v, err := d.Store.GetSetting(key)
+	if err != nil || strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// ---------- helpers ----------
+
+// skipState 把“是否跳过构建”转成日志展示文案。
+func skipState(skip bool) string {
+	if skip {
+		return "跳过"
+	}
+	return "执行"
+}
+
+// levelByOK 按整体成功/失败选择日志级别。
+func levelByOK(ok bool) events.LogLevel {
+	if ok {
+		return events.LevelInfo
+	}
+	return events.LevelError
+}
+
+// hasAfterCmd 判断上传后命令是否包含有效命令行。
+func hasAfterCmd(after string) bool {
+	return len(nonEmptyLines(after)) > 0
+}
+
+// nonEmptyLines 把多行命令文本拆成非空命令行；每行作为一条远程命令执行。
+func nonEmptyLines(after string) []string {
+	var out []string
+	for _, l := range strings.Split(after, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// splitCSV 按逗号拆分模块列表并去除空白。
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// clampInt64 将数值限制在 [lo, hi] 区间并转成无符号秒/计数。
+func clampInt64(v, lo, hi int64) uint64 {
+	if v < lo {
+		v = lo
+	}
+	if v > hi {
+		v = hi
+	}
+	return uint64(v)
+}
+
+// fileIsFile 判断本地路径是否存在且为普通文件。
+func fileIsFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+// fileIsDir 判断本地路径是否存在且为目录。
+func fileIsDir(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}

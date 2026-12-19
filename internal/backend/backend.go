@@ -1,0 +1,558 @@
+// Package backend 后台命令循环：接收 UI 命令，调度 SSH / 流水线 / 调度器 / 更新器任务。
+// 对应 Rust 版 src/backend.rs。
+//
+// Java 视角对照：
+//   - Cmd 是带缓冲通道，接近“有界阻塞队列”；UI 把命令放入通道，后台循环读取。
+//   - loop 是后台 goroutine（Go 轻量级线程），类似 Java 后台线程，但由 Go 调度。
+//   - 每个部署/测试/下载命令再用 go func() 启动独立 goroutine，避免长任务阻塞命令循环。
+//   - sync.Mutex 接近 Java synchronized/ReentrantLock；被保护的 map 即缓存表。
+//   - 本层只做“命令分发 + 选择配置/条目 + 调流水线”，不直接拼装 SSH 细节。
+package backend
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"deploy-toolkit-go/internal/build"
+	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/pipeline"
+	"deploy-toolkit-go/internal/scheduler"
+	"deploy-toolkit-go/internal/ssh/sftp"
+	"deploy-toolkit-go/internal/tail"
+	"deploy-toolkit-go/internal/updater"
+)
+
+// Backend 后台调度入口。它持有共享依赖、tail 管理器、定时调度器和命令通道。
+type Backend struct {
+	Deps  *pipeline.Deps      // 共享依赖：存储、SSH 池、事件通道、日志目录、停止信号
+	Tail  *tail.Manager       // 远程日志 tail 流管理器
+	Sched *scheduler.Manager  // cron 调度器
+	Cmd   chan events.Command // UI 投递命令的入站通道（有缓冲，避免阻塞界面线程）
+
+	// mu 保护 buildLog；Java 中可理解为守护这段 map 的锁。
+	mu       sync.Mutex
+	buildLog map[string]*os.File // 仅打包命令的日志文件句柄：runID -> file
+}
+
+// New 创建后台调度器。
+func New(deps *pipeline.Deps) *Backend {
+	b := &Backend{
+		Deps:     deps,
+		Cmd:      make(chan events.Command, 16),
+		buildLog: map[string]*os.File{},
+	}
+	b.Tail = tail.NewManager()
+	b.Sched = scheduler.NewManager(deps, b.fireSchedule)
+	return b
+}
+
+// Start 启动调度器与后台循环。
+func (b *Backend) Start() {
+	b.Sched.Start()
+	go b.loop()
+}
+
+// Stop 停止全部后台任务。
+func (b *Backend) Stop() {
+	b.Sched.Stop()
+	b.Tail.StopAll()
+	b.Deps.SSH.DisconnectAll()
+}
+
+// loop 持续从命令通道读取命令并分发；通道关闭后循环退出。
+func (b *Backend) loop() {
+	for cmd := range b.Cmd {
+		b.dispatch(cmd)
+	}
+}
+
+// dispatch 按命令类型分发到对应处理函数。
+// 长耗时任务在处理函数内部再启动 goroutine，当前循环只负责接单。
+func (b *Backend) dispatch(cmd events.Command) {
+	switch c := cmd.(type) {
+	case *events.TestHostCmd:
+		go b.testHost(c.HostID)
+	case *events.ProbeAllHostsCmd:
+		go b.probeAllHosts()
+	case *events.StartDeployCmd:
+		go b.startDeploy(c.ConfigID, c.SkipBuild, c.EntryIDs, c.TargetHostIDs, "manual")
+	case *events.BuildOnlyCmd:
+		go b.buildOnly(c.ConfigID, c.ForceClean, c.TargetHostIDs)
+	case *events.RestartOnlyCmd:
+		go b.restartOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs)
+	case *events.UploadOnlyCmd:
+		go b.uploadOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs)
+	case *events.StopDeployCmd:
+		b.Deps.Stop(c.RunID)
+		b.Deps.Evt <- events.Toast{OK: true, Message: "已请求中止 run=" + c.RunID}
+	case *events.StartTailCmd:
+		go b.startTail(c.HostID, c.Path)
+	case *events.StopTailCmd:
+		b.Tail.StopTail(c.HostID, c.Path)
+	case *events.ListRemoteDirCmd:
+		go b.listRemoteDir(c.HostID, c.Path)
+	case *events.ReloadSchedulesCmd:
+		b.Sched.Reload()
+	case *events.CheckUpdatesCmd:
+		go b.checkUpdates()
+	case *events.DownloadUpdateCmd:
+		go b.downloadUpdate(c.AssetURL, c.AssetName)
+	default:
+		slog.Warn("未知后台命令", "kind", cmd)
+	}
+}
+
+// ---------- 命令处理 ----------
+
+// testHost 测试单台主机并把结果通过事件回传 UI。
+func (b *Backend) testHost(hostID string) {
+	msg, err := b.testHostResult(hostID)
+	if err != nil {
+		b.Deps.Evt <- events.HostTestResult{HostID: hostID, OK: false, Message: err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.HostTestResult{HostID: hostID, OK: true, Message: msg}
+}
+
+// testHostResult 单台主机探测的纯执行逻辑：供单测与批量探测复用，不直接发送事件。
+func (b *Backend) testHostResult(hostID string) (string, error) {
+	host, err := b.Deps.Store.GetHost(hostID)
+	insecure := b.Deps.Insecure.Load()
+	if err != nil {
+		return "", err
+	}
+	if host == nil {
+		return "", fmt.Errorf("主机不存在")
+	}
+	msg, err := b.Deps.SSH.TestHost(b.Deps.Store, host, insecure)
+	if err != nil {
+		slog.Error("测试连接失败", "host", host.Name, "err", err)
+		return "", err
+	}
+	slog.Info("测试连接成功", "host", host.Name, "msg", msg)
+	return msg, nil
+}
+
+// probeAllHosts 并发探测全部主机：最多同时 5 台，逐台结果复用 HostTestResult，结束后发汇总事件。
+func (b *Backend) probeAllHosts() {
+	hosts, err := b.Deps.Store.ListHosts()
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "读取主机列表失败: " + err.Error()}
+		return
+	}
+	total := len(hosts)
+	b.Deps.Evt <- events.ProbeAllStarted{Total: total}
+
+	sem := make(chan struct{}, 5) // 并发槽位：避免一次对 20 台主机同时建立连接
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	okCount, failCount := 0, 0
+
+	for i := range hosts {
+		host := hosts[i]
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			msg, err := b.testHostResult(host.ID)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failCount++
+				b.Deps.Evt <- events.HostTestResult{HostID: host.ID, OK: false, Message: err.Error()}
+				return
+			}
+			okCount++
+			b.Deps.Evt <- events.HostTestResult{HostID: host.ID, OK: true, Message: msg}
+		}()
+	}
+	wg.Wait()
+	b.Deps.Evt <- events.ProbeAllFinished{Total: total, OKCount: okCount, FailCount: failCount}
+}
+
+func (b *Backend) startDeploy(configID string, skipBuild bool, entryIDs []string, targetHostIDs []string, trigger string) {
+	runID, err := b.startDeployByConfig(configID, skipBuild, entryIDs, targetHostIDs, trigger)
+	if err != nil {
+		slog.Error("启动部署失败", "config", configID, "err", err)
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动部署失败: " + err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
+}
+
+// startDeployByConfig 按配置 id 启动部署（manual / schedule 共用）。
+func (b *Backend) startDeployByConfig(configID string, skipBuild bool, entryIDs []string, targetHostIDs []string, trigger string) (string, error) {
+	config, err := b.configByID(configID)
+	if err != nil {
+		return "", err
+	}
+	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs)
+	if err != nil {
+		return "", err
+	}
+	return pipeline.StartDeploy(b.Deps, config, entries, skipBuild, trigger)
+}
+
+func (b *Backend) restartOnly(configID string, entryIDs []string, targetHostIDs []string) {
+	runID, err := b.restartOnlyByConfig(configID, entryIDs, targetHostIDs)
+	if err != nil {
+		slog.Error("启动仅重启失败", "config", configID, "err", err)
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动重启失败: " + err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
+	b.Deps.Evt <- events.Toast{OK: true, Message: "已发起重启 run=" + runID}
+}
+
+func (b *Backend) restartOnlyByConfig(configID string, entryIDs []string, targetHostIDs []string) (string, error) {
+	config, err := b.configByID(configID)
+	if err != nil {
+		return "", err
+	}
+	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs)
+	if err != nil {
+		return "", err
+	}
+	return pipeline.StartRestart(b.Deps, config, entries, "restart")
+}
+
+// uploadOnly 仅上传：不构建、不执行远端命令，只上传已有产物。
+func (b *Backend) uploadOnly(configID string, entryIDs []string, targetHostIDs []string) {
+	config, err := b.configByID(configID)
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动上传失败: " + err.Error()}
+		return
+	}
+	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs)
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动上传失败: " + err.Error()}
+		return
+	}
+	runID, err := pipeline.StartUpload(b.Deps, config, entries, "upload")
+	if err != nil {
+		slog.Error("启动仅上传失败", "config", configID, "err", err)
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动上传失败: " + err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
+	b.Deps.Evt <- events.Toast{OK: true, Message: "已发起上传 run=" + runID}
+}
+
+// buildOnly 仅打包：独立执行构建（不部署）。
+func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []string) {
+	config, err := b.configByID(configID)
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动构建失败: " + err.Error()}
+		return
+	}
+	plugin := build.ByID(config.BuildType)
+	modules := splitCSV(config.BuildModules)
+	goal := plugin.ComposeGoal(config.BuildGoal, modules, forceClean)
+
+	runID, err := b.Deps.Store.CreateRun(config.ID, "build")
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动构建失败: " + err.Error()}
+		return
+	}
+	logPath := filepath.Join(b.Deps.RunsDir, runID+".log")
+	_ = b.Deps.Store.SetRunLogPath(runID, logPath)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "打开构建日志失败: " + err.Error()}
+		return
+	}
+	b.mu.Lock()
+	b.buildLog[runID] = f
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Deps.RegisterStop(runID, cancel)
+
+	go func() {
+		defer cancel()
+		defer b.Deps.RemoveStop(runID)
+		defer b.closeBuildLog(runID)
+
+		configured := b.settingString("maven_path")
+		javaHome := b.settingString("java_home")
+		label := ""
+		if forceClean {
+			label = "（强制 clean，全量重编译）"
+		}
+		targetDesc := "全部目标主机"
+		if len(targetHostIDs) > 0 {
+			var names []string
+			for _, hid := range targetHostIDs {
+				if h, e := b.Deps.Store.GetHost(hid); e == nil && h != nil {
+					if strings.TrimSpace(h.Name) != "" {
+						names = append(names, h.Name)
+					} else {
+						names = append(names, h.Host)
+					}
+				}
+			}
+			targetDesc = "目标主机: " + strings.Join(names, "、")
+		}
+		b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 打包模式%s goal=%s dir=%s（%s）", label, goal, config.ProjectDir, targetDesc), events.LevelInfo)
+
+		req := &build.BuildRequest{
+			ProjectDir:     config.ProjectDir,
+			EntryFile:      config.PomPath,
+			Goal:           config.BuildGoal,
+			SkipTests:      config.SkipTests,
+			Threads:        config.BuildThreads,
+			Modules:        modules,
+			ForceClean:     forceClean,
+			ConfiguredTool: configured,
+			JavaHome:       javaHome,
+			HeapSize:       b.settingString("maven_heap"),
+			Offline:        config.BuildOffline,
+			BuildCache:     config.BuildCache,
+			StopDaemon:     b.settingBool("maven_stop_daemon", true),
+			OnLine: func(line string) {
+				b.writeBuildLine(runID, f, line, events.FromLine(line))
+			},
+			Stop: ctx,
+		}
+		if err := plugin.Run(req); err != nil {
+			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+err.Error(), events.LevelError)
+			_ = b.Deps.Store.FinishRun(runID, false, "[]")
+			b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + err.Error()}
+		} else {
+			b.writeBuildLine(runID, f, "[BUILD] 构建成功", events.LevelInfo)
+			_ = b.Deps.Store.FinishRun(runID, true, "[]")
+			b.Deps.Evt <- events.Toast{OK: true, Message: "构建成功"}
+		}
+		b.Deps.Evt <- events.DeployFinished{RunID: runID, OK: true}
+	}()
+	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
+	b.Deps.Evt <- events.Toast{OK: true, Message: "构建已启动 run=" + runID}
+}
+
+func (b *Backend) startTail(hostID string, path *string) {
+	host, err := b.Deps.Store.GetHost(hostID)
+	if err != nil || host == nil {
+		slog.Error("tail 目标主机不存在", "host", hostID)
+		return
+	}
+	b.Tail.Start(b.Deps, host, path)
+}
+
+func (b *Backend) listRemoteDir(hostID, path string) {
+	insecure := b.Deps.Insecure.Load()
+	var entries []model.RemoteEntry
+	var errStr string
+	host, err := b.Deps.Store.GetHost(hostID)
+	switch {
+	case err != nil:
+		errStr = err.Error()
+	case host == nil:
+		errStr = "主机不存在"
+	default:
+		client, err := b.Deps.SSH.Get(b.Deps.Store, host, insecure)
+		if err != nil {
+			errStr = "连接失败: " + err.Error()
+		} else {
+			list, err := sftp.ListDir(client, host.Name, path)
+			if err != nil {
+				errStr = err.Error()
+			} else {
+				entries = list
+			}
+		}
+	}
+	if errStr != "" {
+		slog.Error("列远程目录失败", "host", hostID, "path", path, "err", errStr)
+	}
+	b.Deps.Evt <- events.RemoteDirListed{HostID: hostID, Path: path, Entries: entries, Error: strPtr(errStr)}
+}
+
+func (b *Backend) checkUpdates() {
+	rel, err := updater.FetchLatest()
+	if err != nil {
+		slog.Error("检查更新失败", "err", err)
+		b.Deps.Evt <- events.UpdateCheckResult{Latest: nil, Error: strPtr(err.Error())}
+		return
+	}
+	if rel == nil {
+		slog.Info("已是最新版本")
+		b.Deps.Evt <- events.UpdateCheckResult{Latest: nil, Error: nil}
+		return
+	}
+	slog.Info("发现新版本", "tag", rel.Tag)
+	b.Deps.Evt <- events.UpdateCheckResult{Latest: rel, Error: nil}
+}
+
+func (b *Backend) downloadUpdate(assetURL, assetName string) {
+	updatesDir := filepath.Join(b.Deps.DataDir, "updates")
+	archive, err := updater.Download(assetURL, assetName, updatesDir, func(received, total uint64) {
+		b.Deps.Evt <- events.UpdateDownloadProgress{Received: received, Total: total}
+	})
+	if err != nil {
+		b.Deps.Evt <- events.UpdateDownloadDone{OK: false, Message: err.Error()}
+		return
+	}
+	path, err := updater.Extract(archive, updatesDir)
+	if err != nil {
+		b.Deps.Evt <- events.UpdateDownloadDone{OK: false, Message: err.Error()}
+		return
+	}
+	slog.Info("更新包下载完成", "path", path)
+	b.Deps.Evt <- events.UpdateDownloadDone{OK: true, ExePath: &path, Message: ""}
+}
+
+// fireSchedule 定时计划命中后触发部署。
+func (b *Backend) fireSchedule(deps *pipeline.Deps, sched *model.Schedule) {
+	slog.Info("定时计划触发", "config", sched.ConfigName, "cron", sched.Cron)
+	if err := b.Deps.Store.TouchSchedule(sched.ID); err != nil {
+		slog.Error("更新定时任务执行时间失败", "err", err)
+	}
+	if _, err := b.startDeployByConfig(sched.ConfigID, false, nil, nil, "schedule"); err != nil {
+		slog.Error("定时部署失败", "config", sched.ConfigName, "err", err)
+	}
+}
+
+// ---------- helpers ----------
+
+// configByID 从配置列表中按 ID 查找配置；找不到时返回错误。
+func (b *Backend) configByID(configID string) (*model.DeployConfig, error) {
+	configs, err := b.Deps.Store.ListConfigs()
+	if err != nil {
+		return nil, err
+	}
+	for i := range configs {
+		if configs[i].ID == configID {
+			return &configs[i], nil
+		}
+	}
+	return nil, fmt.Errorf("部署配置不存在 id=%s", configID)
+}
+
+// selectEntries 按选择结果过滤条目与目标主机：
+// entryIDs 非空 = 精确条目集合，空 = 只看启用条目；
+// targetHostIDs 非空 = 只保留这些目标主机（勾选多选），空 = 保留全部目标。
+func (b *Backend) selectEntries(configID string, entryIDs []string, targetHostIDs []string) ([]model.ArtifactEntry, error) {
+	entries, err := b.Deps.Store.EntriesOfConfig(configID)
+	if err != nil {
+		return nil, err
+	}
+	var targetSet map[string]bool
+	if len(targetHostIDs) > 0 {
+		targetSet = map[string]bool{}
+		for _, id := range targetHostIDs {
+			targetSet[id] = true
+		}
+	}
+	var out []model.ArtifactEntry
+	if len(entryIDs) == 0 {
+		for _, e := range entries {
+			if e.Enabled {
+				out = append(out, e)
+			}
+		}
+	} else {
+		set := map[string]bool{}
+		for _, id := range entryIDs {
+			set[id] = true
+		}
+		for _, e := range entries {
+			if set[e.ID] {
+				out = append(out, e)
+			}
+		}
+	}
+	if targetSet != nil {
+		for i := range out {
+			var kept []model.HostTarget
+			for _, tg := range out[i].Targets {
+				if targetSet[tg.Host.ID] {
+					kept = append(kept, tg)
+				}
+			}
+			out[i].Targets = kept
+		}
+		// 过滤后没有目标主机的条目不再执行
+		filtered := out[:0]
+		for _, e := range out {
+			if len(e.Targets) > 0 {
+				filtered = append(filtered, e)
+			}
+		}
+		out = filtered
+	} else {
+		filtered := out[:0]
+		for _, e := range out {
+			if len(e.Targets) > 0 {
+				filtered = append(filtered, e)
+			}
+		}
+		out = filtered
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("没有可执行的产物品目或目标主机（可能均未勾选、已停用或未配置目标）")
+	}
+	return out, nil
+}
+
+// settingString 读取字符串设置；读取失败时返回空字符串，不阻断命令执行。
+func (b *Backend) settingString(key string) string {
+	v, _ := b.Deps.Store.GetSetting(key)
+	return v
+}
+
+// settingBool 读取布尔设置；缺失/非法回退 default。
+func (b *Backend) settingBool(key string, def bool) bool {
+	v, err := b.Deps.Store.GetSetting(key)
+	if err != nil || strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// writeBuildLine 把仅打包日志同时推送到 UI 事件通道和日志文件。
+func (b *Backend) writeBuildLine(runID string, f *os.File, line string, level events.LogLevel) {
+	b.Deps.Evt <- events.DeployLog{RunID: runID, Line: line, Level: level}
+	if f != nil {
+		fmt.Fprintf(f, "[%s] %s\n", fmtTime(), line)
+		_ = f.Sync()
+	}
+}
+
+// closeBuildLog 关闭并清理某条仅打包运行的日志句柄，避免文件句柄泄漏。
+func (b *Backend) closeBuildLog(runID string) {
+	b.mu.Lock()
+	if f, ok := b.buildLog[runID]; ok {
+		_ = f.Close()
+		delete(b.buildLog, runID)
+	}
+	b.mu.Unlock()
+}
+
+// splitCSV 按逗号拆分字符串并去除空白；空项会被忽略。
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// strPtr 把字符串转为可空指针；空串返回 nil，用于事件中的“可选错误信息”。
+func strPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// fmtTime 取当前时间的时分秒部分，用于日志行时间戳。
+func fmtTime() string { return model.Now()[11:] }

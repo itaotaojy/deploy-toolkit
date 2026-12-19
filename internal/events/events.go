@@ -1,0 +1,266 @@
+// Package events 定义 UI 与后台任务之间的命令 / 事件通道类型。
+// 对应 Rust 版 src/events.rs。
+//
+// Java 视角对照：
+//   - Command / UiEvent 是 Go 接口，作用接近 Java 接口，但没有显式 implements；
+//     只要类型实现了 commandKind()/eventKind() 方法，就自动满足接口。
+//   - 后端收到命令后用类型断言 + 类型分支（cmd.(type)）区分具体命令，
+//     类似 Java 的 instanceof 多层 if/else 或 sealed 分支。
+//   - []string 接近 Java List<String>；*string 是可空字符串引用（nil 表示未选择）。
+//   - iota 用于枚举序号，LevelInfo/LevelSuccess 等从 0 开始依次递增。
+package events
+
+import "deploy-toolkit-go/internal/model"
+
+// LogLevel 日志行级别。
+type LogLevel int
+
+const (
+	LevelInfo LogLevel = iota
+	LevelSuccess
+	LevelWarn
+	LevelError
+)
+
+// FromLine 按行内容粗分类：ERROR 红、WARN 黄、含"成功"绿、其余常规。
+func FromLine(line string) LogLevel {
+	switch {
+	case contains(line, "ERROR") || contains(line, "失败"):
+		return LevelError
+	case contains(line, "WARN"):
+		return LevelWarn
+	case contains(line, "成功"):
+		return LevelSuccess
+	default:
+		return LevelInfo
+	}
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+// StageStatus 阶段状态。
+type StageStatus int
+
+const (
+	StageRunning StageStatus = iota
+	StageDone
+	StageFailed
+)
+
+// Command 后台命令（UI -> 后台）。
+type Command interface {
+	commandKind() string
+}
+
+// TestHostCmd 测试主机连通性（连接 + 认证 + echo ok）。
+type TestHostCmd struct{ HostID string }
+
+// ProbeAllHostsCmd 一键探测全部已保存主机；逐台结果通过 HostTestResult 回传，汇总通过 ProbeAllFinished。
+type ProbeAllHostsCmd struct{}
+
+// StartDeployCmd 启动一次部署。EntryIDs 非空 = 弹窗勾选的精确条目集合；空 = 全部启用条目。
+// TargetHostIDs 非空 = 只对这些目标主机执行（在配置好的目标主机中多选）。
+type StartDeployCmd struct {
+	ConfigID      string
+	SkipBuild     bool
+	EntryIDs      []string
+	TargetHostIDs []string
+}
+
+// BuildOnlyCmd 仅执行 Maven 构建（不部署）。ForceClean = goal 未含 clean 时强制加 clean。
+type BuildOnlyCmd struct {
+	ConfigID      string
+	ForceClean    bool
+	TargetHostIDs []string
+}
+
+// RestartOnlyCmd 仅重启：不构建、不上传，只在目标主机执行各产物的「上传后命令」。
+type RestartOnlyCmd struct {
+	ConfigID      string
+	EntryIDs      []string
+	TargetHostIDs []string
+}
+
+// UploadOnlyCmd 仅上传：跳过构建、上传后命令与健康检查，只把已有产物上传到目标主机。
+type UploadOnlyCmd struct {
+	ConfigID      string
+	EntryIDs      []string
+	TargetHostIDs []string
+}
+
+// StopDeployCmd 中止一次部署。
+type StopDeployCmd struct{ RunID string }
+
+// StartTailCmd 远程日志 tail（Path 为空用主机默认日志路径）。
+type StartTailCmd struct {
+	HostID string
+	Path   *string
+}
+
+// StopTailCmd 停止 tail：Path 非空停止单个 (host,path) 流；空停止该主机全部流。
+type StopTailCmd struct {
+	HostID string
+	Path   *string
+}
+
+// ListRemoteDirCmd 通过 SFTP 列出远程目录（日志文件选择器用）。
+type ListRemoteDirCmd struct {
+	HostID string
+	Path   string
+}
+
+// ReloadSchedulesCmd 定时任务变化后重建调度器。
+type ReloadSchedulesCmd struct{}
+
+// CheckUpdatesCmd 检查更新（GitHub Releases）。
+type CheckUpdatesCmd struct{}
+
+// DownloadUpdateCmd 下载新版安装包。
+type DownloadUpdateCmd struct {
+	AssetURL  string
+	AssetName string
+}
+
+func (*TestHostCmd) commandKind() string        { return "TestHost" }
+func (*ProbeAllHostsCmd) commandKind() string   { return "ProbeAllHosts" }
+func (*StartDeployCmd) commandKind() string     { return "StartDeploy" }
+func (*BuildOnlyCmd) commandKind() string       { return "BuildOnly" }
+func (*RestartOnlyCmd) commandKind() string     { return "RestartOnly" }
+func (*UploadOnlyCmd) commandKind() string      { return "UploadOnly" }
+func (*StopDeployCmd) commandKind() string      { return "StopDeploy" }
+func (*StartTailCmd) commandKind() string       { return "StartTail" }
+func (*StopTailCmd) commandKind() string        { return "StopTail" }
+func (*ListRemoteDirCmd) commandKind() string   { return "ListRemoteDir" }
+func (*ReloadSchedulesCmd) commandKind() string { return "ReloadSchedules" }
+func (*CheckUpdatesCmd) commandKind() string    { return "CheckUpdates" }
+func (*DownloadUpdateCmd) commandKind() string  { return "DownloadUpdate" }
+
+// UiEvent 后台事件（后台 -> UI）。
+type UiEvent interface {
+	eventKind() string
+}
+
+// DeployLog 部署日志行（同时已写入 run 日志文件）。
+type DeployLog struct {
+	RunID string
+	Line  string
+	Level LogLevel
+}
+
+// Stage 某主机进入/离开某阶段。Stage: BUILD|UPLOAD|EXEC|HEALTH。
+type Stage struct {
+	RunID  string
+	HostID string
+	Stage  string
+	Status StageStatus
+}
+
+// HostResult 单台主机部署结果。
+type HostResult struct {
+	RunID      string
+	HostID     string
+	OK         bool
+	Message    string
+	DurationMS uint64
+}
+
+// DeployStarted 部署/构建已创建并开始（UI 据此绑定日志流）。
+type DeployStarted struct {
+	RunID    string
+	ConfigID string
+}
+
+// DeployFinished 整次部署结束。
+type DeployFinished struct {
+	RunID string
+	OK    bool
+}
+
+// HostTestResult 主机连通性测试结果。
+type HostTestResult struct {
+	HostID  string
+	OK      bool
+	Message string
+}
+
+// ProbeAllStarted 批量探测开始：Total 为本次参与探测的主机数量。
+type ProbeAllStarted struct {
+	Total int
+}
+
+// ProbeAllFinished 批量探测结束：汇总成功/失败数量。
+type ProbeAllFinished struct {
+	Total     int
+	OKCount   int
+	FailCount int
+}
+
+// TailLine 远程 tail 日志行（按 HostID + Path 定位到具体日志标签）。
+type TailLine struct {
+	HostID string
+	Path   string
+	Line   string
+	Level  LogLevel
+}
+
+// TailStopped 远程 tail 任务已结束（含断线/EOF），UI 据此清除连接标记。
+type TailStopped struct {
+	HostID string
+	Path   string
+}
+
+// RemoteDirListed SFTP 目录列表结果（远程文件选择器用）。
+type RemoteDirListed struct {
+	HostID  string
+	Path    string
+	Entries []model.RemoteEntry
+	Error   *string
+}
+
+// Toast 通用提示（UI toast）。
+type Toast struct {
+	OK      bool
+	Message string
+}
+
+// UpdateCheckResult 更新检查结果：Latest 非空表示发现新版本；Error 非空表示检查失败。
+type UpdateCheckResult struct {
+	Latest *model.UpdateRelease
+	Error  *string
+}
+
+// UpdateDownloadProgress 更新包下载进度（received/total 字节）。
+type UpdateDownloadProgress struct {
+	Received uint64
+	Total    uint64
+}
+
+// UpdateDownloadDone 更新包下载结束：OK=false 时 Message 为错误信息；ExePath 为新程序路径（macOS 为解压目录）。
+type UpdateDownloadDone struct {
+	OK      bool
+	ExePath *string
+	Message string
+}
+
+func (DeployLog) eventKind() string              { return "DeployLog" }
+func (Stage) eventKind() string                  { return "Stage" }
+func (HostResult) eventKind() string             { return "HostResult" }
+func (DeployStarted) eventKind() string          { return "DeployStarted" }
+func (DeployFinished) eventKind() string         { return "DeployFinished" }
+func (HostTestResult) eventKind() string         { return "HostTestResult" }
+func (ProbeAllStarted) eventKind() string        { return "ProbeAllStarted" }
+func (ProbeAllFinished) eventKind() string       { return "ProbeAllFinished" }
+func (TailLine) eventKind() string               { return "TailLine" }
+func (TailStopped) eventKind() string            { return "TailStopped" }
+func (RemoteDirListed) eventKind() string        { return "RemoteDirListed" }
+func (Toast) eventKind() string                  { return "Toast" }
+func (UpdateCheckResult) eventKind() string      { return "UpdateCheckResult" }
+func (UpdateDownloadProgress) eventKind() string { return "UpdateDownloadProgress" }
+func (UpdateDownloadDone) eventKind() string     { return "UpdateDownloadDone" }

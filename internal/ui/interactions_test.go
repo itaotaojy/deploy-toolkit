@@ -1,0 +1,529 @@
+package ui
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"deploy-toolkit-go/internal/backend"
+	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/pipeline"
+	"deploy-toolkit-go/internal/ssh"
+	"deploy-toolkit-go/internal/store"
+)
+
+// newInteractionApp 构造一个带少量示例数据的最小 App，用于交互回归测试。
+func newInteractionApp(t *testing.T) *App {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.New(filepath.Join(dir, "deploy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		if err := db.UpsertConfig(&model.DeployConfig{ID: "cfg-" + name, Name: name, ProjectDir: `D:\code\` + name, BuildGoal: "clean package", BuildType: "maven"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// alpha 成功，beta 运行中，gamma 未运行
+	rid, _ := db.CreateRun("cfg-alpha", "manual")
+	_ = db.FinishRun(rid, true, "ok")
+
+	if err := db.UpsertHost(&model.Host{ID: "h1", Name: "web-01", Host: "10.0.0.1", Port: 22, Username: "root", AuthType: "password", Tag: "prod"}); err != nil {
+		t.Fatal(err)
+	}
+
+	evt := make(chan events.UiEvent, 16)
+	pool := ssh.NewPool(filepath.Join(dir, "known_hosts"))
+	deps := pipeline.NewDeps(db, pool, evt, dir, filepath.Join(dir, "logs", "runs"))
+	app := NewApp(backend.New(deps), db)
+	app.activeRun = map[string]string{"cfg-beta": "run-running-1"}
+	app.reloadSnapshots()
+	return app
+}
+
+// TestInteractions 验证重做后的自定义控件（页签轨道、分段控件、筛选胶囊、按钮）点击仍然生效。
+func TestInteractions(t *testing.T) {
+	app := newInteractionApp(t)
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.SetDark(true)
+	tt.Frame()
+
+	// 1) 顶部页签轨道：点击「主机管理」应切换 navTab
+	if err := tt.Click("主机管理"); err != nil {
+		t.Fatalf("click 主机管理: %v", err)
+	}
+	tt.Frame()
+	if app.navTab != 1 {
+		t.Fatalf("navTab=%d, want 1", app.navTab)
+	}
+
+	// 2) 点击「部署配置」切回，并点击视图分段控件「列表」
+	if err := tt.Click("部署配置"); err != nil {
+		t.Fatalf("click 部署配置: %v", err)
+	}
+	tt.Frame()
+	if app.navTab != 0 || app.detailOpen {
+		t.Fatalf("navTab=%d detailOpen=%v, want 0/false", app.navTab, app.detailOpen)
+	}
+	if err := tt.Click("列表"); err != nil {
+		t.Fatalf("click 列表: %v", err)
+	}
+	tt.Frame()
+	if app.scene != viewModeList {
+		t.Fatalf("scene=%q, want list", app.scene)
+	}
+
+	// 3) 状态筛选胶囊：点击「成功 1」只保留 alpha
+	if err := tt.Click("卡片"); err != nil {
+		t.Fatalf("click 卡片: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("成功 1"); err != nil {
+		t.Fatalf("click 筛选 成功 1: %v", err)
+	}
+	tt.Frame()
+	if app.cfgFilter != "success" {
+		t.Fatalf("cfgFilter=%q, want success", app.cfgFilter)
+	}
+	if !tt.HasText("alpha") || tt.HasText("gamma") {
+		t.Fatalf("筛选后应只显示 alpha；当前文本: %v", tt.Texts())
+	}
+	// 点「全部 3」恢复
+	if err := tt.Click("全部 3"); err != nil {
+		t.Fatalf("click 全部 3: %v", err)
+	}
+	tt.Frame()
+	if app.cfgFilter != "" {
+		t.Fatalf("cfgFilter=%q, want empty", app.cfgFilter)
+	}
+
+	// 4) 点击卡片中的配置名称 → 进入详情页
+	if err := tt.Click("alpha"); err != nil {
+		t.Fatalf("click 配置名称 alpha: %v", err)
+	}
+	tt.Frame()
+	if !app.detailOpen {
+		t.Fatalf("detailOpen=false, want true")
+	}
+	if err := tt.Click("历史"); err != nil {
+		t.Fatalf("click 历史: %v", err)
+	}
+	tt.Frame()
+	if app.detail.tab != 2 {
+		t.Fatalf("detail.tab=%d, want 2", app.detail.tab)
+	}
+
+	// 5) 返回列表 → 主机管理 → 新增主机 → 取消
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("click 返回: %v", err)
+	}
+	tt.Frame()
+	if app.detailOpen {
+		t.Fatalf("detailOpen=true, want false")
+	}
+	tt.Click("主机管理")
+	tt.Frame()
+	if err := tt.Click("新增主机"); err != nil {
+		t.Fatalf("click 新增主机: %v", err)
+	}
+	tt.Frame()
+	if !app.editingHost {
+		t.Fatalf("editingHost=false, want true")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	tt.Frame()
+	if app.editingHost {
+		t.Fatalf("editingHost=true, want false")
+	}
+
+	// 6) 设置页：保存设置后应出现成功 toast（设置页可滚动，测试直接调用保存动作）
+	tt.Click("设置")
+	tt.Frame()
+	if app.navTab != 2 {
+		t.Fatalf("navTab=%d, want 2", app.navTab)
+	}
+	app.saveSettings()
+	tt.Frame()
+	tt.Frame() // 队列中的 toast 在下一帧 drain 后渲染
+	if !tt.HasText("设置已保存") {
+		t.Fatalf("保存设置后未出现 toast；文本: %v", tt.Texts())
+	}
+
+	// 7) 外观主题：切到浅色立即生效并持久化，再切回跟随系统
+	if err := tt.Click("浅色"); err != nil {
+		t.Fatalf("click 浅色: %v", err)
+	}
+	tt.Frame()
+	if app.themePref != "light" {
+		t.Fatalf("themePref=%q, want light", app.themePref)
+	}
+	if v, _ := app.store.GetSetting("app_theme"); v != "light" {
+		t.Fatalf("app_theme=%q, want light", v)
+	}
+	if err := tt.Click("跟随系统"); err != nil {
+		t.Fatalf("click 跟随系统: %v", err)
+	}
+	tt.Frame()
+	if app.themePref != "system" {
+		t.Fatalf("themePref=%q, want system", app.themePref)
+	}
+}
+
+// TestResultNotification 验证任务结束/失败弹窗：事件触发弹窗、关闭按钮、关闭通知模式。
+func TestResultNotification(t *testing.T) {
+	app := newInteractionApp(t)
+	app.setNotifyMode = "app"
+
+	rid, err := app.store.CreateRun("cfg-alpha", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.FinishRun(rid, false, "mvn 构建失败"); err != nil {
+		t.Fatal(err)
+	}
+	app.apply(events.DeployFinished{RunID: rid, OK: false})
+	app.drain()
+
+	if !app.modalOpen || app.modalOK {
+		t.Fatalf("modalOpen=%v modalOK=%v, want open + failed", app.modalOpen, app.modalOK)
+	}
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.Frame()
+	if !tt.HasText("任务失败") || !tt.HasText("查看部署过程") {
+		t.Fatalf("失败弹窗未显示预期内容；文本: %v", tt.Texts())
+	}
+	if err := tt.Click("知道了"); err != nil {
+		t.Fatalf("click 知道了: %v", err)
+	}
+	tt.Frame()
+	if app.modalOpen {
+		t.Fatal("点击知道了后弹窗未关闭")
+	}
+
+	// 设置页“系统通知”卡片 + 关闭模式不弹窗
+	app.setNotifyMode = "off"
+	rid2, _ := app.store.CreateRun("cfg-alpha", "manual")
+	_ = app.store.FinishRun(rid2, true, "部署成功")
+	app.apply(events.DeployFinished{RunID: rid2, OK: true})
+	app.drain()
+	if app.modalOpen {
+		t.Fatal("notify_mode=off 时不应弹出结果弹窗")
+	}
+	app.navTab = 2
+	tt.Frame()
+	if !tt.HasText("系统通知") || !tt.HasText("Windows 弹窗") || !tt.HasText("发送测试弹窗") {
+		t.Fatalf("设置页缺少系统通知卡片；文本: %v", tt.Texts())
+	}
+}
+
+// TestLogInteractions 验证日志页：点击日志源整行直接打开、配置面板浏览入口、工具函数。
+func TestLogInteractions(t *testing.T) {
+	app := newInteractionApp(t)
+	if err := app.store.SaveLogSources("cfg-alpha", []model.LogSource{
+		{HostID: "h1", Path: "/var/log/app.log"},
+		{HostID: "h1", Path: "/var/log/error.log"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cfg *model.DeployConfig
+	for i := range app.configs {
+		if app.configs[i].ID == "cfg-alpha" {
+			cfg = &app.configs[i]
+			break
+		}
+	}
+	if cfg == nil {
+		t.Fatal("cfg-alpha not found")
+	}
+	app.openDetail(*cfg)
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.SetDark(true)
+	tt.Frame()
+	if err := tt.Click("日志"); err != nil {
+		t.Fatalf("click 日志: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("打开") {
+		t.Fatalf("日志选择面板不应再有「打开」按钮；文本: %v", tt.Texts())
+	}
+
+	// 展开日志选择面板，点击文件名整行即直接打开
+	app.detail.pickerOpen = true
+	tt.Frame()
+	if !app.detail.pickerOpen {
+		t.Fatal("pickerOpen=false, want true")
+	}
+	if err := tt.Click("app.log"); err != nil {
+		t.Fatalf("click app.log: %v", err)
+	}
+	tt.Frame()
+	if len(app.detail.openTails) != 1 || app.detail.openTails[0].Path != "/var/log/app.log" {
+		t.Fatalf("openTails=%+v, want /var/log/app.log", app.detail.openTails)
+	}
+	if app.detail.pickerOpen || app.detail.logView != 1 {
+		t.Fatalf("pickerOpen=%v logView=%d, want false/1", app.detail.pickerOpen, app.detail.logView)
+	}
+	if !tt.HasText("app.log") {
+		t.Fatalf("打开后页签应显示 app.log；文本: %v", tt.Texts())
+	}
+
+	// 日志配置面板：点击「浏览」展开远程文件浏览器
+	if err := tt.Click("日志配置"); err != nil {
+		t.Fatalf("click 日志配置: %v", err)
+	}
+	tt.Frame()
+	if !app.detail.logCfgOpen {
+		t.Fatal("logCfgOpen=false, want true")
+	}
+	if err := tt.Click("浏览"); err != nil {
+		t.Fatalf("click 浏览: %v", err)
+	}
+	tt.Frame()
+	if !app.detail.browseOpen || app.detail.browseHostID != "h1" {
+		t.Fatalf("browseOpen=%v host=%q, want true/h1", app.detail.browseOpen, app.detail.browseHostID)
+	}
+	if app.detail.browsePath != "/" {
+		t.Fatalf("browsePath=%q, want /", app.detail.browsePath)
+	}
+
+	// 工具函数
+	if got := normalizeRemoteDir("  /opt/app/logs/../logs/ "); got != "/opt/app/logs" {
+		t.Fatalf("normalizeRemoteDir=%q", got)
+	}
+	if got := normalizeRemoteDir(""); got != "/" {
+		t.Fatalf("normalizeRemoteDir(empty)=%q", got)
+	}
+	parts := []ui.SelectedText{
+		{Text: "hello world", Start: 6, End: 11},
+		{Text: "日志行", Start: 0, End: 2},
+	}
+	if got := selectedLogString(parts); got != "world\n日志" {
+		t.Fatalf("selectedLogString=%q, want world\\n日志", got)
+	}
+}
+
+// TestDetailHeaderAndLogIsolation 验证详情页头卡的「最新日志/部署过程」跳转与不同配置的部署日志隔离。
+func TestDetailHeaderAndLogIsolation(t *testing.T) {
+	app := newInteractionApp(t)
+	// 只看已落库的运行，清空 activeRun
+	app.mu.Lock()
+	app.activeRun = map[string]string{}
+	app.mu.Unlock()
+
+	runsA, err := app.store.ListRunsByConfig("cfg-alpha", 10)
+	if err != nil || len(runsA) == 0 {
+		t.Fatalf("alpha runs=%v err=%v", runsA, err)
+	}
+	ridA := runsA[0].ID
+	ridB, err := app.store.CreateRun("cfg-beta", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	app.logs[ridA] = []logLine{{Text: "[10:00:00] ALPHA 部署日志", Level: events.LevelInfo}}
+	app.logs[ridB] = []logLine{{Text: "[10:00:01] BETA 部署日志", Level: events.LevelInfo}}
+	app.mu.Unlock()
+
+	findCfg := func(id string) model.DeployConfig {
+		for _, c := range app.configs {
+			if c.ID == id {
+				return c
+			}
+		}
+		t.Fatalf("config %s not found", id)
+		return model.DeployConfig{}
+	}
+
+	// alpha 详情：部署过程日志只显示 alpha 自己的行
+	app.openDetail(findCfg("cfg-alpha"))
+	app.reloadSnapshots()
+	if lines := app.rawLogLines(); len(lines) != 1 || lines[0].Text != "[10:00:00] ALPHA 部署日志" {
+		t.Fatalf("alpha lines=%+v", lines)
+	}
+
+	// 切到 beta：必须切换成 beta 自己的最近运行日志
+	if err := app.store.SaveArtifactEntries("cfg-beta", []model.ArtifactEntry{
+		{Artifact: "target/beta.jar", Enabled: true, Targets: []model.HostTarget{{Host: model.Host{ID: "h1"}, RemoteDir: "/opt/beta"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.openDetail(findCfg("cfg-beta"))
+	if app.detail.runID != ridB {
+		t.Fatalf("beta runID=%q, want %q", app.detail.runID, ridB)
+	}
+	if lines := app.rawLogLines(); len(lines) != 1 || lines[0].Text != "[10:00:01] BETA 部署日志" {
+		t.Fatalf("beta lines=%+v", lines)
+	}
+
+	// host result 事件必须按自身 RunID 归位，不能污染正在查看的配置
+	app.apply(events.HostResult{RunID: ridA, HostID: "h1", OK: true, Message: "ok"})
+	app.mu.Lock()
+	betaLen := len(app.logs[ridB])
+	alphaLen := len(app.logs[ridA])
+	app.mu.Unlock()
+	if betaLen != 1 || alphaLen != 2 {
+		t.Fatalf("after host result betaLen=%d alphaLen=%d, want 1/2", betaLen, alphaLen)
+	}
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.SetDark(true)
+	tt.Frame()
+	if tt.HasText("产物目录") {
+		t.Fatalf("头卡不应再出现「产物目录」；文本: %v", tt.Texts())
+	}
+	// 处于其他页签并展开配置面板时，点击「部署过程 →」应回到部署日志
+	app.detail.tab = 1
+	app.detail.logCfgOpen = true
+	tt.Frame()
+	if err := tt.Click("部署过程 →"); err != nil {
+		t.Fatalf("click 部署过程 →: %v", err)
+	}
+	tt.Frame()
+	if app.detail.tab != 0 || app.detail.logView != 0 || app.detail.logCfgOpen {
+		t.Fatalf("tab=%d logView=%d logCfgOpen=%v, want 0/0/false", app.detail.tab, app.detail.logView, app.detail.logCfgOpen)
+	}
+	if !tt.HasText("[10:00:01] BETA 部署日志") {
+		t.Fatalf("部署过程未显示 beta 日志；文本: %v", tt.Texts())
+	}
+	// 点击最新日志条本身也能跳转到部署过程
+	app.detail.tab = 2
+	tt.Frame()
+	if err := tt.Click("部署过程 →"); err != nil {
+		t.Fatalf("click 部署过程 → (2): %v", err)
+	}
+	tt.Frame()
+	if app.detail.tab != 0 {
+		t.Fatalf("tab=%d, want 0", app.detail.tab)
+	}
+
+	// 操作栏「上传」：展开内联目标主机面板，确认后发送 UploadOnlyCmd（带勾选目标）
+	if err := tt.Click("上传"); err != nil {
+		t.Fatalf("click 上传: %v", err)
+	}
+	tt.Frame()
+	if app.detail.targetAction != "upload" || !app.detail.targetPickerOpen {
+		t.Fatalf("targetAction=%q targetPickerOpen=%v, want upload/true", app.detail.targetAction, app.detail.targetPickerOpen)
+	}
+	if !tt.HasText("目标主机") || !tt.HasText("已选 1 / 1") {
+		t.Fatalf("未显示内联目标选择面板；文本: %v", tt.Texts())
+	}
+	if err := tt.Click("确认上传"); err != nil {
+		t.Fatalf("click 确认上传: %v", err)
+	}
+	select {
+	case cmd := <-app.be.Cmd:
+		up, ok := cmd.(*events.UploadOnlyCmd)
+		if !ok {
+			t.Fatalf("cmd=%T, want *events.UploadOnlyCmd", cmd)
+		}
+		if up.ConfigID != "cfg-beta" || len(up.TargetHostIDs) != 1 || up.TargetHostIDs[0] != "h1" {
+			t.Fatalf("UploadOnlyCmd=%+v, want cfg-beta targets [h1]", up)
+		}
+	default:
+		t.Fatal("确认上传后未发送命令")
+	}
+	if app.detail.targetAction != "" || app.detail.targetPickerOpen {
+		t.Fatalf("确认后 targetAction=%q targetPickerOpen=%v, want empty/false", app.detail.targetAction, app.detail.targetPickerOpen)
+	}
+
+	// 配置详情：可编辑多个产物与多个目标主机并持久化
+	app.detail.editEntries = append(app.detail.editEntries, entryForm{
+		Artifact: "target/beta2.jar", Enabled: true,
+		Targets: []entryTargetForm{{HostID: "h1", RemoteDir: "/opt/beta2"}},
+	})
+	app.saveDetailConfig()
+	saved, err := app.store.EntriesOfConfig("cfg-beta")
+	if err != nil || len(saved) != 2 {
+		t.Fatalf("saved entries=%+v err=%v, want 2 entries", saved, err)
+	}
+}
+
+// 回归：删除目标主机 / 删除产物条目时，不能在渲染循环里直接缩容切片，
+// 否则后续下标访问会越界导致软件崩溃；应先记录待删项，整帧渲染完再统一过滤。
+func TestDetailEntryAndTargetDeletes(t *testing.T) {
+	app := newInteractionApp(t)
+	if err := app.store.UpsertHost(&model.Host{ID: "h2", Name: "web-02", Host: "10.0.0.2", Port: 22, Username: "root", AuthType: "password"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg model.DeployConfig
+	for _, c := range app.configs {
+		if c.ID == "cfg-beta" {
+			cfg = c
+		}
+	}
+	app.openDetail(cfg)
+	app.detail.tab = 1
+	app.detail.editEntries = []entryForm{{
+		ID: "e1", Artifact: "target/a.jar", Enabled: true,
+		Targets: []entryTargetForm{{HostID: "h1", RemoteDir: "/opt/a"}, {HostID: "h2", RemoteDir: "/opt/b"}},
+	}}
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.SetDark(true)
+	tt.Frame()
+
+	if got := len(app.detail.editEntries[0].Targets); got != 2 {
+		t.Fatalf("before targets=%d, want 2", got)
+	}
+
+	// 移除第一台目标主机
+	if err := tt.Click("移除"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := len(app.detail.editEntries[0].Targets); got != 1 {
+		t.Fatalf("after remove target=%d, want 1", got)
+	}
+	if app.detail.editEntries[0].Targets[0].HostID != "h2" {
+		t.Fatalf("remaining host=%s, want h2", app.detail.editEntries[0].Targets[0].HostID)
+	}
+
+	// 删除整条产物
+	if err := tt.Click("删除"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := len(app.detail.editEntries); got != 0 {
+		t.Fatalf("after delete entry=%d, want 0", got)
+	}
+}
+
+// 回归：日志源与远程日志标签按「主机 + 路径」身份移除，不依赖易变的渲染下标。
+func TestLogSourceAndTailCloseIdentity(t *testing.T) {
+	app := newInteractionApp(t)
+
+	var cfg model.DeployConfig
+	for _, c := range app.configs {
+		if c.ID == "cfg-alpha" {
+			cfg = c
+		}
+	}
+	app.openDetail(cfg)
+	app.detail.logSources = []model.LogSource{
+		{HostID: "h1", Path: "/var/log/a.log"},
+		{HostID: "h1", Path: "/var/log/b.log"},
+	}
+	app.detail.openTails = []detailLogTab{
+		{HostID: "h1", Path: "/var/log/a.log"},
+		{HostID: "h1", Path: "/var/log/b.log"},
+	}
+
+	app.removeLogSource(model.LogSource{HostID: "h1", Path: "/var/log/a.log"})
+	if len(app.detail.logSources) != 1 || app.detail.logSources[0].Path != "/var/log/b.log" {
+		t.Fatalf("logSources=%+v, want only b.log", app.detail.logSources)
+	}
+
+	app.closeTailTab(detailLogTab{HostID: "h1", Path: "/var/log/a.log"})
+	if len(app.detail.openTails) != 1 || app.detail.openTails[0].Path != "/var/log/b.log" {
+		t.Fatalf("openTails=%+v, want only b.log", app.detail.openTails)
+	}
+}

@@ -1,0 +1,1652 @@
+// detail.go 实现配置详情页：日志、配置编辑、历史记录、定时任务与内联目标选择。
+// 本文件与 app.go 同属 ui 包；detailState 是详情页的临时界面模型，
+// 保存时再转换回 model 持久化结构。
+package ui
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
+	"github.com/robfig/cron/v3"
+
+	"deploy-toolkit-go/internal/build"
+	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/model"
+)
+
+// detailState 部署配置详情页的全部界面状态（仅在主线程读写）。
+// 对应参考截图的布局：顶部信息卡 + 操作栏 + [日志|配置详情|历史|定时任务] 四个页签。
+type detailState struct {
+	cfg model.DeployConfig // 当前详情页对应的配置（保存后会同步更新）
+
+	tab  int        // 当前页签：0=日志 1=配置详情 2=历史 3=定时任务
+	form configForm // “配置详情”页签的可编辑表单
+
+	// 从存储加载的关联数据
+	entries    []model.ArtifactEntry // 产物品目（只读展示）
+	logSources []model.LogSource     // 该配置绑定的远程日志源
+	runs       []model.DeployRun     // 全局运行记录（按 started_at 倒序，渲染时按 cfg.ID 过滤）
+	schedules  []model.Schedule      // 全局定时任务（渲染时按 cfg.ID 过滤）
+
+	// 执行操作栏
+	runID     string // 日志页当前查看的运行 ID（默认最近一次/正在运行的）
+	skipBuild bool   // “跳过构建”勾选：点「部署」时传给 StartDeployCmd
+
+	// 动作按钮的目标主机内联选择面板（部署/重启/上传；打包不选择目标）
+	targetAction     string          // 待执行动作：deploy/restart/upload；空 = 面板未展开
+	targetPickerOpen bool            // 目标主机内联面板是否展开
+	targetFilter     string          // 目标主机搜索关键字（主机名 / 地址）
+	targetSel        map[string]bool // 已勾选的目标主机 ID
+
+	// “配置详情”中可编辑的产物品目与目标主机
+	editEntries []entryForm // 可编辑副本
+
+	// ---------- 日志页签状态 ----------
+	logView    int            // 0=部署过程；1..n 对应 openTails 下标
+	openTails  []detailLogTab // 已打开的远程日志流
+	pickerOpen bool           // 是否展开“+ 日志”选择面板
+	logCfgOpen bool           // 是否展开“日志配置”面板
+	filter     string         // 日志过滤关键字（不区分大小写子串匹配）
+	autoScroll bool           // 自动滚动到最新
+	paused     bool           // 是否暂停刷新显示（冻结当前行数）
+	pausedAt   int            // 暂停时冻结的（过滤后）行数
+	newLogHost string         // 日志配置：新增日志源选择的主机标签
+	newLogPath string         // 日志配置：新增日志源的远程路径
+
+	// 日志配置：远程服务器文件浏览器（手动选择远程日志）
+	browseOpen    bool                // 是否展开远程文件浏览器
+	browseHostID  string              // 正在浏览的主机 ID
+	browsePath    string              // 当前所在远程目录
+	browseInput   string              // 目录输入框（可手动输入后跳转）
+	browseEntries []model.RemoteEntry // 当前目录条目
+	browseLoading bool                // 是否正在读取目录
+	browseErr     string              // 读取目录失败信息
+	browseList    ui.ListState        // 文件列表滚动状态
+
+	// 日志标签栏：新打开的标签需要在下一帧滚动到可见位置
+	revealLogTab bool
+
+	// 日志文本选区自动复制
+	selText   string    // 上一帧观察到的选区文本
+	selCopied string    // 最近一次已复制到剪贴板的选区文本
+	selAnchor time.Time // 选区最后一次变化的时间（用于防抖）
+	selHint   string    // 工具栏提示，例如“已复制 42 字符”
+
+	// ---------- 定时任务页签状态 ----------
+	newCron         string // 新增任务的 cron 表达式
+	newSchedEnabled bool   // 新增任务是否启用
+}
+
+// entryTargetForm 可编辑的目标主机（主机 + 远程目录）。
+type entryTargetForm struct {
+	HostID    string
+	RemoteDir string
+}
+
+// entryForm 可编辑的产物品目（产物路径/命令/启用状态 + 多个目标主机）。
+type entryForm struct {
+	ID       string
+	Artifact string
+	AfterCmd string
+	Enabled  bool
+	Targets  []entryTargetForm
+
+	// CommandPick 是命令库下拉框当前选中项；点击“填入”后才写入 AfterCmd。
+	CommandPick string
+
+	// 目标主机多选面板的临时 UI 状态（不持久化）
+	pickerOpen   bool
+	pickerFilter string
+	pickerSel    map[string]bool
+}
+
+// detailLogTab 一个已打开的远程日志流（主机 + 解析后的完整路径）。
+type detailLogTab struct {
+	HostID string
+	Path   string
+}
+
+// configForm “配置详情”页签的可编辑表单（与 model.DeployConfig 互转）。
+type configForm struct {
+	Name         string
+	ProjectDir   string
+	BuildType    string
+	BuildGoal    string
+	PomPath      string
+	ArtifactGlob string
+	ArtifactPath string
+	RemotePath   string
+	HealthCmd    string
+	LogPath      string
+	HookURL      string
+	BuildModules string
+	SkipTests    bool
+	Backup       bool
+	BuildCache   bool
+	BuildOffline bool
+	BuildThreads float64 // 0 表示跟随构建工具默认
+	MaxParallel  float64 // 1..32
+	Before       string  // 多行文本：每行一条命令
+	After        string  // 多行文本：每行一条命令
+}
+
+// openDetail 进入某个部署配置的详情页，并同步加载关联数据与该配置最近一次运行的日志。
+func (a *App) openDetail(cfg model.DeployConfig) {
+	a.detailOpen = true
+	a.detail = detailState{
+		cfg:             cfg,
+		tab:             0, // 默认先看日志页签
+		form:            configToForm(cfg),
+		autoScroll:      true,
+		newSchedEnabled: true,
+	}
+	// 从存储加载产物品目 / 日志源 / 当前配置的运行记录 / 定时任务
+	a.refreshDetailData()
+	a.loadEntryForms()
+	a.initTargetSelection()
+
+	// 选定日志页要展示的运行：仅限当前配置自身的运行（优先正在运行的，否则最近一次）
+	a.ensureDeployRun()
+}
+
+// commandPick 计算命令库下拉框初始选中项：当前命令已在库中则选中它，否则取第一条历史命令。
+func commandPick(current string, commands []string) string {
+	current = strings.TrimSpace(current)
+	if current != "" {
+		for _, c := range commands {
+			if c == current {
+				return current
+			}
+		}
+	}
+	if len(commands) > 0 {
+		return commands[0]
+	}
+	return ""
+}
+
+// loadEntryForms 把已保存的产物品目转换为可编辑表单副本（保留目标主机顺序）。
+func (a *App) loadEntryForms() {
+	forms := make([]entryForm, 0, len(a.detail.entries))
+	for _, e := range a.detail.entries {
+		f := entryForm{ID: e.ID, Artifact: e.Artifact, AfterCmd: e.AfterCmd, Enabled: e.Enabled, CommandPick: commandPick(e.AfterCmd, a.savedCommands)}
+		for _, tg := range e.Targets {
+			f.Targets = append(f.Targets, entryTargetForm{HostID: tg.Host.ID, RemoteDir: tg.RemoteDir})
+		}
+		forms = append(forms, f)
+	}
+	a.detail.editEntries = forms
+}
+
+// browseArtifact 通过系统文件对话框从项目目录中选择产物文件，自动转换为相对项目目录的路径。
+func (a *App) browseArtifact(ef *entryForm, projectDir string) {
+	projectDir = strings.TrimSpace(projectDir)
+	if projectDir == "" {
+		a.toast("请先在基础信息中填写项目目录", false)
+		return
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      a.win,
+		Title:       "选择产物文件",
+		DefaultPath: projectDir,
+		ButtonLabel: "选择产物",
+	})
+	if err != nil {
+		a.toast("选择产物失败: "+err.Error(), false)
+		return
+	}
+	if len(paths) == 0 {
+		return
+	}
+	selected := paths[0]
+	rel, err := filepath.Rel(projectDir, selected)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		ef.Artifact = filepath.ToSlash(selected)
+		return
+	}
+	ef.Artifact = filepath.ToSlash(rel)
+}
+
+// browseProjectDir 通过系统文件夹对话框选择项目根目录。
+func (a *App) browseProjectDir(f *configForm) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      a.win,
+		Title:       "选择项目目录",
+		DefaultPath: strings.TrimSpace(f.ProjectDir),
+		ButtonLabel: "选择目录",
+		Directory:   true,
+	})
+	if err != nil {
+		a.toast("选择目录失败: "+err.Error(), false)
+		return
+	}
+	if len(paths) == 0 {
+		return
+	}
+	f.ProjectDir = paths[0]
+}
+
+// applyEntryDrops 按待删除清单过滤条目与目标主机。必须在整帧渲染结束后调用，
+// 不能在渲染循环里直接缩容切片，否则后续下标会越界。
+func (a *App) applyEntryDrops(dropEntryIDs []string, dropTargetHosts map[string]map[string]bool) {
+	if len(dropEntryIDs) > 0 {
+		dropEntry := map[string]bool{}
+		for _, id := range dropEntryIDs {
+			dropEntry[id] = true
+		}
+		kept := a.detail.editEntries[:0]
+		for _, e := range a.detail.editEntries {
+			if !dropEntry[e.ID] {
+				kept = append(kept, e)
+			}
+		}
+		a.detail.editEntries = kept
+	}
+	if len(dropTargetHosts) > 0 {
+		for i := range a.detail.editEntries {
+			ef := &a.detail.editEntries[i]
+			if drop, ok := dropTargetHosts[ef.ID]; ok && len(drop) > 0 {
+				kept := ef.Targets[:0]
+				for _, t := range ef.Targets {
+					if !drop[t.HostID] {
+						kept = append(kept, t)
+					}
+				}
+				ef.Targets = kept
+			}
+		}
+	}
+}
+
+// entriesFromForms 把编辑表单转换为持久化模型（保留现有条目 ID）。
+func entriesFromForms(forms []entryForm) []model.ArtifactEntry {
+	out := make([]model.ArtifactEntry, 0, len(forms))
+	for _, f := range forms {
+		e := model.ArtifactEntry{
+			ID:       f.ID,
+			Artifact: strings.TrimSpace(f.Artifact),
+			AfterCmd: strings.TrimSpace(f.AfterCmd),
+			Enabled:  f.Enabled,
+		}
+		for _, tg := range f.Targets {
+			e.Targets = append(e.Targets, model.HostTarget{
+				Host:      model.Host{ID: tg.HostID},
+				RemoteDir: strings.TrimSpace(tg.RemoteDir),
+			})
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// closeDetail 退出详情页：停止详情页打开的远程 tail 流，释放 SSH 连接，并重置状态。
+func (a *App) closeDetail() {
+	for _, tt := range a.detail.openTails {
+		path := tt.Path
+		a.send(&events.StopTailCmd{HostID: tt.HostID, Path: &path})
+	}
+	a.detailOpen = false
+	a.detail = detailState{}
+}
+
+// refreshDetailData 从存储刷新详情页关联数据（主线程调用）。
+func (a *App) refreshDetailData() {
+	id := a.detail.cfg.ID
+
+	// 产物品目
+	if entries, err := a.store.EntriesOfConfig(id); err == nil {
+		a.detail.entries = entries
+	} else {
+		slog.Error("加载产物品目失败", "config", id, "err", err)
+	}
+	// 日志源
+	if srcs, err := a.store.ListLogSources(id); err == nil {
+		a.detail.logSources = srcs
+	} else {
+		slog.Error("加载日志源失败", "config", id, "err", err)
+	}
+	// 运行记录：只加载当前配置自己的历史，保证部署日志按配置隔离
+	if runs, err := a.store.ListRunsByConfig(id, 200); err == nil {
+		a.detail.runs = runs
+	} else {
+		slog.Error("加载运行记录失败", "config", id, "err", err)
+	}
+	// 定时任务
+	if schs, err := a.store.ListSchedules(); err == nil {
+		a.detail.schedules = schs
+	} else {
+		slog.Error("加载定时任务失败", "config", id, "err", err)
+	}
+
+	// 用最新快照刷新配置本身（名称/目录等可能刚被保存），并给日志配置表单选一个默认主机
+	a.mu.Lock()
+	for _, c := range a.configs {
+		if c.ID == id {
+			a.detail.cfg = c
+			break
+		}
+	}
+	hosts := a.hosts
+	a.mu.Unlock()
+
+	// 日志配置默认选中第一台主机（仅当当前选择无效时）
+	if a.findHostByLabel(hosts, a.detail.newLogHost) == nil && len(hosts) > 0 {
+		a.detail.newLogHost = hostLabel(hosts[0])
+	}
+}
+
+// findHostByLabel 按 hostLabel 反查主机快照。
+func (a *App) findHostByLabel(hosts []model.Host, label string) *model.Host {
+	for i := range hosts {
+		if hostLabel(hosts[i]) == label {
+			return &hosts[i]
+		}
+	}
+	return nil
+}
+
+// hostLabel 主机在下拉框中的展示文案。
+func hostLabel(h model.Host) string {
+	name := h.Name
+	if strings.TrimSpace(name) == "" {
+		name = h.Host
+	}
+	return name + " (" + h.Host + ")"
+}
+
+// hostNameOf 按 ID 找主机名（找不到时回退显示 ID 前 8 位）。
+func hostNameOf(hosts []model.Host, id string) string {
+	for _, h := range hosts {
+		if h.ID == id {
+			if h.Name != "" {
+				return h.Name
+			}
+			return h.Host
+		}
+	}
+	return shortID(id)
+}
+
+// hostDisplayName 主机展示名：名称为空时回退地址。
+func hostDisplayName(h model.Host) string {
+	if strings.TrimSpace(h.Name) != "" {
+		return strings.TrimSpace(h.Name)
+	}
+	return h.Host
+}
+
+// hostInlineLabel 已选目标行的内联文案：名称与地址相同时只显示一次，避免「IP (IP)」重复。
+func hostInlineLabel(hosts []model.Host, id string) string {
+	for _, h := range hosts {
+		if h.ID == id {
+			if h.Name != "" && h.Name != h.Host {
+				return h.Name + " (" + h.Host + ")"
+			}
+			return h.Host
+		}
+	}
+	return shortID(id)
+}
+
+// hostAddrLine 主机次要信息行：地址:端口 · 用户名。
+func hostAddrLine(h model.Host) string {
+	return fmt.Sprintf("%s:%d · %s", h.Host, h.Port, h.Username)
+}
+
+// entryAvailableHosts 返回该条目尚未添加的主机。
+func entryAvailableHosts(hosts []model.Host, targets []entryTargetForm) []model.Host {
+	used := map[string]bool{}
+	for _, tg := range targets {
+		used[tg.HostID] = true
+	}
+	var out []model.Host
+	for _, h := range hosts {
+		if !used[h.ID] {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// filterHosts 按主机名 / 地址关键字过滤；空关键字返回全部。
+func filterHosts(hosts []model.Host, q string) []model.Host {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" {
+		return hosts
+	}
+	out := make([]model.Host, 0, len(hosts))
+	for _, h := range hosts {
+		if strings.Contains(strings.ToLower(h.Name), q) || strings.Contains(strings.ToLower(h.Host), q) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// detailPage 详情页整体布局：顶部信息卡 -> 下划线页签栏 -> 对应页签内容。
+func (a *App) detailPage(c *ui.Context, t *ui.Theme) {
+	p := paletteFor(t.Dark)
+	ui.Column(c.Key("detail")).Grow(1).FillWidth().Gap(14).Children(func() {
+		a.detailHeader(c, t, p)
+		a.detailTargetInline(c, p)
+		a.detailTabs(c, t, p)
+		switch a.detail.tab {
+		case 1:
+			a.detailConfigTab(c, t, p)
+		case 2:
+			a.detailHistoryTab(c, t, p)
+		case 3:
+			a.detailSchedulesTab(c, t, p)
+		default:
+			a.detailLogsTab(c, t)
+		}
+	})
+}
+
+// detailHeader 顶部信息卡：
+//
+//	第一行：← 返回 | 配置名 | 状态胶囊 | run xxxxxxxx ……… [部署过程 →]
+//	第二行：项目目录 | 内嵌路径条 | [复制] [项目目录]
+//	分隔线
+//	第三行（操作栏）：执行 | [部署] [重启] [上传] [打包] [停止] [跳过构建] | 配置 | [保存配置]
+func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
+	cfg := a.detail.cfg
+
+	// 取运行状态（加锁读取）
+	status := a.detailRunStatus(cfg.ID, a.detail.runID)
+	running := status == "running"
+
+	panel := p.card(ui.Column(c.Key("detail-head"))).FillWidth().Padding(16, 18).Gap(10)
+	panel.Children(func() {
+		// ---------- 第一行：返回 + 名称 + 状态 + 运行 ID + 部署过程快捷入口 ----------
+		ui.Row(c.Key("dh-row1")).AlignItems(ui.Center).Gap(10).Children(func() {
+			if appBtn(c, p, "detail-back", "返回", btnOpts{kind: btnGhost, icon: iconArrowLeft, small: true}).Clicked() {
+				a.closeDetail()
+			}
+			ui.Box(c.Key("dh-sep0")).Width(1).Height(18).Background(p.Border)
+			ui.Text(c.Key("dh-name"), cfg.Name).FontSize(19).Bold().TextColor(p.Text).SingleLine()
+			a.statusBadge(c, "dh-status", status, "")
+			if a.detail.runID != "" {
+				idPill := ui.Row(c.Key("dh-runid-pill")).Padding(3, 9).Radius(6).Background(p.Control).Border(1, p.Border).AlignItems(ui.Center)
+				idPill.Children(func() {
+					ui.Text(c.Key("dh-runid"), "run "+shortID(a.detail.runID)).FontSize(11.5).Font("monospace").TextColor(p.TextMuted)
+				})
+			}
+			ui.Box(c.Key("dh-row1-spacer")).Grow(1)
+			if appBtn(c, p, "dh-viewlog", "部署过程 →", btnOpts{kind: btnGhost, small: true, tip: "查看当前配置的部署过程日志（与当前 run 对应）"}).Clicked() {
+				a.viewDeployLog()
+			}
+		})
+
+		// ---------- 第二行：项目目录 ----------
+		ui.Row(c.Key("dh-row2")).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c.Key("dh-dir-label"), "项目目录").FontSize(12).TextColor(p.TextMuted).Width(56)
+			dirBox := p.inset(ui.Row(c.Key("dh-dir-box"))).Grow(1).Padding(5, 10).AlignItems(ui.Center)
+			dirBox.Children(func() {
+				ui.Icon(c, iconFolder).FontSize(13).TextColor(p.TextMuted)
+				ui.Box(c.Key("dh-dir-gap")).Width(6)
+				ui.Text(c.Key("dh-dir"), cfg.ProjectDir).FontSize(12.5).Font("monospace").TextColor(p.TextSecondary).SingleLine().Grow(1).Tooltip(cfg.ProjectDir)
+			})
+			if appBtn(c, p, "dh-copy-dir", "复制", btnOpts{kind: btnSecondary, icon: iconCopy, small: true, tip: "复制项目目录到剪贴板"}).Clicked() {
+				mygo.Clipboard.WriteText(cfg.ProjectDir)
+				a.toast("已复制项目目录", true)
+			}
+			if appBtn(c, p, "dh-project-dir", "项目目录", btnOpts{kind: btnSecondary, icon: iconFolder, small: true, tip: "在系统文件管理器中打开项目目录"}).Clicked() {
+				a.openProjectDir(cfg)
+			}
+		})
+
+		ui.Box(c.Key("dh-divider")).FillWidth().Height(1).Background(p.Divider)
+
+		// ---------- 第四行：执行操作栏 ----------
+		a.detailActionBar(c, t, p, cfg, running)
+	})
+}
+
+// ---------- 动作按钮的目标主机多选 ----------
+
+type targetOption struct {
+	HostID   string
+	HostName string
+	Addr     string
+	Dirs     []string
+}
+
+// configuredTargets 当前配置已保存的目标主机（跨产物品目去重，保持出现顺序）。
+func (a *App) configuredTargets() []targetOption {
+	hosts := a.snapshotHosts()
+	byID := map[string]*targetOption{}
+	var order []string
+	for _, e := range a.detail.entries {
+		for _, tg := range e.Targets {
+			id := tg.Host.ID
+			opt, ok := byID[id]
+			if !ok {
+				name := hostNameOf(hosts, id)
+				addr := ""
+				for _, h := range hosts {
+					if h.ID == id {
+						addr = h.Host
+						break
+					}
+				}
+				opt = &targetOption{HostID: id, HostName: name, Addr: addr}
+				byID[id] = opt
+				order = append(order, id)
+			}
+			if rd := strings.TrimSpace(tg.RemoteDir); rd != "" && !containsString(opt.Dirs, rd) {
+				opt.Dirs = append(opt.Dirs, rd)
+			}
+		}
+	}
+	out := make([]targetOption, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out
+}
+
+func containsString(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+func actionTitle(action string) string {
+	switch action {
+	case "deploy":
+		return "部署"
+	case "restart":
+		return "重启"
+	case "build":
+		return "打包"
+	case "upload":
+		return "上传"
+	}
+	return action
+}
+
+// initTargetSelection 初始化目标主机勾选状态；保留上次勾选，未记录过的主机默认勾选。
+func (a *App) initTargetSelection() {
+	if a.detail.targetSel == nil {
+		a.detail.targetSel = map[string]bool{}
+	}
+	for _, o := range a.configuredTargets() {
+		if _, ok := a.detail.targetSel[o.HostID]; !ok {
+			a.detail.targetSel[o.HostID] = true
+		}
+	}
+}
+
+// openTargetPicker 展开目标主机内联选择面板，并记录本次要执行的动作。
+func (a *App) openTargetPicker(action string) {
+	opts := a.configuredTargets()
+	if len(opts) == 0 {
+		a.toast("该配置还没有目标主机，请先到「配置详情」添加目标", false)
+		return
+	}
+	a.initTargetSelection()
+	a.detail.targetAction = action
+	a.detail.targetPickerOpen = true
+}
+
+// closeTargetPicker 收起目标主机内联选择面板。
+func (a *App) closeTargetPicker() {
+	a.detail.targetAction = ""
+	a.detail.targetPickerOpen = false
+	a.detail.targetFilter = ""
+}
+
+// filteredTargets 按主机名 / 地址关键字过滤目标主机；空关键字返回全部。
+func (a *App) filteredTargets(opts []targetOption) []targetOption {
+	q := strings.ToLower(strings.TrimSpace(a.detail.targetFilter))
+	if q == "" {
+		return opts
+	}
+	out := make([]targetOption, 0, len(opts))
+	for _, o := range opts {
+		if strings.Contains(strings.ToLower(o.HostName), q) || strings.Contains(strings.ToLower(o.Addr), q) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// confirmTargetAction 按勾选的目标主机发送对应动作命令。
+func (a *App) confirmTargetAction() {
+	action := a.detail.targetAction
+	opts := a.configuredTargets()
+	var ids []string
+	for _, o := range opts {
+		if a.detail.targetSel[o.HostID] {
+			ids = append(ids, o.HostID)
+		}
+	}
+	if len(ids) == 0 {
+		a.toast("请至少选择一个目标主机", false)
+		return
+	}
+	cfgID := a.detail.cfg.ID
+	switch action {
+	case "deploy":
+		a.send(&events.StartDeployCmd{ConfigID: cfgID, SkipBuild: a.detail.skipBuild, TargetHostIDs: ids})
+	case "restart":
+		a.send(&events.RestartOnlyCmd{ConfigID: cfgID, TargetHostIDs: ids})
+	case "upload":
+		a.send(&events.UploadOnlyCmd{ConfigID: cfgID, TargetHostIDs: ids})
+	}
+	a.closeTargetPicker()
+}
+
+// detailTargetInline 动作栏下方的目标主机内联面板：主机较多时可搜索勾选，确认后再执行。
+func (a *App) detailTargetInline(c *ui.Context, p appPalette) {
+	if !a.detail.targetPickerOpen {
+		return
+	}
+	opts := a.configuredTargets()
+	filtered := a.filteredTargets(opts)
+
+	panel := p.card(ui.Column(c.Key("target-inline"))).FillWidth().Padding(12, 14).Gap(10)
+	panel.Children(func() {
+		ui.Row(c.Key("ti-head")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Icon(c, iconServer).FontSize(13).TextColor(p.AccentTextSoft).Shrink(0)
+			ui.Text(c.Key("ti-title"), "目标主机").FontSize(13).Bold().TextColor(p.Text).Shrink(0)
+			selected := 0
+			for _, o := range opts {
+				if a.detail.targetSel[o.HostID] {
+					selected++
+				}
+			}
+			ui.Text(c.Key("ti-count"), fmt.Sprintf("已选 %d / %d", selected, len(opts))).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+			ui.Box(c.Key("ti-spacer")).Grow(1)
+			ui.TextInput(c.Key("target-filter"), &a.detail.targetFilter).Placeholder("搜索主机名 / 地址").Width(220).Padding(7, 10).Radius(8)
+			if appBtn(c, p, "ti-all", "全选", btnOpts{kind: btnGhost, small: true}).Clicked() {
+				for _, o := range opts {
+					a.detail.targetSel[o.HostID] = true
+				}
+			}
+			if appBtn(c, p, "ti-none", "清空", btnOpts{kind: btnGhost, small: true}).Clicked() {
+				a.detail.targetSel = map[string]bool{}
+			}
+			if appBtn(c, p, "ti-close", "收起", btnOpts{kind: btnGhost, small: true}).Clicked() {
+				a.closeTargetPicker()
+			}
+		})
+
+		if len(opts) == 0 {
+			ui.Text(c.Key("ti-empty"), "尚未配置目标主机，请先到「配置详情」添加。").FontSize(12).TextColor(p.TextMuted)
+			return
+		}
+		if len(filtered) == 0 {
+			ui.Text(c.Key("ti-no-match"), "没有匹配的主机，可调整搜索关键字。").FontSize(12).TextColor(p.TextMuted)
+			return
+		}
+
+		ui.Row(c.Key("ti-options")).FillWidth().Wrap().Gap(8).Children(func() {
+			for _, o := range filtered {
+				o := o
+				sel := a.detail.targetSel[o.HostID]
+				label := o.HostName
+				if o.Addr != "" {
+					label += " (" + o.Addr + ")"
+				}
+				btn := ui.ButtonBase(c.Key("ti-opt-"+o.HostID)).Padding(6, 10).Radius(8).Gap(8).AlignItems(ui.Center).
+					Border(1, p.Border).Background(p.Inset).Tooltip(strings.Join(o.Dirs, "\n"))
+				if sel {
+					btn.Background(p.AccentSoft).BorderColor(p.AccentBorder).TextColor(p.AccentTextSoft).FontWeight(600)
+				} else {
+					btn.TextColor(p.TextSecondary)
+					if btn.Hovered() {
+						btn.Background(p.ControlHover)
+					}
+				}
+				btn.Children(func() {
+					if sel {
+						ui.Icon(c, iconCheck).FontSize(12).TextColor(p.AccentTextSoft)
+					} else {
+						ui.Box(c.Key("ti-opt-dot-"+o.HostID)).Size(12, 12).Radius(6).Border(1.5, p.BorderStrong)
+					}
+					ui.Text(c, label).FontSize(12.5).SingleLine()
+					if len(o.Dirs) > 0 {
+						ui.Text(c, o.Dirs[0]).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine().MaxWidth(220)
+					}
+				})
+				if btn.Clicked() {
+					if a.detail.targetSel == nil {
+						a.detail.targetSel = map[string]bool{}
+					}
+					a.detail.targetSel[o.HostID] = !a.detail.targetSel[o.HostID]
+				}
+			}
+		})
+
+		ui.Row(c.Key("ti-footer")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c.Key("ti-hint"), "仅对勾选的目标主机执行；未勾选的主机不会被上传或重启。").FontSize(11.5).TextColor(p.TextMuted)
+			ui.Box(c.Key("ti-foot-sp")).Grow(1)
+			if appBtn(c, p, "ti-cancel", "取消", btnOpts{kind: btnGhost, small: true}).Clicked() {
+				a.closeTargetPicker()
+			}
+			label := "确认" + actionTitle(a.detail.targetAction)
+			if appBtn(c, p, "ti-confirm", label, btnOpts{kind: btnPrimary, small: true, icon: iconPlay}).Clicked() {
+				a.confirmTargetAction()
+			}
+		})
+	})
+}
+
+// detailActionBar 详情页操作栏：
+// 「执行」区：部署（带跳过构建开关）/ 重启 / 上传 / 打包 / 运行中显示“停止”；
+// 「配置」区：保存配置（把“配置详情”表单写回数据库）。
+func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg model.DeployConfig, running bool) {
+	ui.Row(c.Key("dh-actions")).AlignItems(ui.Center).Gap(8).Children(func() {
+		ui.Text(c.Key("dh-exec-label"), "执行").FontSize(12).TextColor(p.TextMuted).Width(40)
+
+		// 部署：携带“跳过构建”选项；在内联面板中勾选目标主机后执行
+		if appBtn(c, p, "detail-deploy", "部署", btnOpts{kind: btnPrimary, icon: iconPlay, disabled: running, tip: "构建并发布到所选目标主机（受右侧「跳过构建」影响）"}).Clicked() {
+			a.openTargetPicker("deploy")
+		}
+
+		// 重启：跳过构建/上传，直接执行远程重启命令
+		if appBtn(c, p, "detail-restart", "重启", btnOpts{kind: btnSecondary, icon: iconRestart, disabled: running, tip: "在内联面板选择目标主机，仅执行上传后命令"}).Clicked() {
+			a.openTargetPicker("restart")
+		}
+
+		// 上传：跳过构建、上传后命令与健康检查，只上传已有产物
+		if appBtn(c, p, "detail-upload", "上传", btnOpts{kind: btnSecondary, icon: iconArrowUp, disabled: running, tip: "在内联面板选择目标主机，只把已有产物上传到这些目标"}).Clicked() {
+			a.openTargetPicker("upload")
+		}
+
+		// 打包：只做本地构建，不需要选择目标主机
+		if appBtn(c, p, "detail-build", "打包", btnOpts{kind: btnSecondary, icon: iconPackage, disabled: running, tip: "仅做本地构建，不上传、不重启目标主机"}).Clicked() {
+			a.send(&events.BuildOnlyCmd{ConfigID: cfg.ID})
+		}
+
+		// 运行中才显示「停止」，避免误点
+		if running {
+			if appBtn(c, p, "detail-stop", "停止", btnOpts{kind: btnDanger, tip: "中止当前运行的部署任务"}).Clicked() {
+				a.send(&events.StopDeployCmd{RunID: a.detail.runID})
+			}
+		}
+
+		// 跳过构建开关
+		ui.Checkbox(c.Key("detail-skip"), &a.detail.skipBuild, "跳过构建").Tooltip("勾选后点「部署」将跳过本地构建阶段")
+
+		// 竖向分隔线
+		ui.Box(c.Key("dh-sep")).Width(1).Height(20).Background(p.Border)
+
+		// 配置区
+		ui.Text(c.Key("dh-cfg-label"), "配置").FontSize(12).TextColor(p.TextMuted).Width(28)
+		if appBtn(c, p, "detail-save", "保存配置", btnOpts{kind: btnSecondary, icon: iconSave, tip: "保存“配置详情”页签中的修改"}).Clicked() {
+			a.saveDetailConfig()
+		}
+	})
+}
+
+// detailRunStatus 计算详情页当前查看的 run 的状态。
+// 若该 run 仍在 activeRun 中则为 running；否则从详情页运行记录里取（遗留的 running 视为异常中断 → fail）。
+func (a *App) detailRunStatus(cfgID, runID string) string {
+	if runID == "" {
+		return ""
+	}
+	a.mu.Lock()
+	activeID := a.activeRun[cfgID]
+	a.mu.Unlock()
+	if activeID == runID {
+		return "running"
+	}
+	for _, r := range a.detail.runs {
+		if r.ID == runID {
+			if r.Status == "running" {
+				return "fail"
+			}
+			return r.Status
+		}
+	}
+	return ""
+}
+
+// detailTabs 详情页的四个页签：日志 / 配置详情 / 历史 / 定时任务。
+// 采用下划线式页签（选中项加粗 + 底部强调色指示条），与操作按钮明显区分。
+func (a *App) detailTabs(c *ui.Context, t *ui.Theme, p appPalette) {
+	labels := []string{"日志", "配置详情", "历史", "定时任务"}
+	tabs := ui.TabsBase(c.Key("detail-tabs"), &a.detail.tab, len(labels))
+	tabs.List.Gap(4).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		for i, label := range labels {
+			i, label := i, label
+			tab := tabs.Tab(i).Padding(6, 14).Radius(8).FocusRing(false)
+			on := a.detail.tab == i
+			if on {
+				tab.TextColor(p.Text).FontWeight(600)
+			} else {
+				tab.TextColor(p.TextMuted)
+				if tab.Hovered() {
+					tab.TextColor(p.TextSecondary)
+				}
+			}
+			tab.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				if on {
+					h := float32(2.5)
+					pt.Fill(ui.Rect{X: r.X + 12, Y: r.Y + r.H - h, W: r.W - 24, H: h}, p.Accent, h/2)
+				}
+			})
+			tab.Children(func() {
+				ui.Text(c, label).FontSize(13.5).SingleLine()
+			})
+		}
+	})
+}
+
+// openProjectDir 在系统文件管理器中打开当前配置的项目目录。
+func (a *App) openProjectDir(cfg model.DeployConfig) {
+	dir := strings.TrimSpace(cfg.ProjectDir)
+	if dir == "" {
+		a.toast("该配置未填写项目目录", false)
+		return
+	}
+	if _, err := os.Stat(dir); err != nil {
+		a.toast("目录不存在: "+dir, false)
+		return
+	}
+	if err := openFolder(dir); err != nil {
+		a.toast("打开目录失败: "+err.Error(), false)
+		return
+	}
+	a.toast("已打开目录: "+dir, true)
+}
+
+// ensureDeployRun 确保 detail.runID 是当前配置自己的运行：
+// 优先正在运行的 run，其次最近一次运行；若当前 runID 属于别的配置则纠正。
+// 返回值表示是否存在可用运行。
+func (a *App) ensureDeployRun() bool {
+	cfgID := a.detail.cfg.ID
+	a.mu.Lock()
+	active := a.activeRun[cfgID]
+	a.mu.Unlock()
+	pick := ""
+	if active != "" {
+		pick = active
+	} else {
+		for _, r := range a.detail.runs {
+			if r.ConfigID == cfgID {
+				pick = r.ID
+				break
+			}
+		}
+	}
+	if pick == "" {
+		a.detail.runID = ""
+		return false
+	}
+	if a.detail.runID != pick {
+		a.detail.runID = pick
+	}
+	a.loadRunLog(pick)
+	return true
+}
+
+// viewDeployLog 从详情页头卡跳转到「日志」→「部署过程」，展示当前配置自己的部署日志。
+func (a *App) viewDeployLog() {
+	if a.detail.cfg.ID != "" {
+		if a.detail.runID == "" || !a.runOwnedByCurrentConfig(a.detail.runID) {
+			a.ensureDeployRun()
+		}
+	}
+	a.detail.tab = 0
+	a.detail.pickerOpen = false
+	a.detail.logCfgOpen = false
+	a.selectLogView(0)
+}
+
+// runOwnedByCurrentConfig 判断 runID 是否属于当前详情配置（防止串看其他配置的部署日志）。
+func (a *App) runOwnedByCurrentConfig(runID string) bool {
+	if runID == "" || a.detail.cfg.ID == "" {
+		return false
+	}
+	cfgID := a.detail.cfg.ID
+	a.mu.Lock()
+	active := a.activeRun[cfgID]
+	if active == runID {
+		a.mu.Unlock()
+		return true
+	}
+	owned := false
+	for _, r := range a.runs {
+		if r.ID == runID {
+			owned = r.ConfigID == cfgID
+			break
+		}
+	}
+	a.mu.Unlock()
+	if owned {
+		return true
+	}
+	for _, r := range a.detail.runs {
+		if r.ID == runID {
+			return r.ConfigID == cfgID
+		}
+	}
+	return false
+}
+
+// ---------- 配置表单与 model 互转 ----------
+
+// buildTypeOptions 构建类型下拉选项（来自已注册的构建插件）。
+func buildTypeOptions() []string {
+	var out []string
+	for _, p := range build.All() {
+		out = append(out, p.ID())
+	}
+	if len(out) == 0 {
+		out = []string{"maven"}
+	}
+	return out
+}
+
+// normalizeBuildType 把未知/空的构建类型归一化为已注册插件的 ID（默认 maven）。
+func normalizeBuildType(v string) string {
+	opts := buildTypeOptions()
+	for _, o := range opts {
+		if o == v {
+			return v
+		}
+	}
+	return opts[0]
+}
+
+// configToForm 把配置转换为可编辑表单。
+func configToForm(cfg model.DeployConfig) configForm {
+	threads := 0.0
+	if cfg.BuildThreads != nil {
+		threads = float64(*cfg.BuildThreads)
+	}
+	parallel := cfg.MaxParallel
+	if parallel <= 0 {
+		parallel = 1
+	}
+	return configForm{
+		Name:         cfg.Name,
+		ProjectDir:   cfg.ProjectDir,
+		BuildType:    normalizeBuildType(cfg.BuildType),
+		BuildGoal:    cfg.BuildGoal,
+		PomPath:      cfg.PomPath,
+		ArtifactGlob: cfg.ArtifactGlob,
+		ArtifactPath: cfg.ArtifactPath,
+		RemotePath:   cfg.RemotePath,
+		HealthCmd:    cfg.HealthCmd,
+		LogPath:      cfg.LogPath,
+		HookURL:      cfg.HookURL,
+		BuildModules: cfg.BuildModules,
+		SkipTests:    cfg.SkipTests,
+		Backup:       cfg.Backup,
+		BuildCache:   cfg.BuildCache,
+		BuildOffline: cfg.BuildOffline,
+		BuildThreads: threads,
+		MaxParallel:  float64(parallel),
+		Before:       strings.Join(cfg.Before, "\n"),
+		After:        strings.Join(cfg.After, "\n"),
+	}
+}
+
+// formToConfig 把表单写回配置副本（保留 ID/CreatedAt 等不可编辑字段）。
+func formToConfig(base model.DeployConfig, f configForm) model.DeployConfig {
+	out := base
+	out.Name = strings.TrimSpace(f.Name)
+	out.ProjectDir = strings.TrimSpace(f.ProjectDir)
+	out.BuildType = normalizeBuildType(f.BuildType)
+	out.BuildGoal = strings.TrimSpace(f.BuildGoal)
+	out.PomPath = strings.TrimSpace(f.PomPath)
+	out.ArtifactGlob = strings.TrimSpace(f.ArtifactGlob)
+	out.ArtifactPath = strings.TrimSpace(f.ArtifactPath)
+	out.RemotePath = strings.TrimSpace(f.RemotePath)
+	out.HealthCmd = strings.TrimSpace(f.HealthCmd)
+	out.LogPath = strings.TrimSpace(f.LogPath)
+	out.HookURL = strings.TrimSpace(f.HookURL)
+	out.BuildModules = strings.TrimSpace(f.BuildModules)
+	out.SkipTests = f.SkipTests
+	out.Backup = f.Backup
+	out.BuildCache = f.BuildCache
+	out.BuildOffline = f.BuildOffline
+	if f.BuildThreads > 0 {
+		v := int64(f.BuildThreads)
+		out.BuildThreads = &v
+	} else {
+		out.BuildThreads = nil
+	}
+	mp := int64(f.MaxParallel)
+	if mp <= 0 {
+		mp = 1
+	}
+	out.MaxParallel = mp
+	out.Before = splitCommandLines(f.Before)
+	out.After = splitCommandLines(f.After)
+	out.UpdatedAt = model.Now()
+	return out
+}
+
+// splitCommandLines 把多行命令文本拆成非空行切片。
+func splitCommandLines(s string) []string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if t := strings.TrimSpace(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// saveDetailConfig 校验并保存“配置详情”表单（含产物与多个目标主机配置）。
+func (a *App) saveDetailConfig() {
+	f := a.detail.form
+	if strings.TrimSpace(f.Name) == "" {
+		a.toast("配置名称不能为空", false)
+		return
+	}
+	if strings.TrimSpace(f.ProjectDir) == "" {
+		a.toast("项目目录不能为空", false)
+		return
+	}
+	for i, ef := range a.detail.editEntries {
+		if strings.TrimSpace(ef.Artifact) == "" {
+			a.toast(fmt.Sprintf("产物 #%d 未填写路径或 glob", i+1), false)
+			return
+		}
+		if len(ef.Targets) == 0 {
+			a.toast(fmt.Sprintf("产物 #%d 至少需要一个目标主机", i+1), false)
+			return
+		}
+	}
+	updated := formToConfig(a.detail.cfg, f)
+	if err := a.store.UpsertConfig(&updated); err != nil {
+		a.toast("保存配置失败: "+err.Error(), false)
+		return
+	}
+	if err := a.store.SaveArtifactEntries(updated.ID, entriesFromForms(a.detail.editEntries)); err != nil {
+		a.toast("保存目标配置失败: "+err.Error(), false)
+		return
+	}
+	// 保存配置时顺带把非空上传后命令加入命令库，便于下次复用；重复命令会自动置顶去重。
+	for _, ef := range a.detail.editEntries {
+		if cmd := strings.TrimSpace(ef.AfterCmd); cmd != "" {
+			if err := a.store.AddSavedCommand(cmd); err != nil {
+				slog.Warn("保存命令到命令库失败", "err", err)
+			}
+		}
+	}
+	// 同步详情页与列表快照
+	a.detail.cfg = updated
+	a.reloadSnapshots()
+	a.refreshDetailData()
+	a.loadEntryForms()
+	a.initTargetSelection()
+	a.detail.form = configToForm(a.detail.cfg)
+	a.toast("配置已保存", true)
+}
+
+// ---------- “配置详情”页签 ----------
+
+// detailField 表单行：左侧固定宽度标签 + 右侧控件（构建器闭包）。
+func (a *App) detailField(c *ui.Context, t *ui.Theme, label string, build func() ui.Element) {
+	p := paletteFor(t.Dark)
+	ui.Row(c.Key("dcf-" + label)).Gap(12).AlignItems(ui.Center).Children(func() {
+		ui.Text(c.Key("dcf-label-"+label), label).Width(110).FontSize(12.5).TextColor(p.TextSecondary)
+		build()
+	})
+}
+
+// detailConfigTab “配置详情”页签：可编辑主配置字段 + 只读展示产物品目。
+func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
+	f := &a.detail.form
+	cfg := a.detail.cfg
+
+	ui.Scroll(c.Key("detail-config-scroll")).Grow(1).FillWidth().Children(func() {
+		ui.Column(c.Key("detail-config-col")).FillWidth().Gap(14).Padding(0, 2, 12, 0).Children(func() {
+			// ===== 基础信息卡片 =====
+			basic := p.card(ui.Column(c.Key("dc-basic"))).FillWidth().Gap(12).Padding(18, 20)
+			basic.Children(func() {
+				sectionTitle(c, p, "dc-basic-head", "基础信息", "名称、项目目录、构建 goal 与选项", iconSliders)
+				a.detailField(c, t, "名称", func() ui.Element {
+					return ui.TextInput(c.Key("dc-name"), &f.Name).FillWidth()
+				})
+				a.detailField(c, t, "项目目录", func() ui.Element {
+					return ui.Row(c.Key("dc-dir-row")).Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c.Key("dc-dir"), &f.ProjectDir).Placeholder("本地项目根目录，例如 D:\\code\\my-app").Grow(1)
+						if appBtn(c, p, "dc-dir-browse", "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从文件夹选择项目目录"}).Clicked() {
+							a.browseProjectDir(f)
+						}
+					})
+				})
+				a.detailField(c, t, "构建 goal", func() ui.Element {
+					return ui.TextInput(c.Key("dc-goal"), &f.BuildGoal).Placeholder("例如 clean package").FillWidth()
+				})
+				a.detailField(c, t, "构建选项", func() ui.Element {
+					return ui.Column(c.Key("dc-buildopts-col")).Gap(6).Children(func() {
+						ui.Row(c.Key("dc-buildopts")).Gap(16).AlignItems(ui.Center).Wrap().Children(func() {
+							ui.Checkbox(c.Key("dc-skiptests"), &f.SkipTests, "跳过单元测试")
+							ui.Checkbox(c.Key("dc-backup"), &f.Backup, "上传前备份旧产物")
+							ui.Checkbox(c.Key("dc-cache"), &f.BuildCache, "构建缓存")
+							ui.Checkbox(c.Key("dc-offline"), &f.BuildOffline, "离线构建（-o）")
+						})
+						ui.Text(c.Key("dc-buildopts-hint"), "构建缓存复用未改动模块产物，需在项目 .mvn/extensions.xml 声明 Maven Build Cache 扩展；离线模式只使用本地仓库依赖。").
+							FontSize(11.5).TextColor(p.TextMuted)
+					})
+				})
+				a.detailField(c, t, "构建线程", func() ui.Element {
+					ui.Text(c.Key("dc-threads-hint"), "0 表示跟随构建工具默认").FontSize(11.5).TextColor(p.TextMuted)
+					return ui.NumberInput(c.Key("dc-threads"), &f.BuildThreads, 0, 64, 1).Width(140)
+				})
+			})
+
+			// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====
+			// 待删除的条目 / 目标主机先记录，整帧渲染完再统一过滤，避免在渲染循环里直接缩容切片导致下标越界。
+			var dropEntryIDs []string
+			dropTargetHosts := map[string]map[string]bool{}
+			targetsCard := p.card(ui.Column(c.Key("dc-entries"))).FillWidth().Gap(12).Padding(18, 20)
+			targetsCard.Children(func() {
+				sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录；执行动作前还能再勾选本次要操作的目标", iconServer)
+				hosts := a.snapshotHosts()
+				if len(a.detail.editEntries) == 0 {
+					ui.Text(c.Key("dc-entries-empty"), "该配置还没有产物与目标主机，点击下方「新增产物」添加。").FontSize(12.5).TextColor(p.TextMuted)
+				}
+				for ei := range a.detail.editEntries {
+					ei := ei
+					ef := &a.detail.editEntries[ei]
+					eid := ef.ID
+					if eid == "" {
+						eid = fmt.Sprintf("new-%d", ei)
+					}
+					entry := ui.Column(c.Key("dc-entry-"+strconv.Itoa(ei))).FillWidth().Gap(10).Padding(12, 14).Background(p.Inset).Border(1, p.Border).Radius(10)
+					entry.Children(func() {
+						// 条目头：启用状态 + 产物路径 + 浏览/删除
+						ui.Row(c.Key("dc-entry-head-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+							ui.Text(c.Key("dc-entry-no-"+strconv.Itoa(ei)), fmt.Sprintf("#%d", ei+1)).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+							ui.Checkbox(c.Key("dc-entry-en-"+strconv.Itoa(ei)), &ef.Enabled, "启用")
+							ui.TextInput(c.Key("dc-entry-art-"+strconv.Itoa(ei)), &ef.Artifact).Placeholder("产物路径或 glob，如 monitor-manager/target/*.jar").Grow(1).Font("monospace").FontSize(12.5)
+							if appBtn(c, p, "dc-entry-browse-"+strconv.Itoa(ei), "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从项目文件夹中选择产物文件"}).Clicked() {
+								a.browseArtifact(ef, cfg.ProjectDir)
+							}
+							if appBtn(c, p, "dc-entry-del-"+strconv.Itoa(ei), "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash, tip: "删除产物"}).Clicked() {
+								dropEntryIDs = append(dropEntryIDs, ef.ID)
+							}
+						})
+						// 上传后命令：支持手工填写，也可从命令库下拉选择并填入。
+						ui.Row(c.Key("dc-entry-after-row-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+							ui.Text(c.Key("dc-entry-after-l-"+strconv.Itoa(ei)), "命令").FontSize(12).TextColor(p.TextMuted).Width(60).Shrink(0)
+							ui.TextInput(c.Key("dc-entry-after-"+strconv.Itoa(ei)), &ef.AfterCmd).Placeholder("可选，上传后在目标主机执行").Grow(1).Font("monospace").FontSize(12.5)
+							if len(a.savedCommands) > 0 {
+								ui.Select(c.Key("dc-entry-cmd-pick-"+strconv.Itoa(ei)), &ef.CommandPick, a.savedCommands).Width(180)
+								if appBtn(c, p, "dc-entry-cmd-apply-"+strconv.Itoa(ei), "填入", btnOpts{kind: btnGhost, small: true, icon: iconChevron, tip: "使用命令库选中的命令"}).Clicked() {
+									ef.AfterCmd = ef.CommandPick
+								}
+							}
+							if appBtn(c, p, "dc-entry-cmd-save-"+strconv.Itoa(ei), "存入库", btnOpts{kind: btnGhost, small: true, icon: iconSave, tip: "保存当前命令到命令库"}).Clicked() {
+								a.saveCurrentCommand(ef.AfterCmd)
+							}
+						})
+
+						// 目标主机：标题 + 展开多选面板的入口
+						avail := entryAvailableHosts(hosts, ef.Targets)
+						open := ef.pickerOpen
+						ui.Row(c.Key("dc-targets-head-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+							ui.Text(c.Key("dc-targets-title-"+strconv.Itoa(ei)), fmt.Sprintf("目标主机 · %d", len(ef.Targets))).FontSize(12).TextColor(p.TextSecondary).FontWeight(600).Shrink(0)
+							ui.Box(c.Key("dc-targets-sp-" + strconv.Itoa(ei))).Grow(1)
+							if len(hosts) == 0 {
+								ui.Text(c.Key("dc-targets-no-host-"+strconv.Itoa(ei)), "暂无主机，请到主机管理新增").FontSize(11.5).TextColor(p.TextMuted)
+							} else if len(avail) == 0 {
+								ui.Text(c.Key("dc-add-target-none-"+strconv.Itoa(ei)), "所有主机已添加").FontSize(11.5).TextColor(p.TextMuted)
+							} else {
+								toggleLabel, toggleIcon := "＋ 添加主机", iconPlus
+								if open {
+									toggleLabel, toggleIcon = "收起面板", iconWinMin
+								}
+								if appBtn(c, p, "dc-picker-toggle-"+eid, toggleLabel, btnOpts{kind: btnSecondary, small: true, icon: toggleIcon, tip: "勾选一台或多台主机加入目标"}).Clicked() {
+									ef.pickerOpen = !open
+								}
+							}
+						})
+
+						// 已添加的目标主机：主机 + 远程目录 + 移除
+						if len(ef.Targets) == 0 {
+							ui.Text(c.Key("dc-targets-empty-"+strconv.Itoa(ei)), "尚未添加目标主机。").FontSize(11.5).TextColor(p.TextMuted)
+						}
+						for tj := range ef.Targets {
+							tj := tj
+							tg := &ef.Targets[tj]
+							ui.Row(c.Key("dc-tg-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj))).FillWidth().AlignItems(ui.Center).Gap(10).Padding(2, 0).Children(func() {
+								label := hostInlineLabel(hosts, tg.HostID)
+								ui.Text(c.Key("dc-tg-host-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), label).FontSize(12.5).TextColor(p.Text).SingleLine().Width(210).Shrink(0)
+								ui.TextInput(c.Key("dc-tg-dir-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), &tg.RemoteDir).Placeholder("远程目录（留空用默认：" + cfg.RemotePath + "）").Grow(1).Font("monospace").FontSize(12.5)
+								if appBtn(c, p, "dc-tg-del-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj), "移除", btnOpts{kind: btnGhost, small: true, icon: iconTrash, tip: "移除目标主机"}).Clicked() {
+									if dropTargetHosts[ef.ID] == nil {
+										dropTargetHosts[ef.ID] = map[string]bool{}
+									}
+									dropTargetHosts[ef.ID][tg.HostID] = true
+								}
+							})
+						}
+
+						// 多选面板：搜索 + 卡片勾选 + 批量添加
+						if open {
+							if ef.pickerSel == nil {
+								ef.pickerSel = map[string]bool{}
+							}
+							sel := ef.pickerSel
+							filtered := filterHosts(avail, ef.pickerFilter)
+							checked := 0
+							for _, h := range filtered {
+								if sel[h.ID] {
+									checked++
+								}
+							}
+							panel := ui.Column(c.Key("dc-picker-panel-"+eid)).FillWidth().Gap(10).Padding(10, 12).Background(p.Control).Border(1, p.Border).Radius(8)
+							panel.Children(func() {
+								// 工具条：搜索 + 已选计数 + 全选 / 清空 + 批量添加
+								ui.Row(c.Key("dc-picker-bar-" + eid)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+									ui.TextInput(c.Key("dc-picker-filter-"+eid), &ef.pickerFilter).Placeholder("搜索主机名 / 地址").Grow(1).Padding(7, 10).Radius(8)
+									ui.Box(c.Key("dc-picker-sp-" + eid)).Grow(1)
+									if checked > 0 {
+										ui.Text(c.Key("dc-picker-count-"+eid), fmt.Sprintf("已选 %d 台", checked)).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+									}
+									if appBtn(c, p, "dc-picker-all-"+eid, "全选", btnOpts{kind: btnGhost, small: true, disabled: len(filtered) == 0}).Clicked() {
+										for _, h := range filtered {
+											sel[h.ID] = true
+										}
+									}
+									if appBtn(c, p, "dc-picker-clear-"+eid, "清空", btnOpts{kind: btnGhost, small: true, disabled: checked == 0}).Clicked() {
+										ef.pickerSel = map[string]bool{}
+										sel = ef.pickerSel
+									}
+									if appBtn(c, p, "dc-picker-add-"+eid, fmt.Sprintf("添加所选 (%d)", checked), btnOpts{kind: btnPrimary, small: true, icon: iconPlus, disabled: checked == 0, tip: "把勾选的主机加入目标"}).Clicked() {
+										already := map[string]bool{}
+										for _, tg := range ef.Targets {
+											already[tg.HostID] = true
+										}
+										for _, h := range hosts {
+											if sel[h.ID] && !already[h.ID] {
+												ef.Targets = append(ef.Targets, entryTargetForm{HostID: h.ID})
+												already[h.ID] = true
+											}
+										}
+										ef.pickerSel = map[string]bool{}
+									}
+								})
+								if len(filtered) == 0 {
+									ui.Text(c.Key("dc-picker-empty-"+eid), "没有匹配的可用主机，可调整搜索关键字。").FontSize(12).TextColor(p.TextMuted)
+									return
+								}
+								// 主机卡片网格：整张卡片可点击切换勾选
+								ui.Row(c.Key("dc-picker-chips-" + eid)).FillWidth().Wrap().Gap(8).Children(func() {
+									for _, h := range filtered {
+										h := h
+										active := sel[h.ID]
+										card := ui.ButtonBase(c.Key("dc-picker-chip-"+h.ID)).MinWidth(230).Grow(1).Padding(9, 11).Radius(9).Gap(10).AlignItems(ui.Center).Border(1, p.Border)
+										if active {
+											card.Background(p.AccentSoft).BorderColor(p.AccentBorder)
+										} else {
+											card.Background(p.Inset)
+											if card.Hovered() {
+												card.Background(p.ControlHover)
+											}
+										}
+										card.Children(func() {
+											// 方形勾选框：选中为强调底 + 对勾，未选中为描边方框
+											box := ui.Box(c.Key("dc-picker-box-"+h.ID)).Size(16, 16).Radius(5).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+											if active {
+												box.Background(p.Accent)
+												box.Children(func() {
+													ui.Icon(c, iconCheck).FontSize(11).TextColor(p.AccentText)
+												})
+											} else {
+												box.Border(1.5, p.BorderStrong)
+											}
+											// 名称 + 地址信息
+											col := ui.Column(c.Key("dc-picker-info-" + h.ID)).Grow(1).Gap(2)
+											col.Children(func() {
+												ui.Row(c.Key("dc-picker-name-row-" + h.ID)).AlignItems(ui.Center).Gap(6).Children(func() {
+													nameColor := p.Text
+													if active {
+														nameColor = p.AccentTextSoft
+													}
+													ui.Text(c.Key("dc-picker-name-"+h.ID), hostDisplayName(h)).FontSize(13).FontWeight(600).TextColor(nameColor).SingleLine().MaxWidth(180)
+													if h.Tag != "" {
+														chip(c, "dc-picker-tag-"+h.ID, h.Tag, p.AccentTextSoft, p.AccentSoft, false)
+													}
+												})
+												ui.Text(c.Key("dc-picker-addr-"+h.ID), hostAddrLine(h)).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine()
+											})
+										})
+										if card.Clicked() {
+											sel[h.ID] = !sel[h.ID]
+										}
+									}
+								})
+							})
+						}
+					})
+				}
+				addEntryRow := ui.Row(c.Key("dc-add-entry-row")).FillWidth().Justify(ui.Start)
+				addEntryRow.Children(func() {
+					if appBtn(c, p, "dc-add-entry", "新增产物", btnOpts{kind: btnSecondary, small: true, icon: iconPlus}).Clicked() {
+						a.detail.editEntries = append(a.detail.editEntries, entryForm{ID: uuid.NewString(), Enabled: true, CommandPick: commandPick("", a.savedCommands)})
+					}
+				})
+				ui.Text(c.Key("dc-targets-hint"), "提示：保存配置后生效；动作按钮执行时还可勾选本次操作的目标。").FontSize(11.5).TextColor(p.TextMuted)
+			})
+
+			// 应用待删除：先过滤条目，再按条目过滤目标主机
+			a.applyEntryDrops(dropEntryIDs, dropTargetHosts)
+
+			// ===== 底部保存区（与顶部操作栏的「保存配置」等效） =====
+			ui.Row(c.Key("dc-footer")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				if appBtn(c, p, "dc-save", "保存配置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
+					a.saveDetailConfig()
+				}
+				ui.Text(c.Key("dc-updated"), "最后更新: "+cfg.UpdatedAt).FontSize(12).TextColor(p.TextMuted)
+			})
+		})
+	})
+}
+
+// ---------- “历史”页签 ----------
+
+// triggerLabel 运行触发来源的中文标签。
+func triggerLabel(trigger string) string {
+	switch trigger {
+	case "manual":
+		return "手动"
+	case "schedule":
+		return "定时"
+	case "build":
+		return "打包"
+	case "restart":
+		return "重启"
+	case "upload":
+		return "上传"
+	default:
+		if trigger == "" {
+			return "未知"
+		}
+		return trigger
+	}
+}
+
+// runHostSummary 运行记录 summary 字段里的单台主机结果（与 pipeline.summarizeJSON 的序列化结构一致）。
+type runHostSummary struct {
+	HostName string `json:"host_name"`
+	OK       bool   `json:"ok"`
+	Message  string `json:"message"`
+}
+
+// parseRunSummary 解析 summary JSON；空数组、空串或解析失败时返回 nil。
+func parseRunSummary(s string) []runHostSummary {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "[]" {
+		return nil
+	}
+	var out []runHostSummary
+	if json.Unmarshal([]byte(s), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+// runDurationText 计算起止时间之间的耗时；未结束显示“进行中”，无法解析返回空串。
+func runDurationText(start, finish string) string {
+	if finish == "" {
+		return "进行中"
+	}
+	const layout = "2006-01-02 15:04:05"
+	st, err1 := time.ParseInLocation(layout, start, time.Local)
+	ft, err2 := time.ParseInLocation(layout, finish, time.Local)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	d := ft.Sub(st)
+	if d < 0 {
+		return ""
+	}
+	if d < time.Second {
+		return "<1 秒"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%d 秒", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d 分 %02d 秒", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%d 小时 %02d 分", int(d.Hours()), int(d.Minutes())%60)
+}
+
+// detailHistoryTab “历史”页签：该配置的运行记录，可查看日志或删除记录。
+func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
+	cfg := a.detail.cfg
+	// 过滤出当前配置的运行记录（保持 started_at 倒序）
+	var runs []model.DeployRun
+	for _, r := range a.detail.runs {
+		if r.ConfigID == cfg.ID {
+			runs = append(runs, r)
+		}
+	}
+
+	ui.Column(c.Key("detail-history")).Grow(1).FillWidth().Gap(12).Children(func() {
+		ui.Row(c.Key("hist-head")).AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c.Key("hist-title"), "运行历史").FontSize(14.5).Bold().TextColor(p.Text)
+			chip(c, "hist-count", strconv.Itoa(len(runs))+" 条", p.TextSecondary, p.NeutralSoft, false)
+		})
+
+		if len(runs) == 0 {
+			emptyState(c, p, "hist-empty", iconRefresh, "暂无运行历史", "点击顶部「部署」开始第一次部署。")
+			return
+		}
+
+		a.runList.FollowEnd = false
+		ui.List(c.Key("run-list"), &a.runList, len(runs), func(i int) {
+			r := runs[i]
+			hosts := parseRunSummary(r.Summary)
+			duration := runDurationText(r.StartedAt, r.FinishedAt)
+			// 外层包裹容器用于在虚拟列表项之间留出间距
+			wrap := ui.Column(c.Key("run-wrap-"+r.ID)).FillWidth().Padding(0, 0, 8, 0)
+			wrap.Children(func() {
+				card := p.cardInteractive(ui.Column(c.Key("run-"+r.ID))).FillWidth().Gap(8).Padding(12, 14)
+				card.Children(func() {
+					// 第一行：状态 · 触发 · 编号 · 耗时 · 操作
+					ui.Row(c.Key("run-top-" + r.ID)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						a.statusBadge(c, "run-badge-"+r.ID, r.Status, "")
+						chip(c, "run-trig-"+r.ID, triggerLabel(r.Trigger), p.TextSecondary, p.NeutralSoft, false)
+						ui.Text(c.Key("run-id-"+r.ID), shortID(r.ID)).Font("monospace").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						ui.Box(c.Key("run-id-sp-" + r.ID)).Grow(1)
+						if duration != "" {
+							ui.Text(c.Key("run-dur-"+r.ID), duration).FontSize(12).TextColor(p.TextSecondary).SingleLine()
+						}
+						if appBtn(c, p, "run-view-"+r.ID, "查看日志", btnOpts{kind: btnSecondary, small: true}).Clicked() {
+							a.loadRunLog(r.ID)
+							a.detail.runID = r.ID
+							a.detail.tab = 0
+							a.detail.pickerOpen = false
+							a.detail.logCfgOpen = false
+							a.selectLogView(0)
+						}
+						if appBtn(c, p, "run-del-"+r.ID, "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
+							if err := a.store.DeleteRun(r.ID); err != nil {
+								a.toast("删除运行记录失败: "+err.Error(), false)
+							} else {
+								if a.detail.runID == r.ID {
+									a.detail.runID = ""
+								}
+								a.refreshDetailData()
+								a.reloadSnapshots()
+								a.toast("运行记录已删除", true)
+							}
+						}
+					})
+					// 第二行：起止时间 + 主机结果
+					ui.Row(c.Key("run-sub-" + r.ID)).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
+						ui.Text(c.Key("run-start-"+r.ID), "开始 "+r.StartedAt).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						fin := r.FinishedAt
+						if fin == "" {
+							fin = "—"
+						}
+						ui.Text(c.Key("run-end-"+r.ID), "结束 "+fin).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						if len(hosts) > 0 {
+							hostRow := ui.Row(c.Key("run-hosts-" + r.ID)).Grow(1).Wrap().Gap(6).AlignItems(ui.Center)
+							hostRow.Children(func() {
+								for _, hs := range hosts {
+									dot := p.SuccessText
+									if !hs.OK {
+										dot = p.DangerText
+									}
+									hc := ui.Row(c.Key("run-host-"+r.ID+"-"+hs.HostName)).Padding(2, 8).Radius(999).Background(p.NeutralSoft).Gap(5).AlignItems(ui.Center)
+									hc.Children(func() {
+										ui.Box(c.Key("run-host-dot-"+r.ID+"-"+hs.HostName)).Size(6, 6).Radius(3).Background(dot)
+										ui.Text(c.Key("run-host-name-"+r.ID+"-"+hs.HostName), hs.HostName).FontSize(11).TextColor(p.TextSecondary).SingleLine().Tooltip(hs.Message)
+									})
+								}
+							})
+						} else if r.Status == "running" {
+							ui.Text(c.Key("run-local-"+r.ID), "执行中…").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						} else {
+							ui.Text(c.Key("run-local-"+r.ID), "本地构建，无目标主机").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+						}
+					})
+				})
+			})
+		}).Grow(1).FillWidth()
+	})
+}
+
+// ---------- “定时任务”页签 ----------
+
+// detailSchedulesTab “定时任务”页签：列出该配置的 cron 任务，支持新增 / 启停 / 删除。
+// 每次修改后都会发送 ReloadSchedulesCmd 让后台调度器重建任务表。
+func (a *App) detailSchedulesTab(c *ui.Context, t *ui.Theme, p appPalette) {
+	cfg := a.detail.cfg
+
+	ui.Scroll(c.Key("detail-sched-scroll")).Grow(1).FillWidth().Children(func() {
+		ui.Column(c.Key("detail-sched-col")).FillWidth().Gap(12).Padding(0, 2, 12, 0).Children(func() {
+			// ---- 新增表单卡片 ----
+			addCard := p.card(ui.Column(c.Key("sched-add-card"))).FillWidth().Gap(12).Padding(18, 20)
+			addCard.Children(func() {
+				sectionTitle(c, p, "sched-add-head", "新增定时任务", "Cron 使用 6 段格式：秒 分 时 日 月 周，例如 0 0 3 * * * 表示每天 03:00:00 自动部署", iconPlus)
+				ui.Row(c.Key("sched-add-row")).AlignItems(ui.Center).Gap(12).Children(func() {
+					ui.TextInput(c.Key("sched-cron"), &a.detail.newCron).Placeholder("0 0 3 * * *").Width(280).Font("monospace").Padding(7, 10).Radius(8)
+					ui.Checkbox(c.Key("sched-enabled"), &a.detail.newSchedEnabled, "启用")
+					ui.Box(c.Key("sched-add-sp")).Grow(1)
+					if appBtn(c, p, "sched-add-btn", "添加定时任务", btnOpts{kind: btnPrimary, icon: iconPlus}).Clicked() {
+						a.addSchedule()
+					}
+				})
+			})
+
+			// ---- 已有任务列表 ----
+			count := 0
+			for _, sch := range a.detail.schedules {
+				if sch.ConfigID != cfg.ID {
+					continue
+				}
+				count++
+				sch := sch // 拷贝一份供闭包使用
+				last := sch.LastRunAt
+				if last == "" {
+					last = "从未执行"
+				}
+				row := p.cardInteractive(ui.Row(c.Key("sched-"+sch.ID))).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center)
+				row.Children(func() {
+					cronBox := ui.Row(c.Key("sched-cron-box-"+sch.ID)).Padding(4, 10).Radius(8).Background(p.Control).Border(1, p.Border).AlignItems(ui.Center)
+					cronBox.Children(func() {
+						ui.Text(c.Key("sched-cron-"+sch.ID), sch.Cron).Font("monospace").FontSize(12.5).TextColor(p.Text).Width(170)
+					})
+					if sch.Enabled {
+						a.statusBadge(c, "sched-st-"+sch.ID, "success", "启用")
+					} else {
+						a.statusBadge(c, "sched-st-"+sch.ID, "", "已停用")
+					}
+					ui.Text(c.Key("sched-last-"+sch.ID), "上次执行: "+last).FontSize(12).TextColor(p.TextMuted).Grow(1).SingleLine()
+					// 启停切换
+					toggleLabel := "停用"
+					if !sch.Enabled {
+						toggleLabel = "启用"
+					}
+					if appBtn(c, p, "sched-toggle-"+sch.ID, toggleLabel, btnOpts{kind: btnSecondary, small: true}).Clicked() {
+						a.toggleSchedule(sch)
+					}
+					if appBtn(c, p, "sched-del-"+sch.ID, "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
+						a.deleteSchedule(sch)
+					}
+				})
+			}
+			if count == 0 {
+				ui.Text(c.Key("sched-empty"), "该配置还没有定时任务，可在上方添加第一条定时任务。").FontSize(12.5).TextColor(p.TextMuted).Padding(4, 2)
+			}
+		})
+	})
+}
+
+// addSchedule 校验并新增一条定时任务。
+func (a *App) addSchedule() {
+	cronExpr := strings.TrimSpace(a.detail.newCron)
+	if cronExpr == "" {
+		a.toast("请填写 Cron 表达式", false)
+		return
+	}
+	// 用与调度器相同的解析规则做一次本地校验（6 段：秒 分 时 日 月 周）
+	parser := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+	if _, err := parser.Parse(cronExpr); err != nil {
+		a.toast("Cron 表达式无效: "+err.Error(), false)
+		return
+	}
+	cfg := a.detail.cfg
+	sch := &model.Schedule{
+		ID:         uuid.NewString(),
+		ConfigID:   cfg.ID,
+		ConfigName: cfg.Name,
+		Cron:       cronExpr,
+		Enabled:    a.detail.newSchedEnabled,
+	}
+	if err := a.store.UpsertSchedule(sch); err != nil {
+		a.toast("保存定时任务失败: "+err.Error(), false)
+		return
+	}
+	a.detail.newCron = ""
+	a.send(&events.ReloadSchedulesCmd{})
+	a.refreshDetailData()
+	a.toast("定时任务已添加", true)
+}
+
+// toggleSchedule 切换定时任务的启用/停用状态。
+func (a *App) toggleSchedule(sch model.Schedule) {
+	sch.Enabled = !sch.Enabled
+	if err := a.store.UpsertSchedule(&sch); err != nil {
+		a.toast("更新定时任务失败: "+err.Error(), false)
+		return
+	}
+	a.send(&events.ReloadSchedulesCmd{})
+	a.refreshDetailData()
+	if sch.Enabled {
+		a.toast("定时任务已启用", true)
+	} else {
+		a.toast("定时任务已停用", true)
+	}
+}
+
+// deleteSchedule 删除定时任务。
+func (a *App) deleteSchedule(sch model.Schedule) {
+	if err := a.store.DeleteSchedule(sch.ID); err != nil {
+		a.toast("删除定时任务失败: "+err.Error(), false)
+		return
+	}
+	a.send(&events.ReloadSchedulesCmd{})
+	a.refreshDetailData()
+	a.toast("定时任务已删除", true)
+}

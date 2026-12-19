@@ -1,0 +1,8 @@
+{
+  "name": "Deploy Toolkit",
+  "identifier": "com.deploytoolkit.app",
+  "publisher": "itaotaojy",
+  "version": "0.1.0",
+  "main": "./cmd/toolkit",
+  "out": "build"
+}
