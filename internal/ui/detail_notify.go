@@ -87,6 +87,9 @@ func (a *App) loadDetailNotifyRules(configID string) {
 
 // saveDetailNotifyRules 保存「通知」页签的全部规则。
 func (a *App) saveDetailNotifyRules() bool {
+	if a.writeBlocked() {
+		return false
+	}
 	cfgID := a.detail.cfg.ID
 	channels, err := a.store.ListNotifyChannels()
 	if err != nil {

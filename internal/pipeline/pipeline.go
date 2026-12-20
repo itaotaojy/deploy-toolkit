@@ -87,6 +87,39 @@ func (d *Deps) Stop(runID string) {
 	}
 }
 
+// ActiveRuns 返回当前登记中的运行数量（含部署/构建/上传等）。
+func (d *Deps) ActiveRuns() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.stopMap)
+}
+
+// StopAll 取消全部登记中的运行，返回被取消的 runID 列表（服务优雅停机用）。
+func (d *Deps) StopAll() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := make([]string, 0, len(d.stopMap))
+	for id, cancel := range d.stopMap {
+		cancel()
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// WaitIdle 等待全部运行结束，最多等待 timeout；超时返回 false。
+func (d *Deps) WaitIdle(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if d.ActiveRuns() == 0 {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // HostSummary 单台主机部署结果汇总。
 type HostSummary struct {
 	HostID     string

@@ -144,6 +144,48 @@ type ProbeToolchainCmd struct {
 
 func (*ProbeToolchainCmd) commandKind() string { return "ProbeToolchain" }
 
+// ServiceStatusCmd 设置页「后台服务」：查询 Windows 服务状态与 ready 信息。
+type ServiceStatusCmd struct{}
+
+func (*ServiceStatusCmd) commandKind() string { return "ServiceStatus" }
+
+// ServiceActionCmd 设置页「后台服务」：安装/卸载/启停/重启/切换启动类型（UAC 提权执行 dtk CLI）。
+type ServiceActionCmd struct {
+	Action    string // install | uninstall | start | stop | restart | set-start
+	DataDir   string // 安装时的数据目录（空=默认 C:\ProgramData\DeployToolkit）
+	Migrate   bool   // 安装时迁移当前桌面数据
+	StartType string // auto | delayed | manual
+	Account   string // LocalSystem | LocalService | 自定义账号
+	Purge     bool   // 卸载时同时删除数据目录
+}
+
+func (*ServiceActionCmd) commandKind() string { return "ServiceAction" }
+
+// ServiceStatusResult Windows 服务状态查询结果。
+type ServiceStatusResult struct {
+	Installed bool   // 是否已安装 DeployToolkit 服务
+	State     string // not_installed | stopped | start_pending | running | stop_pending | paused | unknown
+	StartType string // auto | delayed_auto | manual | disabled | unknown
+	Account   string // 运行账户
+	PID       uint32 // 服务进程 PID
+	Ready     bool   // service.ready 是否有效且 PID 一致
+	Version   string // ready 中的版本
+	StartedAt string // ready 中的启动时间
+	DataDir   string // 服务数据目录
+	Error     string // 查询失败信息（非空时表示查询本身失败）
+}
+
+func (ServiceStatusResult) eventKind() string { return "ServiceStatusResult" }
+
+// ServiceActionResult 服务操作（提权 CLI）执行结果。
+type ServiceActionResult struct {
+	Action  string
+	OK      bool
+	Message string
+}
+
+func (ServiceActionResult) eventKind() string { return "ServiceActionResult" }
+
 // ToolchainProbeResult 工具链检测结果（仅展示，不持久化）。
 type ToolchainProbeResult struct {
 	Kind    string

@@ -97,6 +97,9 @@ func (a *App) exportData(kind dataTransferKind) {
 
 // importData 打开 JSON 文件，按类别合并导入，随后刷新界面快照。
 func (a *App) importData(kind dataTransferKind) {
+	if a.writeBlocked() {
+		return
+	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Parent:      a.win,
 		Title:       "选择 JSON 文件",

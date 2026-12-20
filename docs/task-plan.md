@@ -72,13 +72,13 @@
 
 ### P3 Windows 服务模式
 
-- [ ] **T-S-01**（UI 先行）更新 `ui-design.md` 服务卡片章节；设置页「后台服务」卡片（未安装/已停止/运行中/异常状态、按钮组、确认弹窗、托盘开关），截图用例覆盖各状态。
-- [ ] **T-S-02** 启动逻辑重构：`cmd/toolkit/main.go` 初始化拆到 `internal/appinit`（headless，不依赖 MyGo UI/事件通道）；`cmd/dtk` 控制台二进制骨架（`service`/`run` 子命令）。
-- [ ] **T-S-03** `internal/winservice`：状态查询、安装（CreateService + 延迟启动 + 故障恢复 5s/30s/60s + 事件日志源）、卸载、启停、`status --json`。
-- [ ] **T-S-04** 服务入口：`svc.Run` ServiceMain、优雅停机 30s、`service.ready`、`instance.lock` 单实例互斥、关键事件写 Windows 事件日志。
-- [ ] **T-S-05** 数据目录与迁移：`C:\ProgramData\DeployToolkit`、`config.yaml`、`--migrate` 复制（db/master.key/known_hosts/logs）、目录 ACL。
-- [ ] **T-S-06** GUI 服务卡片接线：检测服务状态、UAC 提权执行 `dtk service ...`、运行中横幅提示与服务互斥降级。
-- [ ] **T-S-07** 服务模式降级：系统通知跳过；升级替换 `pending-update` 流程。
+- [x] **T-S-01**（UI 先行）更新 `ui-design.md` 服务卡片章节；设置页「后台服务」卡片（未安装/已停止/运行中/异常状态、按钮组、确认弹窗、托盘开关），截图用例覆盖各状态。
+- [x] **T-S-02** 启动逻辑重构：`cmd/toolkit/main.go` 初始化拆到 `internal/appinit`（headless，不依赖 MyGo UI/事件通道）；`cmd/dtk` 控制台二进制骨架（`service`/`run` 子命令）。
+- [x] **T-S-03** `internal/winservice`：状态查询、安装（CreateService + 延迟启动 + 故障恢复 5s/30s/60s + 事件日志源）、卸载、启停、`status --json`。
+- [x] **T-S-04** 服务入口：`svc.Run` ServiceMain、优雅停机 30s、`service.ready`、`instance.lock` 单实例互斥、关键事件写 Windows 事件日志。
+- [x] **T-S-05** 数据目录与迁移：`C:\ProgramData\DeployToolkit`、`config.yaml`、`--migrate` 复制（db/master.key/known_hosts/logs）、目录 ACL。
+- [x] **T-S-06** GUI 服务卡片接线：检测服务状态、UAC 提权执行 `dtk service ...`、运行中横幅提示与服务互斥降级。
+- [x] **T-S-07** 服务模式降级：系统通知跳过；升级替换 `pending-update` 流程。
 - [ ] **T-S-08**（P1）托盘模式：关窗最小化托盘、托盘菜单、退出确认。
 
 ### P4 插件市场
@@ -101,5 +101,6 @@
 | Iter 1（已完成） | P0 UI 设计 + P1 通知：T-N-01/02/03 | `go vet/test` 通过；设置页可见通知渠道卡片，可新增/编辑/删除/发送测试到钉钉/企微/飞书/通用 Webhook；截图走查通过 |
 | Iter 2（已完成） | T-N-04~08 | 部署结束按规则推送到 IM；失败带摘要；发送记录可查可重发；旧 hook_url 迁移；系统 Toast 可用 |
 | Iter 3（已完成） | P2 构建：T-B-01~09 | 四种项目可识别、可构建、可取消；配置页动态表单截图通过 |
-| Iter 4（下一步） | P3 服务：T-S-01~07 | 安装为 Windows 服务后无人值守执行定时部署；GUI 卡片各状态正确；`--migrate` 数据可用 |
-| Iter 5+ | P4 插件市场：T-P-01~07 | 示例插件从打包→安装→流水线执行全链路通过 |
+| Iter 4（已完成） | P3 服务：T-S-01~07 | 服务卡片/弹窗/横幅截图走查通过；`dtk service status --json` 可用；appinit/winservice/instance/updater/cli 单测通过；后台服务命令通过 UAC 提权执行 |
+| Iter 5（下一步） | P4 插件市场：T-P-01~07 | 示例插件从打包→安装→流水线执行全链路通过 |
+| 后续（P1） | T-S-08 托盘模式 | 关窗最小化托盘、托盘菜单、退出确认 |

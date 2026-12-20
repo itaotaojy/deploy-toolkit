@@ -41,6 +41,11 @@ func newInteractionApp(t *testing.T) *App {
 	pool := ssh.NewPool(filepath.Join(dir, "known_hosts"))
 	deps := pipeline.NewDeps(db, pool, evt, dir, filepath.Join(dir, "logs", "runs"))
 	app := NewApp(backend.New(deps), db)
+	// 丢弃启动时的服务状态查询命令（测试关注后续交互命令）
+	select {
+	case <-app.be.Cmd:
+	default:
+	}
 	app.activeRun = map[string]string{"cfg-beta": "run-running-1"}
 	app.reloadSnapshots()
 	return app

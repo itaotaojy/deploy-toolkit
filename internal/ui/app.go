@@ -133,6 +133,25 @@ type App struct {
 	// toolProbe 最近一次「检测」的结果：kind -> 展示文本（受 a.mu 保护，不持久化）
 	toolProbe map[string]string
 
+	// ---------- 设置页「后台服务」状态（受 a.mu 保护，由 ServiceStatusResult / ServiceActionResult 更新） ----------
+	svcLoaded    bool               // 是否已收到过一次状态查询结果
+	svcState     string             // not_installed | stopped | start_pending | running | stop_pending | paused | error | unknown
+	svcStartType string             // delayed_auto | auto | manual | disabled | unknown
+	svcAccount   string             // 运行账户
+	svcPID       uint32             // 服务进程 PID
+	svcReady     bool               // service.ready 是否有效
+	svcVersion   string             // ready 中的版本
+	svcStartedAt string             // ready 中的启动时间
+	svcDataDir   string             // 服务数据目录
+	svcErr       string             // 状态查询错误
+	svcBusy      string             // 正在执行的服务操作 action（空=空闲；UI 显示「处理中…」并禁用按钮）
+	svcActionErr string             // 最近一次服务操作失败信息（展示在卡片/弹窗内）
+	svcNextPoll  time.Time          // 启动中/停止中下一次自动重查时间（主线程读写）
+	svcPollLeft  int                // 启动中/停止中自动重查剩余次数（受 a.mu 保护）
+	svcModal     string             // 确认弹窗："" | install | uninstall
+	svcInstall   serviceInstallForm // 安装确认弹窗表单
+	svcPurge     bool               // 卸载确认弹窗：同时删除数据目录
+
 	// ---------- 主机管理内联编辑表单 ----------
 	editingHost bool
 	hf          hostForm
@@ -214,6 +233,7 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 		tailLines:       map[string][]logLine{},
 		tailActive:      map[string]bool{},
 		notifyTesting:   map[string]bool{},
+		svcInstall:      serviceInstallForm{Migrate: true, StartType: "delayed", Account: "LocalSystem"},
 	}
 	a.loadSettingsForm()
 	// 通知分发器入队/发送结果变化时，排队到主线程刷新通知记录并重绘
@@ -223,6 +243,10 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 		})
 	}
 	go a.pump()
+	// 启动后查询一次 Windows 服务状态（未安装时卡片显示「未安装」）
+	if be != nil {
+		a.send(&events.ServiceStatusCmd{})
+	}
 	return a
 }
 
@@ -435,6 +459,38 @@ func (a *App) apply(evt events.UiEvent) {
 			a.setToastLocked("检测失败："+e.Message, false)
 		}
 
+	case events.ServiceStatusResult:
+		// 后台服务状态查询结果（进入设置页、每次服务操作后自动刷新）
+		a.svcLoaded = true
+		a.svcState = e.State
+		a.svcStartType = e.StartType
+		a.svcAccount = e.Account
+		a.svcPID = e.PID
+		a.svcReady = e.Ready
+		a.svcVersion = e.Version
+		a.svcStartedAt = e.StartedAt
+		a.svcDataDir = e.DataDir
+		a.svcErr = e.Error
+		if e.State != "start_pending" && e.State != "stop_pending" {
+			a.svcPollLeft = 0
+		}
+		// 服务运行中：桌面端进入只读管理前端（首页顶部横幅 + 写操作拦截）
+		if e.State == "running" {
+			a.svcPollLeft = 0
+		}
+
+	case events.ServiceActionResult:
+		// 服务操作（提权 CLI）结果：清除处理中状态、提示并收场弹窗
+		a.svcBusy = ""
+		a.svcActionErr = ""
+		if e.OK {
+			a.svcModal = ""
+			a.setToastLocked("服务操作："+e.Message, true)
+		} else {
+			a.svcActionErr = e.Message
+			a.setToastLocked("服务操作失败："+e.Message, false)
+		}
+
 	case events.UpdateCheckResult:
 		// “检查更新”结果：写入设置页版本更新状态，并弹一条 toast
 		a.upd.checking = false
@@ -633,6 +689,10 @@ func (a *App) view(c *ui.Context) {
 
 		// 2) 内容区：按当前页签渲染对应页面
 		ui.Column(c.Key("content")).Grow(1).FillWidth().Padding(20, 24).Children(func() {
+			// 全局横幅：后台服务运行中（只读管理前端提示）
+			if a.serviceRunning() {
+				a.serviceBanner(c, p)
+			}
 			switch a.navTab {
 			case 1:
 				a.hostsPage(c)
@@ -650,6 +710,8 @@ func (a *App) view(c *ui.Context) {
 		})
 		// 4) 任务结束/失败结果弹窗（全局遮罩层）
 		a.resultModal(c, p)
+		// 5) 后台服务安装/卸载确认弹窗
+		a.serviceModals(c, p)
 	})
 }
 

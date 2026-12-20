@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -276,6 +277,49 @@ func TestScreens(t *testing.T) {
 		shotSize(name, dark, 1360, 860, setup)
 	}
 
+	// shotView 用自定义视图渲染局部组件（服务卡片/横幅/弹窗等），便于走查单个组件状态
+	shotView := func(name string, dark bool, w, h int, build func(c *ui.Context)) {
+		view := func(c *ui.Context) {
+			_, p := app.theme(c)
+			ui.Column(c.Key("root")).Fill().Background(p.Canvas).Padding(24, 24).Children(func() {
+				build(c)
+			})
+		}
+		tt := ui.NewTester(view, w, h)
+		tt.SetDark(dark)
+		tt.Frame()
+		img := tt.Image()
+		f, err := os.Create(filepath.Join(outDir, name+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSvc := func(state, startType string, pid uint32, ready bool, errText string) {
+		app.svcLoaded = true
+		app.svcState = state
+		app.svcStartType = startType
+		app.svcAccount = "LocalSystem"
+		app.svcPID = pid
+		app.svcReady = ready
+		app.svcVersion = ""
+		app.svcStartedAt = ""
+		app.svcDataDir = `C:\ProgramData\DeployToolkit`
+		app.svcErr = errText
+		app.svcBusy = ""
+		app.svcActionErr = ""
+		app.svcModal = ""
+		app.svcPurge = false
+		if state == "running" {
+			app.svcVersion = "2.4.0"
+			app.svcStartedAt = time.Now().Add(-3*time.Hour - 12*time.Minute).Format("2006-01-02 15:04:05")
+		}
+	}
+	_ = setSvc
+
 	// 宽屏（接近真实最大化窗口）下的布局检查：主导航应保持居中、卡片按 3 列以上排布
 	shotSize("home-wide-dark", true, 1920, 1100, func() { app.navTab = 0; app.detailOpen = false; app.scene = viewModeCard; app.cfgFilter = "" })
 	for _, mode := range []struct {
@@ -351,13 +395,13 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2250, func() {
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2520, func() {
 			app.navTab = 2
 			app.editingHost = false
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
 		})
-		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 2700, func() {
+		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 2960, func() {
 			app.navTab = 2
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
@@ -369,7 +413,7 @@ func TestScreens(t *testing.T) {
 				"python": "✗ 未找到 Python（已尝试：设置页路径；PATH 中未找到 python3 / python）",
 			}
 		})
-		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2700, func() {
+		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2960, func() {
 			app.navTab = 2
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
@@ -398,6 +442,50 @@ func TestScreens(t *testing.T) {
 			app.notifyFormErr = "消息地址必须以 http:// 或 https:// 开头"
 			app.notifyFormErrSig = notifyFormSig(app.notifyFormN)
 		})
+		// ---------- Iter 4：后台服务卡片各状态 / 弹窗 / 运行中横幅 ----------
+		shotView("settings-service-not-installed-"+mode.suffix, mode.dark, 1120, 320, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			_, p := app.theme(c)
+			app.serviceCard(c, p)
+		})
+		shotView("settings-service-stopped-"+mode.suffix, mode.dark, 1120, 320, func(c *ui.Context) {
+			setSvc("stopped", "delayed_auto", 0, false, "")
+			_, p := app.theme(c)
+			app.serviceCard(c, p)
+		})
+		shotView("settings-service-running-"+mode.suffix, mode.dark, 1120, 320, func(c *ui.Context) {
+			setSvc("running", "delayed_auto", 8124, true, "")
+			_, p := app.theme(c)
+			app.serviceCard(c, p)
+		})
+		shotView("settings-service-error-"+mode.suffix, mode.dark, 1120, 320, func(c *ui.Context) {
+			setSvc("paused", "manual", 0, false, "")
+			_, p := app.theme(c)
+			app.serviceCard(c, p)
+		})
+		shotView("service-install-modal-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.svcInstall = serviceInstallForm{Migrate: true, StartType: "delayed", Account: "LocalSystem"}
+			app.svcModal = "install"
+			_, p := app.theme(c)
+			app.serviceModals(c, p)
+		})
+		shotView("service-uninstall-modal-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setSvc("running", "delayed_auto", 8124, true, "")
+			app.svcPurge = false
+			app.svcModal = "uninstall"
+			_, p := app.theme(c)
+			app.serviceModals(c, p)
+		})
+		shot("home-service-banner-"+mode.suffix, mode.dark, func() {
+			setSvc("running", "delayed_auto", 8124, true, "")
+			app.navTab = 0
+			app.detailOpen = false
+			app.scene = viewModeCard
+			app.cfgFilter = ""
+		})
+		// 恢复默认（未安装）服务状态，避免影响后续详情页截图
+		setSvc("not_installed", "unknown", 0, false, "")
 		shot("detail-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])

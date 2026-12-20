@@ -707,6 +707,9 @@ func (a *App) closeTailTab(target detailLogTab) {
 
 // addLogSource 把“主机 + 路径”添加为该配置的日志源并持久化。
 func (a *App) addLogSource() {
+	if a.writeBlocked() {
+		return
+	}
 	hosts := a.snapshotHosts()
 	h := a.findHostByLabel(hosts, a.detail.newLogHost)
 	path := strings.TrimSpace(a.detail.newLogPath)
@@ -739,6 +742,9 @@ func (a *App) addLogSource() {
 
 // removeLogSource 移除匹配的日志源并持久化；若对应 tail 已打开则一并关闭。
 func (a *App) removeLogSource(removed model.LogSource) {
+	if a.writeBlocked() {
+		return
+	}
 	idx := -1
 	for i, ls := range a.detail.logSources {
 		if ls.HostID == removed.HostID && ls.Path == removed.Path {

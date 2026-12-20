@@ -1048,6 +1048,9 @@ func splitCommandLines(s string) []string {
 
 // saveDetailConfig 校验并保存“配置详情”表单（含产物与多个目标主机配置）。
 func (a *App) saveDetailConfig() {
+	if a.writeBlocked() {
+		return
+	}
 	f := a.detail.form
 	if strings.TrimSpace(f.Name) == "" {
 		a.toast("配置名称不能为空", false)
@@ -1591,6 +1594,9 @@ func (a *App) detailSchedulesTab(c *ui.Context, t *ui.Theme, p appPalette) {
 
 // addSchedule 校验并新增一条定时任务。
 func (a *App) addSchedule() {
+	if a.writeBlocked() {
+		return
+	}
 	cronExpr := strings.TrimSpace(a.detail.newCron)
 	if cronExpr == "" {
 		a.toast("请填写 Cron 表达式", false)
@@ -1622,6 +1628,9 @@ func (a *App) addSchedule() {
 
 // toggleSchedule 切换定时任务的启用/停用状态。
 func (a *App) toggleSchedule(sch model.Schedule) {
+	if a.writeBlocked() {
+		return
+	}
 	sch.Enabled = !sch.Enabled
 	if err := a.store.UpsertSchedule(&sch); err != nil {
 		a.toast("更新定时任务失败: "+err.Error(), false)
@@ -1638,6 +1647,9 @@ func (a *App) toggleSchedule(sch model.Schedule) {
 
 // deleteSchedule 删除定时任务。
 func (a *App) deleteSchedule(sch model.Schedule) {
+	if a.writeBlocked() {
+		return
+	}
 	if err := a.store.DeleteSchedule(sch.ID); err != nil {
 		a.toast("删除定时任务失败: "+err.Error(), false)
 		return

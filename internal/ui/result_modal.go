@@ -17,6 +17,10 @@ var notifyModeLabels = []string{"应用内弹窗", "Windows 弹窗", "系统 Toa
 
 // notifyRunFinished 在任务结束/失败时按设置弹出结果提示（主线程调用）。
 func (a *App) notifyRunFinished(runID string, ok bool) {
+	// 后台服务运行中：服务进程内无法显示桌面通知，直接跳过（仅 Webhook 渠道生效）
+	if a.serviceRunning() {
+		return
+	}
 	mode := a.setNotifyMode
 	if mode == "" {
 		mode = "app"
@@ -229,6 +233,10 @@ func (a *App) notifyCard(c *ui.Context, p appPalette) {
 			desc = "关闭：任务结束或失败时不弹窗，仅在应用内保留底部提示条与部署日志。"
 		}
 		ui.Text(c.Key("notify-desc"), desc).FontSize(11.5).TextColor(p.TextMuted).MaxLines(2)
+		if a.serviceRunning() {
+			ui.Text(c.Key("notify-svc-note"), "后台服务运行中：服务进程内无法显示桌面通知（应用内弹窗 / Windows 弹窗 / Toast），仅 Webhook 通知渠道生效。").
+				FontSize(11.5).TextColor(p.WarningText)
+		}
 	})
 
 	// 分段控件切换：立即保存并持久化

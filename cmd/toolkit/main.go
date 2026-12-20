@@ -1,72 +1,39 @@
 // Deploy Toolkit —— Go + MyGo 重构版桌面部署工具。
-// 入口：初始化数据目录 / 日志 / SQLite / SSH 连接池 / 后台调度，再启动 MyGo 界面。
+// 入口：初始化数据目录 / 日志 / SQLite / SSH 连接池 / 后台调度（见 internal/appinit），再启动 MyGo 界面。
+// 若以 `service …` 参数启动（GUI 提权安装/管理服务时复用本可执行文件），则转交控制台 CLI 处理。
 package main
 
 import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
+	"time"
 
-	"deploy-toolkit-go/internal/backend"
-	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/appinit"
+	"deploy-toolkit-go/internal/cli"
+	"deploy-toolkit-go/internal/instance"
 	"deploy-toolkit-go/internal/logging"
-	"deploy-toolkit-go/internal/pipeline"
-	"deploy-toolkit-go/internal/ssh"
-	"deploy-toolkit-go/internal/store"
 	"deploy-toolkit-go/internal/ui"
-	"deploy-toolkit-go/internal/updater"
 )
 
 func main() {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = os.TempDir()
+	args := os.Args[1:]
+	// 控制台子命令（service / run）走 CLI 实现：GUI 通过 UAC 提权自身执行 `service install` 等操作。
+	if len(args) > 0 && (args[0] == "service" || args[0] == "run") {
+		os.Exit(cli.Main(args, os.Stdout, os.Stderr))
 	}
-	dataDir := filepath.Join(home, ".deploy-toolkit-rs")
-	logsDir := filepath.Join(dataDir, "logs")
-	runsDir := filepath.Join(logsDir, "runs")
-	_ = os.MkdirAll(runsDir, 0o700)
 
-	// 初始化软件自身日志：logs/dtk.log 按天滚动，logs/crash.log 记录运行时崩溃堆栈；
-	// 软件自身日志最多保留 3 天（启动时与滚动时自动清理）。
-	cleanupLog, err := logging.Init(logsDir)
+	core, err := appinit.Init(appinit.Options{ServiceMode: false, Owner: instance.OwnerGUI})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "初始化日志失败:", err)
-	} else {
-		// 先注册清理，再注册崩溃捕获：defer 为后进先出，
-		// 这样 panic 时 RecoverAndExit 会先于 cleanupLog 执行，日志文件仍处于打开状态。
-		defer cleanupLog()
-	}
-	// 捕获主线程（含 MyGo 界面事件循环回调）的未捕获 panic：写入日志后以退出码 2 退出。
-	defer logging.RecoverAndExit()
-	updater.CleanupStaleOldBinary()
-
-	db, err := store.New(filepath.Join(dataDir, "deploy-toolkit-rs.db"))
-	if err != nil {
-		slog.Error("初始化 SQLite 失败", "err", err)
+		fmt.Fprintln(os.Stderr, "启动失败:", err)
 		os.Exit(1)
 	}
-	defer db.Close()
+	// defer 后进先出：先注册 Shutdown，再注册 RecoverAndExit，
+	// 保证 panic 时日志仍在打开状态就被写入。
+	defer core.Shutdown(10 * time.Second)
+	defer logging.RecoverAndExit()
 
-	// 部署运行日志按设置页配置的天数清理；软件自身日志在 CleanupOldLogs 内固定按 3 天清理。
-	if retention, _ := db.GetSettingInt64("log_retention_days", 14); retention >= 0 {
-		logging.CleanupOldLogs(logsDir, runsDir, retention)
-	}
-
-	evt := make(chan events.UiEvent, 256)
-	pool := ssh.NewPool(filepath.Join(dataDir, "known_hosts"))
-	deps := pipeline.NewDeps(db, pool, evt, dataDir, runsDir)
-	if v, _ := db.GetSetting("insecure_hostkey"); v == "1" {
-		deps.Insecure.Store(true)
-	}
-
-	be := backend.New(deps)
-	be.Start()
-	defer be.Stop()
-
-	app := ui.NewApp(be, db)
-	slog.Info("启动 Deploy Toolkit", "data_dir", dataDir)
+	app := ui.NewApp(core.Backend, core.DB)
 	if err := app.Run(); err != nil {
 		slog.Error("界面退出", "err", err)
 		os.Exit(1)

@@ -193,6 +193,9 @@ func (a *App) validateNotifyForm(f notifyChannelForm) (field, msg string) {
 
 // saveNotifyForm 校验并保存表单；返回是否成功以及保存后的渠道 ID。
 func (a *App) saveNotifyForm() (string, bool) {
+	if a.writeBlocked() {
+		return "", false
+	}
 	f := a.notifyFormN
 	if field, msg := a.validateNotifyForm(f); field != "" {
 		a.notifyFormErrField = field
@@ -407,6 +410,10 @@ func (a *App) notifyChannelRow(c *ui.Context, p appPalette, ch model.NotifyChann
 			if a.notifyConfirmDel == ch.ID {
 				if appBtn(c, p, "nch-del-confirm-"+ch.ID, "确认删除", btnOpts{kind: btnDanger, icon: iconTrash, small: true}).Clicked() {
 					a.notifyConfirmDel = ""
+					if a.writeBlocked() {
+						a.invalidate()
+						return
+					}
 					if err := a.store.DeleteNotifyChannel(ch.ID); err != nil {
 						a.toast("删除失败："+err.Error(), false)
 					} else {

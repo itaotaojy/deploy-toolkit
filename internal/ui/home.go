@@ -392,6 +392,9 @@ func (a *App) homeListToolbar(c *ui.Context, p appPalette, filtered []homeItem) 
 
 // deleteSelectedConfigs 批量删除勾选的部署配置；正在运行的配置跳过不删。
 func (a *App) deleteSelectedConfigs() {
+	if a.writeBlocked() {
+		return
+	}
 	if len(a.selectedCfgIDs) == 0 {
 		return
 	}

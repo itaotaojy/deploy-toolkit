@@ -154,6 +154,9 @@ func (a *App) hostBulkToolbar(c *ui.Context, p appPalette, hosts []model.Host, p
 
 // deleteSelectedHosts 批量删除勾选的主机。
 func (a *App) deleteSelectedHosts() {
+	if a.writeBlocked() {
+		return
+	}
 	if len(a.selectedHostIDs) == 0 {
 		return
 	}
@@ -280,6 +283,9 @@ func (a *App) cmdBulkToolbar(c *ui.Context, p appPalette, commands []string) {
 
 // deleteSelectedCommands 批量删除勾选的命令库条目。
 func (a *App) deleteSelectedCommands() {
+	if a.writeBlocked() {
+		return
+	}
 	if len(a.selectedCmdIDs) == 0 {
 		return
 	}
@@ -305,6 +311,9 @@ func (a *App) deleteSelectedCommands() {
 
 // saveDraftCommand 把命令库草稿保存到 SQLite，并刷新界面快照。
 func (a *App) saveDraftCommand() {
+	if a.writeBlocked() {
+		return
+	}
 	cmd := strings.TrimSpace(a.cmdDraft)
 	if cmd == "" {
 		a.toast("命令内容不能为空", false)
@@ -323,6 +332,9 @@ func (a *App) saveDraftCommand() {
 
 // saveCurrentCommand 保存详情页当前产物命令到命令库（复用）。
 func (a *App) saveCurrentCommand(cmd string) {
+	if a.writeBlocked() {
+		return
+	}
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		a.toast("命令内容不能为空", false)
@@ -799,7 +811,12 @@ func (a *App) formField(c *ui.Context, label string, build func(in *ui.Element))
 func (a *App) saveHost() {
 	a.mu.Lock()
 	hf := a.hf
+	blocked := a.svcState == "running"
 	a.mu.Unlock()
+	if blocked {
+		a.post(func() { a.toast("后台服务运行中，请先停止服务后再修改", false) })
+		return
+	}
 
 	if strings.TrimSpace(hf.Name) == "" || strings.TrimSpace(hf.Addr) == "" {
 		a.post(func() {

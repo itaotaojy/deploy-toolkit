@@ -1,4 +1,4 @@
-// dtk 控制台工具（当前提供 build detect；服务模式等子命令在后续迭代加入）。
+// dtk 控制台工具：build detect（项目识别）与 service 管理 / run 无头模式（见 internal/cli）。
 package main
 
 import (
@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"deploy-toolkit-go/internal/build"
+	"deploy-toolkit-go/internal/cli"
 )
 
 func main() {
@@ -15,8 +16,7 @@ func main() {
 	if len(args) >= 2 && args[0] == "build" && args[1] == "detect" {
 		os.Exit(cmdBuildDetect(args[2:]))
 	}
-	fmt.Fprintln(os.Stderr, "用法：\n  dtk build detect [--dir <项目目录>]\n输出识别到的构建类型与默认值建议（JSON）。")
-	os.Exit(2)
+	os.Exit(cli.Main(args, os.Stdout, os.Stderr))
 }
 
 func cmdBuildDetect(args []string) int {

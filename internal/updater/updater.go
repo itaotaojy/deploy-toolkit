@@ -267,15 +267,78 @@ func ApplyUpdate(newExe string) error {
 	if err != nil {
 		return fmt.Errorf("获取当前程序路径失败: %w", err)
 	}
-	old := strings.TrimSuffix(cur, filepath.Ext(cur)) + ".old"
-	_ = os.Remove(old)
-	if err := os.Rename(cur, old); err != nil {
-		return fmt.Errorf("改名当前程序失败 %s: %w", cur, err)
+	return ReplaceExe(cur, newExe)
+}
+
+// ReplaceExe 把 target 改名为 *.old，再把 newExe 复制到 target（用于服务停机后由外部 helper 替换服务程序）。
+func ReplaceExe(target, newExe string) error {
+	if target == "" || newExe == "" {
+		return fmt.Errorf("替换程序参数不完整")
 	}
-	if err := copyFile(newExe, cur); err != nil {
-		return fmt.Errorf("复制新版本失败 %s → %s: %w", newExe, cur, err)
+	old := strings.TrimSuffix(target, filepath.Ext(target)) + ".old"
+	_ = os.Remove(old)
+	if err := os.Rename(target, old); err != nil {
+		return fmt.Errorf("改名当前程序失败 %s: %w", target, err)
+	}
+	if err := copyFile(newExe, target); err != nil {
+		// 回滚：尽量恢复原程序，避免服务无法启动
+		_ = os.Rename(old, target)
+		return fmt.Errorf("复制新版本失败 %s → %s: %w", newExe, target, err)
 	}
 	return nil
+}
+
+// PendingUpdate 服务模式升级：下载解压后的新程序已就绪，等待服务停止后由 helper 替换。
+type PendingUpdate struct {
+	NewExe    string `json:"new_exe"`              // 新版本可执行文件绝对路径
+	TargetExe string `json:"target_exe,omitempty"` // 要替换的目标程序（空 = 服务当前程序）
+	WrittenAt string `json:"written_at"`
+}
+
+// pendingUpdatePath 返回数据目录下 pending-update.json 路径。
+func pendingUpdatePath(dataDir string) string {
+	return filepath.Join(dataDir, "updates", "pending-update.json")
+}
+
+// WritePendingUpdate 写入待替换升级信息（dataDir/updates/pending-update.json），目标默认为当前程序。
+func WritePendingUpdate(dataDir, newExe string) error {
+	target := ""
+	if cur, err := os.Executable(); err == nil {
+		target = cur
+	}
+	return WritePendingUpdateFor(dataDir, newExe, target)
+}
+
+// WritePendingUpdateFor 写入待替换升级信息并显式指定要替换的目标程序（服务模式下为服务 exe）。
+func WritePendingUpdateFor(dataDir, newExe, targetExe string) error {
+	dir := filepath.Join(dataDir, "updates")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	p := PendingUpdate{NewExe: newExe, TargetExe: targetExe, WrittenAt: model.Now()}
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(pendingUpdatePath(dataDir), data, 0o644)
+}
+
+// ReadPendingUpdate 读取待替换升级信息；不存在或非法返回 nil。
+func ReadPendingUpdate(dataDir string) *PendingUpdate {
+	data, err := os.ReadFile(pendingUpdatePath(dataDir))
+	if err != nil {
+		return nil
+	}
+	var p PendingUpdate
+	if json.Unmarshal(data, &p) != nil || p.NewExe == "" {
+		return nil
+	}
+	return &p
+}
+
+// ClearPendingUpdate 删除待替换升级信息。
+func ClearPendingUpdate(dataDir string) {
+	_ = os.Remove(pendingUpdatePath(dataDir))
 }
 
 // Restart 以当前可执行文件启动新进程。

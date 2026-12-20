@@ -114,6 +114,10 @@ func (b *Backend) dispatch(cmd events.Command) {
 		go b.downloadUpdate(c.AssetURL, c.AssetName)
 	case *events.ProbeToolchainCmd:
 		go b.probeToolchain(c.Kind, c.Path)
+	case *events.ServiceStatusCmd:
+		go b.serviceStatus()
+	case *events.ServiceActionCmd:
+		go b.serviceAction(c)
 	default:
 		slog.Warn("未知后台命令", "kind", cmd)
 	}

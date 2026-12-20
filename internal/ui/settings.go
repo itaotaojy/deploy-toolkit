@@ -13,6 +13,7 @@ import (
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/updater"
+	"deploy-toolkit-go/internal/winservice"
 )
 
 // updateState 设置页“版本更新”区块的状态（由后台更新事件驱动，受 a.mu 保护）。
@@ -38,7 +39,7 @@ func (a *App) settingsPage(c *ui.Context) {
 	ui.Scroll(c.Key("settings-scroll")).Grow(1).FillWidth().Children(func() {
 		ui.Column(c.Key("settings")).Gap(16).MaxWidth(1080).FillWidth().Children(func() {
 			// ---------- 页面标题 ----------
-			pageTitle(c, p, "set-title", "设置", "外观主题、全局构建参数、通知渠道、版本更新与运行日志")
+			pageTitle(c, p, "set-title", "设置", "外观主题、全局构建参数、通知渠道、后台服务、版本更新与运行日志")
 
 			// ========== 外观主题卡片 ==========
 			a.appearanceCard(c, p)
@@ -119,6 +120,9 @@ func (a *App) settingsPage(c *ui.Context) {
 
 			// ========== 通知记录卡片（最近发送结果与失败重发） ==========
 			a.notifyLogsCard(c, p)
+
+			// ========== 后台服务卡片（Windows 服务安装/启停/卸载） ==========
+			a.serviceCard(c, p)
 
 			// ========== 版本更新卡片 ==========
 			a.updateCard(c, p)
@@ -284,6 +288,7 @@ func (a *App) updateCard(c *ui.Context, p appPalette) {
 	a.mu.Lock()
 	u := a.upd
 	a.mu.Unlock()
+	svc := a.serviceSnapshot()
 
 	card := p.card(ui.Column(c.Key("upd-card"))).FillWidth().Padding(18, 20).Gap(12)
 	card.Children(func() {
@@ -352,6 +357,28 @@ func (a *App) updateCard(c *ui.Context, p appPalette) {
 
 		ui.Row(c.Key("upd-actions")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			if u.doneOK && u.donePath != "" {
+				if svc.state == "running" {
+					// 服务运行中：写入 pending-update 后重启服务，由服务退出前的 helper 完成替换并拉起
+					ui.Column(c.Key("upd-done-col")).Grow(1).Gap(4).Children(func() {
+						ui.Text(c.Key("upd-done"), "已下载到："+u.donePath).FontSize(12.5).TextColor(p.SuccessText).SingleLine().Tooltip(u.donePath)
+						ui.Text(c.Key("upd-done-svc-hint"), "检测到后台服务运行中：将写入待更新并重启服务，服务停止后自动替换程序并重新启动。").FontSize(12).TextColor(p.TextMuted)
+					})
+					if appBtn(c, p, "upd-apply-svc", "应用到服务并重启", btnOpts{kind: btnPrimary, icon: iconRefresh, disabled: svc.busy != ""}).Clicked() {
+						target := winservice.ServiceBinaryPath()
+						if target == "" {
+							a.toast("无法读取后台服务程序路径，请手动替换", false)
+						} else if err := updater.WritePendingUpdateFor(svc.dataDir, u.donePath, target); err != nil {
+							a.toast("写入待更新失败："+err.Error(), false)
+						} else {
+							a.mu.Lock()
+							a.svcBusy = "restart"
+							a.svcActionErr = ""
+							a.mu.Unlock()
+							a.send(&events.ServiceActionCmd{Action: "restart"})
+						}
+					}
+					return
+				}
 				// 下载成功：展示解压后的新版本路径，提示用户手动替换
 				ui.Column(c.Key("upd-done-col")).Grow(1).Gap(4).Children(func() {
 					ui.Text(c.Key("upd-done"), "已下载到："+u.donePath).FontSize(12.5).TextColor(p.SuccessText).SingleLine().Tooltip(u.donePath)
@@ -396,6 +423,9 @@ func humanBytes(n uint64) string {
 // saveSettings 写回设置并同步内存态。注意：日志保留天数只作用于部署运行日志 runs/*.log；
 // 软件自身日志（dtk.log* / crash.log*）固定最多保留 3 天。
 func (a *App) saveSettings() {
+	if a.writeBlocked() {
+		return
+	}
 	a.mu.Lock()
 	insecure := a.setInsecure
 	timeout := int64(a.setExecTimeout)
