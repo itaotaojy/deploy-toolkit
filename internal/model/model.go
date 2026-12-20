@@ -54,8 +54,10 @@ type DeployConfig struct {
 	BuildOffline bool     `json:"build_offline"`
 	// BuildOptions 新构建插件（gradle/go/npm/python）的选项 JSON，结构由各插件 ConfigSchema 决定。
 	BuildOptions string `json:"build_options"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	// PluginSteps 插件步骤 JSON 数组（[]PluginStep），在 BUILD 成功后依次执行。
+	PluginSteps string `json:"plugin_steps"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 // DeployRun 一次部署运行记录。

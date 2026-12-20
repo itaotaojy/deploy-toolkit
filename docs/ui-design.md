@@ -310,15 +310,19 @@
 
 ---
 
-## 6. 模块四：插件市场（P4）
+## 6. 模块四：插件市场（P4，Iter 5 定稿）
 
-### 6.1 顶部导航新增「插件」页签
+> 实现载体：`internal/ui/plugins_page.go` + `internal/ui/plugin_ui.go`（插件页、详情/安装/卸载/错误弹窗）+ `internal/ui/detail_plugin_steps.go`（配置详情「插件步骤」卡片）。
+> 与功能设计 4.7 的差异说明：详情用**模态弹窗（宽 680）**代替右侧抽屉，复用 `ui.Modal` 的遮罩/ESC 关闭，避免自绘抽屉的动画与焦点管理；README 以纯文本（保留换行）展示，不做 Markdown 富文本渲染；「插件步骤」参数用 JSON 文本框（`{"image":"..."}`）代替自动表单（F-P16 自动表单为 P1 未做）。
+
+### 6.1 顶部导航「插件」页签
 
 ```
 顶部导航：  部署配置   主机管理   插件   设置
 ```
 
-`navTab=2` 为插件页。图标沿用 `iconLayers` 或 `iconPackage`（与部署配置区分）。
+- `navTab=0` 部署配置、`1` 主机管理、`2` 插件、`3` 设置（设置页由 2 顺延为 3；全局「查看服务设置」横幅跳 `navTab=3`）。
+- 切到插件页时首次加载：主线程读已安装列表（SQLite `plugins` 表）与索引缓存（`plugin_index_cache` / `plugins/index-cache.json`）；**不自动联网**，只有点击「刷新索引」才请求网络。
 
 ### 6.2 插件页布局
 
@@ -350,22 +354,20 @@
 
 要点：
 
-- **页面头**：`pageTitle("插件", subtitle)`，右侧可放「开发者文档」ghost 按钮（P2）。
-- **工具条**：搜索框（`TextInput`，占位「搜索插件名称、ID 或关键词」，左图标放大镜，输入去抖后过滤）；tier 分段 chips（全部 / 官方 / 已验证 / 社区，单选，选中态 `AccentSoft` 底 + `Accent` 字）；右侧「刷新索引」（`btnSecondary small` + `iconRefresh`，刷新中禁用显示「刷新中…」，完成后 toast「索引已更新（18 个插件）」）。
-- **已安装区**（无已安装时整块隐藏，仅在空状态里出现引导）：行式列表（同通知渠道行结构），显示：图标 34×34（`manifest.icon` 或首字母块）、名称 + `id@version`、tier chip、启用 `Switch`、按钮「详情」「卸载」（`btnGhost small` / `btnDanger small`）。有更新时 `id@version` 后加黄色 chip「可升级 1.1.0」，按钮变「升级」。
-- **插件市场区**：三列卡片网格（卡片最小宽 300，随窗口宽度换行）。每张卡片 128 高：
-  - 顶部：图标 36×36 + 名称（13.5 加粗）+ `id`（等宽 11 弱化）；
-  - 中部：一句话描述（2 行截断，11.5 `TextSecondary`）；
-  - 底部：左侧 tier chip + 版本号；右侧按钮：未安装「安装」（`btnPrimary small`）、已安装「已安装 ✓」（禁用 ghost）、有更新「升级」（`btnPrimary small`）。
-  - 卡片 hover：边框变 `p.Border` 加深 + 轻微阴影；整卡点击打开详情抽屉。
+- **页面头**：`pageTitle("插件", "为部署流水线安装额外能力：构建、通知、测试等插件")`。
+- **工具条**：搜索框 `ui.TextInput` 绑定 `pluginQuery`（占位「搜索插件名称、ID 或关键词」，按名称/描述/作者子串不区分大小写过滤，纯内存过滤无需去抖）；tier 分段 `ui.SegmentedBase` 四段「全部 / 官方 / 已验证 / 社区」（`pluginTier` = `"" | official | verified | community`）；「刷新索引」（`btnSecondary small` + `iconRefresh`，`pluginIndexLoading` 时禁用并显示「刷新中…」，完成 toast「索引已更新（N 个插件）」）；「安装本地包」（`btnSecondary small` + `iconFolder`，主线程 `mygo.Dialog.Open` 选择 `.tar.gz / .tgz`，随后走市场安装相同的计划→确认流程，来源显示「本地包」）。
+- **索引元信息行**：加载后显示 `索引已是最新 · 最近刷新 <fetchedAt>`；若为缓存回退（网络失败但本地有缓存）显示 `p.WarningText`：「索引刷新失败：<原因>（当前显示 <fetchedAt> 的缓存）」。
+- **已安装区**（无已安装时整块隐藏）：`p.card` 内 `p.inset` 列表行（1px `p.Divider` 分隔），左图标块 34×34（`p.Inset` 底，`iconPackage` 或名称首字母）；标题行：名称（13.5 / 600）+ `name@version` chip（等宽 11.5）+ tier chip + kind chip（步骤/构建器/通知）+ 有更新时 `WarningSoft` chip「可升级 x.y.z」；副标题行：描述（11.5 `TextMuted` `SingleLine` + tooltip）+ `· 来源 <source>` + `· 最近使用 <last_used_at 或 未使用>`；禁用时追加红色 chip「已禁用」；右侧：启用 `ui.Switch`（切换即发 `PluginSetEnabledCmd`，受 `writeBlocked` 拦截）、按钮「详情」`btnGhost small`、「升级」`btnPrimary small`（仅有更新时）、「卸载」`btnDanger small`。
+- **市场卡片网格**：`ui.Row(...).Wrap().Gap(12)`，卡片 `MinWidth(300).Grow(1).Basis(300)` 三列随宽度换行：顶行图标块 36×36 + 名称（13.5 加粗）+ 作者/`name`（等宽 11 弱化）；中部描述两行截断（11.5 `TextSecondary`，tooltip 全文）；底行 tier chip + `v<latest>`，右侧按钮：未安装「安装」`btnPrimary small`、已安装「已安装 ✓」禁用 `btnGhost small`、有更新的旧版本「升级」`btnPrimary small`；安装中「安装中…」禁用；底行同时提供「详情」`btnGhost small` 打开详情弹窗（实现采用显式「详情」按钮而非整卡点击：卡片为纵向 Column，避免嵌套交互区）。
 - **空状态**：
-  - 搜索/筛选无结果：`emptyState(iconGrid, "没有匹配的插件", "换个关键词或清空筛选条件")` + 按钮「清空筛选」。
-  - 索引为空（首次离线且无缓存）：`emptyState(iconWifi, "插件市场暂不可用", "无法获取插件索引，请检查网络后重试；已安装的插件不受影响")` + 按钮「重试」。
-- **错误条**：索引刷新失败时在工具条下方显示一行 `p.Danger` 文案「索引刷新失败：<原因>（当前显示 24 小时内的缓存）」。
+  - 搜索/筛选无结果：`emptyState(iconGrid, "没有匹配的插件", "换个关键词或清空筛选条件")` + 按钮「清空筛选」（重置 `pluginQuery`/`pluginTier`）。
+  - 索引为空且无缓存：`emptyState(iconWifi, "插件市场暂不可用", "无法获取插件索引，请检查网络后重试；已安装的插件不受影响")` + 按钮「重试」。
+  - 无已安装且市场为空：提示「可安装本地插件包（.tar.gz）」+「安装本地包」按钮。
+- **错误条**：索引刷新失败时在工具条下方显示一行 `p.Danger` 文案「索引刷新失败：<原因>（当前显示 <fetchedAt> 的缓存）」（无缓存时为空状态，不显示错误条）。
 
-### 6.3 插件详情抽屉
+### 6.3 插件详情弹窗
 
-从右侧滑出（或模态面板，宽 640，`ui.Modal` 或覆盖层）：
+模态弹窗（宽 680，`ui.Modal`）：
 
 ```
 ┌──────────────────────────────────────────────────────────┐
@@ -392,8 +394,13 @@
 └──────────────────────────────────────────────────────────┘
 ```
 
-- 权限用 `chip` 列出，`net`/`docker`/`exec` 等权限配 `WarningSoft` 底以示敏感。
-- 未安装时底部主按钮「安装」；已安装时主按钮变「卸载」（`btnDanger`）；有更新时多一个「升级到 x.y.z」。
+- 权限用 `chip` 列出（`exec`/`network`/`fs-read`/`fs-write` 配 `WarningSoft` 底 + 中文释义，如 `exec 执行外部程序`）；无权限显示「不需要特殊权限」。
+- 输入参数列表来自 `manifest.inputs`：字段名、类型、必填标记、说明、默认值、枚举。
+- README 用纯文本（等宽、保留换行、最多 12 行，超出省略）；无 README 显示「无 README」。
+- 数据来源：已安装用本地 `plugin.yaml` + `plugins` 记录；未安装用索引条目的 `manifest` / `readme` 可选字段。
+- 版本下拉 `ui.Select`（含预发布；撤销版本显示「<ver>（已撤销）」并在下方用 `p.DangerText` 显示 `revokedReason`，主按钮禁用并提示「该版本已撤销，无法安装」）。
+- 校验行：`sha256 <前 12 位>…` + 签名状态（`已验证` / `未签名` / 无索引信息时不显示）。
+- 底部按钮：未安装「安装所选版本」`btnPrimary`；已安装当前版本「卸载」`btnDanger`；有更新时多一个「升级到 x.y.z」`btnPrimary`。
 
 ### 6.4 安装确认弹窗（权限确认）
 
@@ -414,25 +421,34 @@
 └──────────────────────────────────────────────────────┘
 ```
 
-- 无敏感权限时仍显示弹窗但仅列「不需要特殊权限」。
-- 校验失败（哈希/签名不匹配）：弹窗变为红色警示「校验失败，已阻止安装」，仅有「关闭」按钮。
-- 安装中：按钮禁用，文案「正在安装…」；完成后 toast「插件 docker-build 已安装」并刷新列表。
+- 流程：点击安装 / 升级 / 本地包 → 发 `PluginPlanCmd` → 后台 `PlanInstall`（选版本、兼容/撤销/平台检查、准备清单）→ 回 `PluginPlanResult`；成功打开确认弹窗，失败打开错误弹窗（标题「无法安装插件」，红色原因 + 「关闭」）。
+- 弹窗字段：名称@版本、来源（索引域名或「本地包」）、tier、权限清单（无权限显示「不需要特殊权限」）、`校验：sha256 <前 12 位>…`、签名状态、`Revoked` 警示、`UpgradeFrom` 旧版本提示；`AlreadyInstalled` 时显示「已安装该版本，确认将覆盖重装」+ 复选框「覆盖重装（--force）」（未勾选时确认按钮禁用）。
+- 确认 → 发 `PluginInstallCmd`；`pluginInstalling` 时按钮禁用并显示「正在安装…」；成功 → 关闭弹窗、toast「插件 name@version 已安装」、重读已安装列表；失败 → 关闭确认弹窗并弹出错误弹窗「安装失败」+ 后台完整原因（哈希不匹配 / 签名无效 / 版本不兼容 / 平台不支持 / 解包异常等）。
 
-### 6.5 流水线编辑中的插件步骤（现有配置页）
+### 6.5 卸载确认与引用检查 + 配置详情「插件步骤」卡片
 
-在配置详情「配置详情」页签新增一个「插件步骤」分组（在远程执行之后）：
+**卸载**：点击「卸载」→ `PluginRemoveCmd{Name, Force:false}`；后台扫描全部配置的 `plugin_steps`：无引用直接删除并回 `PluginOpResult`；有引用回 `PluginRemoveBlocked{Name, Message, Refs}` → 弹确认弹窗「卸载插件 name」：正文「以下配置仍引用该插件：」+ 引用列表（`配置「cmdb」· 插件步骤 #1`），按钮「取消」「仍然卸载」`btnDanger`（重发 `Force:true`）。
 
-```
-插件步骤
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ 1. [ docker-build ▾ ]  版本 [ 1.0.0 ▾ ]   参数 [ image=registry/app:latest  ] │
-│                                                                   [删除]     │
-│ [+ 添加插件步骤]                                                             │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
+**配置详情「插件步骤」卡片**（位于「部署目标」卡片之后、底部保存区之前）：
+- 数据：`configForm.PluginSteps []pluginStepForm{Plugin, Version, ArgsJSON}`，载入时从 `cfg.PluginSteps` JSON 解析（`with` 回写为 JSON 文本）；保存时逐行校验：插件已安装且启用、版本 == 活跃版本、参数 JSON 合法且通过 `plugin.ValidateInputs`（填充默认值后保存）；不满足 toast 具体原因并中止保存（如「插件 docker-build 未安装，请先到插件页安装」）。
+- 行结构：`#序号` + 插件 `Select`（已安装插件）+ 版本 `Select`（该插件已安装版本）+ 状态 chip（可运行 / 未安装 / 已禁用）+ 参数 JSON `TextInput`（等宽）+ 未安装时「安装」按钮（跳转插件页并打开该插件详情）+「删除」`btnGhost small`。
+- 未安装引用（导入或旧配置）：行首红色 chip「未安装」、整行 `p.DangerSoft` 底 + 红色边框。
+- 添加：`+ 添加插件步骤` `btnSecondary small`（默认第一个已启用插件）；无已安装插件时显示「尚未安装插件」+「前往插件页」按钮（`navTab=2`）。
+- 执行语义：流水线在 BUILD 成功之后、产物解析之前依次执行插件步骤（仅打包 build-only 同样执行）；日志前缀 `[PLUGIN] name@version ...`，成功追加 `输出: key=value`；失败中止后续步骤并标记运行失败。
 
-- 下拉只列已安装且启用的插件；无可用插件时显示「尚未安装插件」+「前往插件页」按钮。
-- 未安装引用（导入 YAML 含 `uses: xxx@1.0.0` 但本地未装）：行首红色 chip「未安装」，整行浅红底，右侧按钮「安装」。
+### 6.6 截图用例（Iter 5 新增，浅/深各一张）
+
+| 用例 key | 覆盖内容 |
+|---|---|
+| `plugins-page` | 插件页：已安装区（含可升级/已禁用）+ 市场 3 列卡片 + 工具条 |
+| `plugins-empty-offline` | 无缓存且索引拉取失败：空状态「插件市场暂不可用」 |
+| `plugins-search-empty` | 搜索无结果空状态 + 「清空筛选」 |
+| `plugins-detail` | 详情弹窗（权限、inputs、README 纯文本、版本下拉、撤销版本标注） |
+| `plugins-install-confirm` | 安装确认弹窗（权限清单、sha256、签名状态） |
+| `plugins-install-error` | 安装错误弹窗（哈希不匹配原因） |
+| `plugins-uninstall-blocked` | 卸载被引用拦截弹窗（引用列表 + 仍然卸载） |
+| `detail-plugin-steps` | 配置详情「插件步骤」正常行（可运行，可添加/删除） |
+| `detail-plugin-steps-missing` | 配置详情「插件步骤」未安装行（红色 chip + 安装按钮） |
 
 ---
 
@@ -469,10 +485,15 @@
 | `service-uninstall-modal` | 卸载确认弹窗（保留数据说明、同时删除数据复选框） | ✅ Iter 4 已实现 |
 | `home-service-banner` | 首页全局「后台服务运行中」横幅 + 「查看服务设置」入口 | ✅ Iter 4 已实现 |
 | `settings-full` / `settings` | 设置页整页（含后台服务卡片位于通知记录之后、版本更新之前） | ✅ Iter 4 已更新 |
-| `plugins_page` | 插件页（已安装 + 市场卡片 + 筛选） | P4 |
-| `plugins_empty` | 插件页空状态 / 索引不可用 | P4 |
-| `plugins_detail` | 插件详情抽屉 | P4 |
-| `plugins_install_confirm` | 安装确认弹窗（含权限列表与校验信息） | P4 |
+| `plugins-page` | 插件页：已安装区（含可升级/已禁用）+ 市场卡片 + 工具条 | ✅ Iter 5 已实现 |
+| `plugins-empty-offline` | 插件页空状态：无缓存且索引不可用 | ✅ Iter 5 已实现 |
+| `plugins-search-empty` | 搜索无结果空状态 + 「清空筛选」 | ✅ Iter 5 已实现 |
+| `plugins-detail` | 插件详情弹窗（权限、inputs、README、版本下拉、撤销标注、校验/签名） | ✅ Iter 5 已实现 |
+| `plugins-install-confirm` | 安装确认弹窗（权限列表、sha256、签名状态、覆盖重装复选框） | ✅ Iter 5 已实现 |
+| `plugins-install-error` | 安装错误弹窗（sha256 不匹配等原因） | ✅ Iter 5 已实现 |
+| `plugins-uninstall-blocked` | 卸载被引用拦截弹窗（引用列表 + 仍然卸载） | ✅ Iter 5 已实现 |
+| `detail-plugin-steps` | 配置详情「插件步骤」正常行（可运行 / 跟随当前启用版本） | ✅ Iter 5 已实现 |
+| `detail-plugin-steps-missing` | 配置详情「插件步骤」异常状态行（未安装 + 安装按钮 / 已禁用 / 版本不匹配） | ✅ Iter 5 已实现 |
 
 深色/浅色主题均需截图核对（`TestScreens` 已按 dark/light 分别输出）。
 

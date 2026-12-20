@@ -34,6 +34,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return cmdService(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "plugin":
+		return cmdPlugin(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -66,7 +68,10 @@ func usage(w io.Writer) {
   service apply-pending [--data-dir D] --wait-pid N
                   等待进程退出后替换程序并重启服务（升级 helper）
   run [--data-dir D]
-                  在当前控制台以无头方式运行（调试用）`)
+                  在当前控制台以无头方式运行（调试用）
+  plugin <子命令>
+                  插件开发与市场：init/dev/pack/publish/update-index/search/info/install/list/upgrade/remove/enable/disable/rollback
+                  （dtk plugin help 查看详细用法）`)
 }
 
 func cmdService(args []string, stdout, stderr io.Writer) int {

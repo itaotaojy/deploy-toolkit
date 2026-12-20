@@ -88,7 +88,7 @@ func (a *App) serviceBanner(c *ui.Context, p appPalette) {
 		ui.Text(c.Key("svc-banner-text"), "后台服务运行中（DeployToolkit）· 部署与定时任务由服务执行；桌面端为只读管理前端，系统通知不可用").
 			FontSize(12.5).TextColor(p.AccentTextSoft).SingleLine().Grow(1)
 		if appBtn(c, p, "svc-banner-go", "查看服务设置", btnOpts{kind: btnGhost, small: true}).Clicked() {
-			a.navTab = 2
+			a.navTab = 3
 			a.svcModal = ""
 		}
 	})

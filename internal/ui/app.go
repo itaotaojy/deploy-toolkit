@@ -37,6 +37,7 @@ import (
 	"deploy-toolkit-go/internal/backend"
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/plugin"
 	"deploy-toolkit-go/internal/store"
 	"deploy-toolkit-go/internal/updater"
 )
@@ -60,7 +61,7 @@ type App struct {
 	queue    []func()    // 待主线程执行的任务队列
 
 	// ---------- 顶部导航与页面切换 ----------
-	navTab    int      // 顶部页签：0=部署配置 1=主机管理 2=设置
+	navTab    int      // 顶部页签：0=部署配置 1=主机管理 2=插件 3=设置
 	scene     viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
 	cfgFilter string   // 部署配置页状态筛选：""=全部 running success fail idle
 
@@ -186,6 +187,30 @@ type App struct {
 	notifyFormErrSig   string                // 出错时的表单签名（字段改动后错误失效）
 	notifyTesting      map[string]bool       // 渠道 ID -> 测试消息发送中
 	notifyConfirmDel   string                // 待二次确认删除的渠道 ID
+
+	// ---------- 插件页与插件市场状态（P4，受 a.mu 保护；测试/截图可预置） ----------
+	pluginInstalled       []plugin.InstalledPlugin // 已安装聚合列表
+	pluginInstalledLoaded bool                     // 是否已从存储加载
+	pluginInstalledErr    string
+	pluginIndex           *plugin.Index // 本地缓存索引（不自动联网）
+	pluginIndexLoaded     bool
+	pluginIndexErr        string // 最近一次索引刷新失败原因（有缓存时仍展示缓存）
+	pluginIndexStale      bool   // 当前索引为刷新失败后的回退缓存
+	pluginIndexFetchedAt  string
+	pluginIndexLoading    bool // 正在刷新索引
+	pluginQuery           string
+	pluginTier            string // ""=全部 official/verified/community
+	pluginDetailName      string // 详情弹窗当前插件名
+	pluginDetailVersion   string // 详情弹窗选中的版本
+	pluginModal           string // "" | detail | confirm | error | uninstall
+	pluginModalTitle      string
+	pluginPlan            *plugin.InstallPlan // 安装确认弹窗计划
+	pluginInstallErr      string              // 弹窗内错误/说明
+	pluginInstalling      bool                // 安装执行中
+	pluginModalForce      bool                // 确认弹窗“覆盖重装（--force）”
+	pluginConfirmRemove   string              // 待确认强制卸载的插件名
+	pluginRemoveRefs      []string            // 卸载被引用的配置列表
+	pluginBusy            string              // "install:name" | "upgrade:name" | "remove:name" | "enable:name"
 
 	// ---------- 设置页“通知记录”状态（仅主线程读写） ----------
 	notifyLogs       []model.NotifyLog // 最近的通知发送记录
@@ -533,6 +558,94 @@ func (a *App) apply(evt events.UiEvent) {
 			a.setToastLocked("下载更新失败: "+e.Message, false)
 		}
 
+	case events.PluginIndexUpdated:
+		// 插件索引刷新结果：重新读取本地缓存并记录错误/回退状态
+		a.pluginIndexLoading = false
+		a.pluginIndexLoaded = true
+		if idx, fa := a.pluginManager().CachedIndex(); idx != nil {
+			a.pluginIndex = idx
+			if e.FetchedAt == "" && fa != "" {
+				a.pluginIndexFetchedAt = fa
+			}
+		}
+		if e.FetchedAt != "" {
+			a.pluginIndexFetchedAt = e.FetchedAt
+		}
+		if e.ErrorText != "" {
+			a.pluginIndexErr = e.ErrorText
+			a.pluginIndexStale = e.Count > 0
+			if e.Count == 0 {
+				a.pluginIndex = nil
+				a.setToastLocked("索引刷新失败："+e.ErrorText, false)
+			} else {
+				a.setToastLocked("索引刷新失败，当前显示缓存", false)
+			}
+		} else {
+			a.pluginIndexErr = ""
+			a.pluginIndexStale = false
+			a.setToastLocked(fmt.Sprintf("索引已更新（%d 个插件）", e.Count), true)
+		}
+
+	case events.PluginPlanResult:
+		// 安装计划结果：成功打开确认弹窗，失败打开错误弹窗
+		a.pluginInstalling = false
+		a.pluginBusy = ""
+		if e.ErrorText != "" {
+			a.pluginModal = "error"
+			a.pluginModalTitle = "无法安装插件"
+			a.pluginInstallErr = e.ErrorText
+			a.pluginPlan = nil
+		} else {
+			a.pluginPlan = e.Plan
+			a.pluginModal = "confirm"
+			a.pluginInstallErr = ""
+			a.pluginModalForce = e.Plan != nil && e.Plan.AlreadyInstalled && e.Plan.Force
+		}
+
+	case events.PluginOpResult:
+		// 插件写操作结果：清理处理中状态，成功后失效已安装缓存
+		a.pluginInstalling = false
+		a.pluginBusy = ""
+		a.pluginInstalledLoaded = false
+		if e.Op == "remove" {
+			a.pluginConfirmRemove = ""
+			a.pluginRemoveRefs = nil
+		}
+		if e.OK {
+			if a.pluginModal == "confirm" || a.pluginModal == "uninstall" {
+				a.pluginModal = ""
+				a.pluginInstallErr = ""
+				a.pluginPlan = nil
+			}
+			a.setToastLocked(e.Message, true)
+		} else {
+			switch e.Op {
+			case "install":
+				a.pluginModal = "error"
+				a.pluginModalTitle = "安装失败"
+				a.pluginInstallErr = e.Message
+				a.pluginPlan = nil
+			case "upgrade":
+				a.pluginModal = "error"
+				a.pluginModalTitle = "升级失败"
+				a.pluginInstallErr = e.Message
+			case "remove":
+				a.pluginModal = "error"
+				a.pluginModalTitle = "卸载失败"
+				a.pluginInstallErr = e.Message
+			default:
+				a.setToastLocked(e.Message, false)
+			}
+		}
+
+	case events.PluginRemoveBlocked:
+		// 卸载被配置引用拦截：弹出“仍然卸载”确认弹窗
+		a.pluginBusy = ""
+		a.pluginConfirmRemove = e.Name
+		a.pluginRemoveRefs = e.Refs
+		a.pluginInstallErr = ""
+		a.pluginModal = "uninstall"
+
 	default:
 		slog.Debug("未处理的后台事件", "kind", evt)
 	}
@@ -697,6 +810,8 @@ func (a *App) view(c *ui.Context) {
 			case 1:
 				a.hostsPage(c)
 			case 2:
+				a.pluginsPage(c, t)
+			case 3:
 				a.settingsPage(c)
 			default:
 				if a.detailOpen {
@@ -712,6 +827,8 @@ func (a *App) view(c *ui.Context) {
 		a.resultModal(c, p)
 		// 5) 后台服务安装/卸载确认弹窗
 		a.serviceModals(c, p)
+		// 6) 插件市场弹窗（详情 / 安装确认 / 卸载确认 / 错误）
+		a.pluginModals(c, p)
 	})
 }
 
@@ -738,9 +855,9 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 			})
 		})
 
-		// ---------- 中：主导航页签（部署配置 / 主机管理 / 设置） ----------
+		// ---------- 中：主导航页签（部署配置 / 主机管理 / 插件 / 设置） ----------
 		ui.Row(c.Key("nav-center")).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			labels := []string{"部署配置", "主机管理", "设置"}
+			labels := []string{"部署配置", "主机管理", "插件", "设置"}
 			prevTab := a.navTab
 			tabs := ui.TabsBase(c.Key("nav-tabs"), &a.navTab, len(labels))
 			tabs.List.Gap(4).AlignItems(ui.Center).Label("主导航").Children(func() {

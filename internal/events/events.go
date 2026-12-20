@@ -10,7 +10,10 @@
 //   - iota 用于枚举序号，LevelInfo/LevelSuccess 等从 0 开始依次递增。
 package events
 
-import "deploy-toolkit-go/internal/model"
+import (
+	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/plugin"
+)
 
 // LogLevel 日志行级别。
 type LogLevel int
@@ -339,3 +342,82 @@ func (Toast) eventKind() string                  { return "Toast" }
 func (UpdateCheckResult) eventKind() string      { return "UpdateCheckResult" }
 func (UpdateDownloadProgress) eventKind() string { return "UpdateDownloadProgress" }
 func (UpdateDownloadDone) eventKind() string     { return "UpdateDownloadDone" }
+
+// ---------- 插件市场（P4）命令 / 事件 ----------
+
+// PluginRefreshIndexCmd 刷新插件索引（Force=true 强制联网；false 仅重载本地缓存）。
+type PluginRefreshIndexCmd struct{ Force bool }
+
+// PluginIndexUpdated 索引刷新结果（ErrorText 非空时若 Count>0 表示显示的是回退缓存）。
+type PluginIndexUpdated struct {
+	FetchedAt string
+	FromCache bool
+	Stale     bool
+	Count     int
+	ErrorText string
+}
+
+// PluginPlanCmd 生成安装计划（供权限确认弹窗展示）。
+type PluginPlanCmd struct {
+	Name      string
+	Version   string
+	LocalPath string
+	Force     bool
+}
+
+// PluginPlanResult 安装计划结果。
+type PluginPlanResult struct {
+	Plan      *plugin.InstallPlan
+	ErrorText string
+}
+
+// PluginInstallCmd 确认后执行安装。
+type PluginInstallCmd struct {
+	Name      string
+	Version   string
+	LocalPath string
+	Force     bool
+}
+
+// PluginUpgradeCmd 升级已安装插件到最新兼容版本。
+type PluginUpgradeCmd struct{ Name string }
+
+// PluginRemoveCmd 卸载插件；Force=false 时会先检查配置引用。
+type PluginRemoveCmd struct {
+	Name  string
+	Force bool
+}
+
+// PluginRemoveBlocked 卸载被配置引用拦截（UI 弹窗展示 Refs 并提供“仍然卸载”）。
+type PluginRemoveBlocked struct {
+	Name    string
+	Message string
+	Refs    []string
+}
+
+// PluginSetEnabledCmd 启用/禁用已安装插件。
+type PluginSetEnabledCmd struct {
+	Name    string
+	Enabled bool
+}
+
+// PluginOpResult 插件写操作（install/upgrade/remove/enable/disable）结果。
+type PluginOpResult struct {
+	Op      string
+	Name    string
+	Version string
+	Message string
+	OK      bool
+}
+
+func (*PluginRefreshIndexCmd) commandKind() string { return "PluginRefreshIndexCmd" }
+func (*PluginPlanCmd) commandKind() string         { return "PluginPlanCmd" }
+func (*PluginInstallCmd) commandKind() string      { return "PluginInstallCmd" }
+func (*PluginUpgradeCmd) commandKind() string      { return "PluginUpgradeCmd" }
+func (*PluginRemoveCmd) commandKind() string       { return "PluginRemoveCmd" }
+func (*PluginSetEnabledCmd) commandKind() string   { return "PluginSetEnabledCmd" }
+
+func (PluginIndexUpdated) eventKind() string  { return "PluginIndexUpdated" }
+func (PluginPlanResult) eventKind() string    { return "PluginPlanResult" }
+func (PluginRemoveBlocked) eventKind() string { return "PluginRemoveBlocked" }
+func (PluginOpResult) eventKind() string      { return "PluginOpResult" }

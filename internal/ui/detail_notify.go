@@ -199,7 +199,7 @@ func (a *App) detailNotifyTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						ui.Text(c.Key("dnotify-noch-t"), "尚未配置通知渠道").FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine()
 						ui.Text(c.Key("dnotify-noch-d"), "先在设置页添加钉钉、企业微信、飞书机器人或自定义 Webhook，再回来配置规则").FontSize(12).TextColor(p.TextMuted).SingleLine()
 						if appBtn(c, p, "dnotify-go-settings", "去设置页配置", btnOpts{kind: btnPrimary, icon: iconSliders, small: true}).Clicked() {
-							a.navTab = 2
+							a.navTab = 3
 							a.invalidate()
 						}
 					})

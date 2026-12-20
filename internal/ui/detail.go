@@ -145,10 +145,11 @@ type configForm struct {
 	Backup       bool
 	BuildCache   bool
 	BuildOffline bool
-	BuildThreads float64 // 0 表示跟随构建工具默认
-	MaxParallel  float64 // 1..32
-	Before       string  // 多行文本：每行一条命令
-	After        string  // 多行文本：每行一条命令
+	BuildThreads float64          // 0 表示跟随构建工具默认
+	MaxParallel  float64          // 1..32
+	Before       string           // 多行文本：每行一条命令
+	After        string           // 多行文本：每行一条命令
+	PluginSteps  []pluginStepForm // 构建后执行的插件步骤
 }
 
 // initBuildOpts 按当前配置的构建类型与 build_options 初始化动态表单态。
@@ -995,6 +996,7 @@ func configToForm(cfg model.DeployConfig) configForm {
 		MaxParallel:  float64(parallel),
 		Before:       strings.Join(cfg.Before, "\n"),
 		After:        strings.Join(cfg.After, "\n"),
+		PluginSteps:  pluginStepsToForm(cfg.PluginSteps),
 	}
 }
 
@@ -1030,6 +1032,7 @@ func formToConfig(base model.DeployConfig, f configForm) model.DeployConfig {
 	out.MaxParallel = mp
 	out.Before = splitCommandLines(f.Before)
 	out.After = splitCommandLines(f.After)
+	out.PluginSteps = formPluginStepsJSON(f.PluginSteps)
 	out.UpdatedAt = model.Now()
 	return out
 }
@@ -1082,6 +1085,13 @@ func (a *App) saveDetailConfig() {
 	} else {
 		updated.BuildOptions = ""
 	}
+	// 插件步骤：校验已安装/启用/版本/参数 Schema，并规范化（回填默认参数与解析版本）
+	stepsJSON, perr := a.buildPluginSteps()
+	if perr != nil {
+		a.toast(perr.Error(), false)
+		return
+	}
+	updated.PluginSteps = stepsJSON
 	if err := a.store.UpsertConfig(&updated); err != nil {
 		a.toast("保存配置失败: "+err.Error(), false)
 		return
@@ -1346,6 +1356,9 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 
 			// 应用待删除：先过滤条目，再按条目过滤目标主机
 			a.applyEntryDrops(dropEntryIDs, dropTargetHosts)
+
+			// ===== 插件步骤（构建后执行） =====
+			a.detailPluginStepsCard(c, p)
 
 			// ===== 底部保存区（与顶部操作栏的「保存配置」等效） =====
 			ui.Row(c.Key("dc-footer")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {

@@ -118,6 +118,18 @@ func (b *Backend) dispatch(cmd events.Command) {
 		go b.serviceStatus()
 	case *events.ServiceActionCmd:
 		go b.serviceAction(c)
+	case *events.PluginRefreshIndexCmd:
+		go b.pluginRefreshIndex(c.Force)
+	case *events.PluginPlanCmd:
+		go b.pluginPlan(c)
+	case *events.PluginInstallCmd:
+		go b.pluginInstall(c)
+	case *events.PluginUpgradeCmd:
+		go b.pluginUpgrade(c)
+	case *events.PluginRemoveCmd:
+		go b.pluginRemove(c)
+	case *events.PluginSetEnabledCmd:
+		go b.pluginSetEnabled(c)
 	default:
 		slog.Warn("未知后台命令", "kind", cmd)
 	}
@@ -349,13 +361,22 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 		if forceClean {
 			req.ForceClean = true
 		}
-		if err := plugin.Run(req); err != nil {
-			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+err.Error(), events.LevelError)
-			_ = b.Deps.Store.FinishRun(runID, false, "[]")
-			b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + err.Error()}
-			b.notifyBuildResult(config, runID, logPath, false, err.Error())
-		} else {
+		runErr := plugin.Run(req)
+		if runErr == nil {
 			b.writeBuildLine(runID, f, "[BUILD] 构建成功", events.LevelInfo)
+			// 仅打包模式同样执行插件步骤
+			if perr := pipeline.RunPluginSteps(b.Deps, config, runID, func(line string, lv events.LogLevel) {
+				b.writeBuildLine(runID, f, line, lv)
+			}, ctx); perr != nil {
+				runErr = perr
+			}
+		}
+		if runErr != nil {
+			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+runErr.Error(), events.LevelError)
+			_ = b.Deps.Store.FinishRun(runID, false, "[]")
+			b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + runErr.Error()}
+			b.notifyBuildResult(config, runID, logPath, false, runErr.Error())
+		} else {
 			_ = b.Deps.Store.FinishRun(runID, true, "[]")
 			b.Deps.Evt <- events.Toast{OK: true, Message: "构建成功"}
 			b.notifyBuildResult(config, runID, logPath, true, "构建成功")

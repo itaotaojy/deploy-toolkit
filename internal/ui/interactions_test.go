@@ -151,7 +151,7 @@ func TestInteractions(t *testing.T) {
 	// 6) 设置页：保存设置后应出现成功 toast（设置页可滚动，测试直接调用保存动作）
 	tt.Click("设置")
 	tt.Frame()
-	if app.navTab != 2 {
+	if app.navTab != 3 {
 		t.Fatalf("navTab=%d, want 2", app.navTab)
 	}
 	app.saveSettings()
@@ -221,7 +221,7 @@ func TestResultNotification(t *testing.T) {
 	if app.modalOpen {
 		t.Fatal("notify_mode=off 时不应弹出结果弹窗")
 	}
-	app.navTab = 2
+	app.navTab = 3
 	tt.Frame()
 	if !tt.HasText("系统通知") || !tt.HasText("Windows 弹窗") || !tt.HasText("发送测试弹窗") {
 		t.Fatalf("设置页缺少系统通知卡片；文本: %v", tt.Texts())

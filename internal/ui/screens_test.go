@@ -4,6 +4,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/pipeline"
+	"deploy-toolkit-go/internal/plugin"
 	"deploy-toolkit-go/internal/ssh"
 	"deploy-toolkit-go/internal/store"
 )
@@ -320,6 +322,161 @@ func TestScreens(t *testing.T) {
 	}
 	_ = setSvc
 
+	// ---------- Iter 5：插件市场示例数据 ----------
+	shaA := "3f9a2b7c1d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcd"
+	shaB := "7c21e9d0a4b3c2d1e0f9a8b7c6d5e4f302132435465768798aabbccddeeff001"
+	shaC := "9d4c8e7f6a5b4c3d2e1f0a9b8c7d6e5f40312233445566778899aabbccddeeff"
+	shaD := "1a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3d4e5f60718293a4b5c6d7e8f90"
+	mkDockerManifest := func(version string) *plugin.Manifest {
+		return &plugin.Manifest{
+			APIVersion:  plugin.APIVersion,
+			Kind:        "step",
+			Name:        "docker-build",
+			Version:     version,
+			Description: "使用 BuildKit 构建 Docker 镜像并可选推送到镜像仓库",
+			Author:      "Deploy Toolkit",
+			Entrypoint:  map[string]string{"linux-amd64": "bin/docker-build", "windows-amd64": "bin/docker-build.exe"},
+			Runtime:     plugin.RuntimeStdio,
+			Inputs: &plugin.InputSchema{
+				Type: "object",
+				Properties: map[string]*plugin.Property{
+					"image":      {Type: "string", Description: "镜像名称（不含 tag），如 registry.example.com/cmdb"},
+					"dockerfile": {Type: "string", Description: "Dockerfile 路径（相对项目目录）", Default: "Dockerfile"},
+					"tag":        {Type: "string", Description: "镜像标签", Default: "latest"},
+				},
+				Required: []string{"image"},
+			},
+			Outputs:           []string{"image"},
+			Permissions:       []string{"exec", "network"},
+			MinToolkitVersion: "2.0.0",
+			ProtocolVersion:   plugin.ProtocolVersion,
+		}
+	}
+	mkSimpleManifest := func(name, version, kind, desc string, perms []string) *plugin.Manifest {
+		return &plugin.Manifest{
+			APIVersion:      plugin.APIVersion,
+			Kind:            kind,
+			Name:            name,
+			Version:         version,
+			Description:     desc,
+			Author:          "社区贡献者",
+			Entrypoint:      map[string]string{"linux-amd64": "bin/plugin", "windows-amd64": "bin/plugin.exe"},
+			Runtime:         plugin.RuntimeStdio,
+			Inputs:          &plugin.InputSchema{Type: "object", Properties: map[string]*plugin.Property{}},
+			Permissions:     perms,
+			ProtocolVersion: plugin.ProtocolVersion,
+		}
+	}
+	dockerReadme := strings.Join([]string{
+		"# docker-build",
+		"",
+		"在构建阶段之后调用本机 Docker（BuildKit）构建镜像，可选推送。",
+		"",
+		"## 参数",
+		"- image：镜像名称（必填）",
+		"- dockerfile：Dockerfile 路径，默认 Dockerfile",
+		"- tag：镜像标签，默认 latest",
+		"",
+		"## 输出",
+		"- image：完整镜像引用 image:tag",
+	}, "\n")
+	seedIndex := &plugin.Index{
+		Version:     1,
+		GeneratedAt: "2026-12-19 08:00:00",
+		Plugins: []plugin.IndexPlugin{
+			{
+				Name: "docker-build", Description: "使用 BuildKit 构建 Docker 镜像并可选推送到镜像仓库", Author: "Deploy Toolkit",
+				Tier: plugin.TierOfficial, Repo: "github.com/deploy-toolkit/docker-build", Latest: "1.2.0", Readme: dockerReadme,
+				Manifest: mkDockerManifest("1.2.0"),
+				Versions: []plugin.IndexVersion{
+					{Version: "1.2.0", MinToolkitVersion: "2.0.0", Source: "https://plugins.deploy-toolkit.dev/docker-build/1.2.0.tar.gz", SHA256: shaA, Sig: "c2lnbmF0dXJl", SigKeyID: "official", Permissions: []string{"exec", "network"}},
+					{Version: "1.1.0", MinToolkitVersion: "2.0.0", Source: "https://plugins.deploy-toolkit.dev/docker-build/1.1.0.tar.gz", SHA256: shaB, Sig: "c2lnbmF0dXJl", SigKeyID: "official", Permissions: []string{"exec", "network"}},
+					{Version: "1.0.0", MinToolkitVersion: "2.0.0", Source: "https://plugins.deploy-toolkit.dev/docker-build/1.0.0.tar.gz", SHA256: shaC, Sig: "c2lnbmF0dXJl", SigKeyID: "official", Permissions: []string{"exec"}, Revoked: true, RevokedReason: "Dockerfile 路径处理缺陷，可能导致构建上下文泄露"},
+				},
+			},
+			{
+				Name: "feishu-notify", Description: "通过飞书群机器人发送卡片消息，支持 @ 负责人", Author: "Deploy Toolkit",
+				Tier: plugin.TierVerified, Repo: "github.com/deploy-toolkit/feishu-notify", Latest: "2.0.0",
+				Readme:   "# feishu-notify\n\n向飞书群机器人发送构建结果卡片。\n\n## 参数\n- webhook：机器人地址\n- at_all：是否 @所有人\n",
+				Manifest: mkSimpleManifest("feishu-notify", "2.0.0", "notifier", "通过飞书群机器人发送卡片消息，支持 @ 负责人", []string{"network"}),
+				Versions: []plugin.IndexVersion{
+					{Version: "2.0.0", Source: "https://plugins.deploy-toolkit.dev/feishu-notify/2.0.0.tar.gz", SHA256: shaB, Sig: "c2lnbmF0dXJl", SigKeyID: "verified", Permissions: []string{"network"}},
+					{Version: "1.4.0", Source: "https://plugins.deploy-toolkit.dev/feishu-notify/1.4.0.tar.gz", SHA256: shaA, Sig: "c2lnbmF0dXJl", SigKeyID: "verified", Permissions: []string{"network"}},
+				},
+			},
+			{
+				Name: "dingtalk-notify", Description: "钉钉群机器人通知，支持加签与 Markdown 格式", Author: "Deploy Toolkit",
+				Tier: plugin.TierVerified, Repo: "github.com/deploy-toolkit/dingtalk-notify", Latest: "1.3.0",
+				Readme:   "# dingtalk-notify\n\n向钉钉群机器人发送 Markdown 消息。\n",
+				Manifest: mkSimpleManifest("dingtalk-notify", "1.3.0", "notifier", "钉钉群机器人通知，支持加签与 Markdown 格式", []string{"network"}),
+				Versions: []plugin.IndexVersion{
+					{Version: "1.3.0", Source: "https://plugins.deploy-toolkit.dev/dingtalk-notify/1.3.0.tar.gz", SHA256: shaC, Permissions: []string{"network"}},
+				},
+			},
+			{
+				Name: "git-size-check", Description: "检查构建产物与仓库体积，超阈值时阻断部署", Author: "community-dev",
+				Tier: plugin.TierCommunity, Repo: "github.com/community-dev/git-size-check", Latest: "0.3.0",
+				Readme:   "# git-size-check\n\n检查仓库与产物体积。\n",
+				Manifest: mkSimpleManifest("git-size-check", "0.3.0", "step", "检查构建产物与仓库体积，超阈值时阻断部署", []string{"fs-read"}),
+				Versions: []plugin.IndexVersion{
+					{Version: "0.3.0", Source: "https://plugins.example.dev/git-size-check/0.3.0.tar.gz", SHA256: shaD, Permissions: []string{"fs-read"}},
+					{Version: "0.2.0", Source: "https://plugins.example.dev/git-size-check/0.2.0.tar.gz", SHA256: shaA, Permissions: []string{"fs-read"}},
+				},
+			},
+			{
+				Name: "k8s-rollout", Description: "执行 kubectl rollout 并等待 Deployment 就绪", Author: "community-dev",
+				Tier: plugin.TierCommunity, Repo: "github.com/community-dev/k8s-rollout", Latest: "0.9.1",
+				Readme:   "# k8s-rollout\n\n执行 kubectl set image 并等待 rollout 完成。\n",
+				Manifest: mkSimpleManifest("k8s-rollout", "0.9.1", "step", "执行 kubectl rollout 并等待 Deployment 就绪", []string{"exec", "network", "fs-read"}),
+				Versions: []plugin.IndexVersion{
+					{Version: "0.9.1", Source: "https://plugins.example.dev/k8s-rollout/0.9.1.tar.gz", SHA256: shaB, Permissions: []string{"exec", "network", "fs-read"}},
+				},
+			},
+		},
+	}
+	seedInstalled := []plugin.InstalledPlugin{
+		{
+			Record:   model.PluginRecord{Name: "docker-build", Version: "1.1.0", Kind: "step", Description: "使用 BuildKit 构建 Docker 镜像并可选推送到镜像仓库", Source: "official", SHA256: shaB, Tier: plugin.TierOfficial, Enabled: true, InstalledAt: "2026-12-15 10:21:08", LastUsedAt: "2026-12-19 09:42:10"},
+			Manifest: mkDockerManifest("1.1.0"), Active: true, Enabled: true, Versions: []string{"1.1.0"}, UpgradeTo: "1.2.0", Dir: `C:\ProgramData\DeployToolkit\plugins\docker-build\1.1.0`,
+		},
+		{
+			Record:   model.PluginRecord{Name: "feishu-notify", Version: "2.0.0", Kind: "notifier", Description: "通过飞书群机器人发送卡片消息，支持 @ 负责人", Source: "verified", SHA256: shaB, Tier: plugin.TierVerified, Enabled: true, InstalledAt: "2026-12-16 14:05:33", LastUsedAt: "2026-12-18 18:10:02"},
+			Manifest: mkSimpleManifest("feishu-notify", "2.0.0", "notifier", "通过飞书群机器人发送卡片消息，支持 @ 负责人", []string{"network"}), Active: true, Enabled: true, Versions: []string{"2.0.0", "1.4.0"}, Dir: `C:\ProgramData\DeployToolkit\plugins\feishu-notify\2.0.0`,
+		},
+		{
+			Record:   model.PluginRecord{Name: "git-size-check", Version: "0.3.0", Kind: "step", Description: "检查构建产物与仓库体积，超阈值时阻断部署", Source: "community", SHA256: shaD, Tier: plugin.TierCommunity, Enabled: false, InstalledAt: "2026-12-10 09:12:40"},
+			Manifest: mkSimpleManifest("git-size-check", "0.3.0", "step", "检查构建产物与仓库体积，超阈值时阻断部署", []string{"fs-read"}), Active: true, Enabled: false, Versions: []string{"0.3.0"}, Dir: `C:\ProgramData\DeployToolkit\plugins\git-size-check\0.3.0`,
+		},
+	}
+	setPlugins := func(online bool, installed []plugin.InstalledPlugin) {
+		app.pluginInstalled = installed
+		app.pluginInstalledLoaded = true
+		app.pluginInstalledErr = ""
+		app.pluginIndexLoaded = true
+		app.pluginIndexFetchedAt = "2026-12-19 08:00:00"
+		app.pluginIndexErr = ""
+		app.pluginIndexStale = false
+		app.pluginIndexLoading = false
+		app.pluginQuery = ""
+		app.pluginTier = ""
+		app.pluginModal = ""
+		app.pluginModalTitle = ""
+		app.pluginInstallErr = ""
+		app.pluginInstalling = false
+		app.pluginBusy = ""
+		app.pluginModalForce = false
+		app.pluginConfirmRemove = ""
+		app.pluginRemoveRefs = nil
+		if installed == nil {
+			app.pluginInstalledLoaded = true
+		}
+		if online {
+			app.pluginIndex = seedIndex
+		} else {
+			app.pluginIndex = nil
+		}
+	}
+
 	// 宽屏（接近真实最大化窗口）下的布局检查：主导航应保持居中、卡片按 3 列以上排布
 	shotSize("home-wide-dark", true, 1920, 1100, func() { app.navTab = 0; app.detailOpen = false; app.scene = viewModeCard; app.cfgFilter = "" })
 	for _, mode := range []struct {
@@ -387,7 +544,7 @@ func TestScreens(t *testing.T) {
 			app.hfTestSig = hostFormTestSig(app.hf)
 		})
 		shot("settings-"+mode.suffix, mode.dark, func() {
-			app.navTab = 2
+			app.navTab = 3
 			app.editingHost = false
 			app.notifyFormOpen = false
 			app.notifyFormErr = ""
@@ -396,13 +553,13 @@ func TestScreens(t *testing.T) {
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
 		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2520, func() {
-			app.navTab = 2
+			app.navTab = 3
 			app.editingHost = false
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
 		})
 		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 2960, func() {
-			app.navTab = 2
+			app.navTab = 3
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
 			app.notifyLogsLoaded = false
@@ -414,14 +571,14 @@ func TestScreens(t *testing.T) {
 			}
 		})
 		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2960, func() {
-			app.navTab = 2
+			app.navTab = 3
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
 			app.notifyLogsFilter = ""
 			app.notifyLogsLoaded = false
 		})
 		shotSize("settings-notify-empty-"+mode.suffix, mode.dark, 1360, 1500, func() {
-			app.navTab = 2
+			app.navTab = 3
 			app.notifyChLoaded = true
 			app.notifyChannels = nil
 			app.notifyChErr = ""
@@ -429,7 +586,7 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 		})
 		shotSize("settings-notify-form-"+mode.suffix, mode.dark, 1360, 1900, func() {
-			app.navTab = 2
+			app.navTab = 3
 			app.notifyChLoaded = false
 			app.notifyConfirmDel = ""
 			app.openNotifyForm(nil)
@@ -484,8 +641,85 @@ func TestScreens(t *testing.T) {
 			app.scene = viewModeCard
 			app.cfgFilter = ""
 		})
-		// 恢复默认（未安装）服务状态，避免影响后续详情页截图
+		// ---------- Iter 5：插件市场页面 / 弹窗 / 配置详情插件步骤 ----------
+		shot("plugins-page-"+mode.suffix, mode.dark, func() {
+			app.navTab = 2
+			app.detailOpen = false
+			app.editingHost = false
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+		})
+		shot("plugins-empty-offline-"+mode.suffix, mode.dark, func() {
+			app.navTab = 2
+			setPlugins(false, nil)
+			app.pluginIndexErr = "Get \"https://raw.githubusercontent.com/deploy-toolkit/plugins-index/main/index.json\": dial tcp: lookup raw.githubusercontent.com: no such host"
+		})
+		shot("plugins-search-empty-"+mode.suffix, mode.dark, func() {
+			app.navTab = 2
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.pluginQuery = "terraform"
+		})
+		shotView("plugins-detail-"+mode.suffix, mode.dark, 1360, 900, func(c *ui.Context) {
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.pluginDetailName = "docker-build"
+			app.pluginDetailVersion = "1.2.0"
+			app.pluginModal = "detail"
+			_, p := app.theme(c)
+			app.pluginModals(c, p)
+		})
+		shotView("plugins-install-confirm-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.pluginPlan = &plugin.InstallPlan{
+				Name: "docker-build", Version: "1.2.0", Kind: "step",
+				Description: "使用 BuildKit 构建 Docker 镜像并可选推送到镜像仓库", Author: "Deploy Toolkit",
+				Tier: plugin.TierOfficial, Source: "official", SHA256: shaA, SigStatus: "已验证（官方）",
+				Permissions: []string{"exec", "network"}, Manifest: mkDockerManifest("1.2.0"), Readme: dockerReadme, UpgradeFrom: "1.1.0",
+			}
+			app.pluginModal = "confirm"
+			app.pluginModalForce = false
+			_, p := app.theme(c)
+			app.pluginModals(c, p)
+		})
+		shotView("plugins-install-error-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.pluginModal = "error"
+			app.pluginModalTitle = "安装失败"
+			app.pluginInstallErr = "sha256 校验失败：期望 " + shaA[:12] + "…，实际 7c21e9d0a4b3…（下载文件可能被篡改，已中止安装）"
+			_, p := app.theme(c)
+			app.pluginModals(c, p)
+		})
+		shotView("plugins-uninstall-blocked-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.pluginConfirmRemove = "docker-build"
+			app.pluginRemoveRefs = []string{"配置「cmdb」· 插件步骤 #1", "配置「monitor」· 插件步骤 #2"}
+			app.pluginModal = "uninstall"
+			_, p := app.theme(c)
+			app.pluginModals(c, p)
+		})
+		shotView("detail-plugin-steps-"+mode.suffix, mode.dark, 1120, 420, func(c *ui.Context) {
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.detail.form.PluginSteps = []pluginStepForm{
+				{Plugin: "docker-build", Version: "1.1.0", ArgsJSON: `{"image":"registry.example.com/cmdb","tag":"1.4.2"}`},
+				{Plugin: "feishu-notify", Version: "", ArgsJSON: ``},
+			}
+			_, p := app.theme(c)
+			app.detailPluginStepsCard(c, p)
+		})
+		shotView("detail-plugin-steps-missing-"+mode.suffix, mode.dark, 1120, 420, func(c *ui.Context) {
+			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
+			app.detail.form.PluginSteps = []pluginStepForm{
+				{Plugin: "k8s-rollout", Version: "0.9.1", ArgsJSON: `{"deployment":"cmdb","namespace":"prod"}`},
+				{Plugin: "git-size-check", Version: "", ArgsJSON: ``},
+				{Plugin: "docker-build", Version: "1.2.0", ArgsJSON: `{"image":"registry.example.com/cmdb"}`},
+			}
+			_, p := app.theme(c)
+			app.detailPluginStepsCard(c, p)
+		})
+		// 恢复默认（未安装）服务状态与插件状态，避免影响后续详情页截图
 		setSvc("not_installed", "unknown", 0, false, "")
+		setPlugins(true, nil)
+		app.pluginInstalled = nil
+		app.pluginInstalledLoaded = true
+		app.pluginModal = ""
 		shot("detail-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])

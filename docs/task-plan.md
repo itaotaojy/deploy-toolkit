@@ -83,13 +83,13 @@
 
 ### P4 插件市场
 
-- [ ] **T-P-01**（UI 先行）更新 `ui-design.md` 插件页章节；顶部导航新增「插件」页签（搜索、tier 筛选、已安装区、市场列表、详情抽屉、安装确认弹窗、空/错状态），截图用例。
-- [ ] **T-P-02** `plugin.yaml` 清单解析与校验（命名/版本/entrypoint/inputs/permissions/保留字）+ 打包/解包安全校验。
-- [ ] **T-P-03** 宿主运行时：`uses: name@ver` 解析、lockfile 复核、stdio NDJSON JSON-RPC 协议（initialize/run/log/cancel/result）、超时强杀、日志脱敏。
-- [ ] **T-P-04** 索引与安装：索引拉取+24h 缓存、search/info/install/upgrade/remove、sha256/签名校验、revoked 处理。
-- [ ] **T-P-05** 插件页接线（`plugins` 表、索引缓存）+ 流水线 `uses:` 补全与未安装提示。
-- [ ] **T-P-06** CLI：`dtk plugin init/dev/pack/publish/search/info/install/list/upgrade/remove`。
-- [ ] **T-P-07** 示例插件 `docker-build` 与端到端验收。
+- [x] **T-P-01**（UI 先行）更新 `ui-design.md` 插件页章节；顶部导航新增「插件」页签（搜索、tier 筛选、已安装区、市场列表、详情弹窗、安装确认弹窗、空/错状态），截图用例。
+- [x] **T-P-02** `plugin.yaml` 清单解析与校验（命名/版本/entrypoint/inputs/permissions/保留字）+ 打包/解包安全校验。
+- [x] **T-P-03** 宿主运行时：`uses: name@ver` 解析、lockfile 复核、stdio NDJSON JSON-RPC 协议（initialize/run/log/cancel/result）、超时强杀、日志脱敏。
+- [x] **T-P-04** 索引与安装：索引拉取+缓存（ETag/304，失败回退缓存）、search/info/install/upgrade/rollback/remove、sha256/签名校验、revoked 处理。
+- [x] **T-P-05** 插件页接线（`plugins` 表、索引缓存）+ 流水线插件步骤执行与未安装提示。
+- [x] **T-P-06** CLI：`dtk plugin init/dev/pack/publish/update-index/search/info/install/list/upgrade/remove/enable/disable/rollback`。
+- [x] **T-P-07** 示例插件 `docker-build` 与端到端验收。
 - [ ] **T-P-08**（P2）容器运行时、`notifier` 插件接入通知渠道。
 
 ---
@@ -102,5 +102,5 @@
 | Iter 2（已完成） | T-N-04~08 | 部署结束按规则推送到 IM；失败带摘要；发送记录可查可重发；旧 hook_url 迁移；系统 Toast 可用 |
 | Iter 3（已完成） | P2 构建：T-B-01~09 | 四种项目可识别、可构建、可取消；配置页动态表单截图通过 |
 | Iter 4（已完成） | P3 服务：T-S-01~07 | 服务卡片/弹窗/横幅截图走查通过；`dtk service status --json` 可用；appinit/winservice/instance/updater/cli 单测通过；后台服务命令通过 UAC 提权执行 |
-| Iter 5（下一步） | P4 插件市场：T-P-01~07 | 示例插件从打包→安装→流水线执行全链路通过 |
+| Iter 5（已完成） | P4 插件市场：T-P-01~07 | 示例插件 `docker-build` 可编译打包，本地包/索引安装、升级/回滚/卸载、运行时 stdio JSON-RPC 端到端与 CLI 全流程单测通过；iter5 截图（9 用例浅/深）走查通过 |
 | 后续（P1） | T-S-08 托盘模式 | 关窗最小化托盘、托盘菜单、退出确认 |

@@ -1,0 +1,48 @@
+apiVersion: dtk.plugin/v1
+kind: step
+name: docker-build
+version: 1.2.0
+description: 使用 BuildKit 构建 Docker 镜像，可选推送到镜像仓库并输出完整镜像引用
+author: Deploy Toolkit
+license: MIT
+homepage: https://github.com/deploy-toolkit/examples/tree/main/plugins/docker-build
+entrypoint:
+  linux-amd64: bin/docker-build
+  linux-arm64: bin/docker-build
+  darwin-amd64: bin/docker-build
+  darwin-arm64: bin/docker-build
+  windows-amd64: bin/docker-build.exe
+  windows-arm64: bin/docker-build.exe
+runtime: stdio-jsonrpc
+inputs:
+  type: object
+  properties:
+    image:
+      type: string
+      description: 镜像名称（不含 tag），如 registry.example.com/cmdb
+      pattern: '^[a-z0-9][a-z0-9._:/-]*$'
+    dockerfile:
+      type: string
+      description: Dockerfile 路径（相对项目目录）
+      default: Dockerfile
+    tag:
+      type: string
+      description: 镜像标签
+      default: latest
+      pattern: '^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$'
+    push:
+      type: boolean
+      description: 构建完成后是否推送镜像（需要本机已 docker login）
+      default: false
+    build_args:
+      type: object
+      description: 传给 docker build --build-arg 的键值对
+  required:
+    - image
+outputs:
+  - image
+permissions:
+  - exec
+  - network
+minToolkitVersion: 2.0.0
+protocolVersion: 1

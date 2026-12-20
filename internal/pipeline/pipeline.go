@@ -381,6 +381,13 @@ func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEnt
 		logLine(deps, runID, rl, "[BUILD] 构建完成", events.LevelInfo)
 	}
 
+	// ---- PLUGIN：构建成功后依次执行配置的插件步骤 ----
+	if err := RunPluginSteps(deps, config, runID, func(line string, level events.LogLevel) {
+		logLine(deps, runID, rl, line, level)
+	}, ctx); err != nil {
+		return nil, err
+	}
+
 	// ---- ARTIFACT：逐条目解析产物 ----
 	artifacts := make([]string, 0, len(entries))
 	for i, e := range entries {
