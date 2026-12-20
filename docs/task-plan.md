@@ -79,7 +79,7 @@
 - [x] **T-S-05** 数据目录与迁移：`C:\ProgramData\DeployToolkit`、`config.yaml`、`--migrate` 复制（db/master.key/known_hosts/logs）、目录 ACL。
 - [x] **T-S-06** GUI 服务卡片接线：检测服务状态、UAC 提权执行 `dtk service ...`、运行中横幅提示与服务互斥降级。
 - [x] **T-S-07** 服务模式降级：系统通知跳过；升级替换 `pending-update` 流程。
-- [ ] **T-S-08**（P1）托盘模式：关窗最小化托盘、托盘菜单、退出确认。
+- [x] **T-S-08**（P1）托盘模式：关窗最小化托盘、托盘菜单、退出确认（Iter 6：`internal/ui/tray.go` + `tray_ui.go`，设置 `close_action` / `scheduler_paused`，`SetSchedulerPausedCmd` 全局暂停）。
 
 ### P4 插件市场
 
@@ -103,4 +103,5 @@
 | Iter 3（已完成） | P2 构建：T-B-01~09 | 四种项目可识别、可构建、可取消；配置页动态表单截图通过 |
 | Iter 4（已完成） | P3 服务：T-S-01~07 | 服务卡片/弹窗/横幅截图走查通过；`dtk service status --json` 可用；appinit/winservice/instance/updater/cli 单测通过；后台服务命令通过 UAC 提权执行 |
 | Iter 5（已完成） | P4 插件市场：T-P-01~07 | 示例插件 `docker-build` 可编译打包，本地包/索引安装、升级/回滚/卸载、运行时 stdio JSON-RPC 端到端与 CLI 全流程单测通过；iter5 截图（9 用例浅/深）走查通过 |
-| 后续（P1） | T-S-08 托盘模式 | 关窗最小化托盘、托盘菜单、退出确认 |
+| Iter 6（已完成） | P1 托盘与退出：T-S-08 | 设置页「关闭窗口行为」卡片、退出确认/立即执行全部弹窗截图（浅/深）走查通过；`tray_test`（菜单/ToolTip/图标/关闭策略/暂停持久化/立即执行跳过运行中/退出确认）与 `scheduler_test`（暂停跳过、恢复触发、Reload 保持）通过 |
+| 后续（P1） | T-N-09 静默时段/限流/截断 | 未开始 |

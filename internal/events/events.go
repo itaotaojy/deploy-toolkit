@@ -130,6 +130,9 @@ type ListRemoteDirCmd struct {
 // ReloadSchedulesCmd 定时任务变化后重建调度器。
 type ReloadSchedulesCmd struct{}
 
+// SetSchedulerPausedCmd 托盘菜单「暂停定时任务」：全局暂停/恢复 cron 触发（不改动各任务 Enabled）。
+type SetSchedulerPausedCmd struct{ Paused bool }
+
 // CheckUpdatesCmd 检查更新（GitHub Releases）。
 type CheckUpdatesCmd struct{}
 
@@ -198,20 +201,21 @@ type ToolchainProbeResult struct {
 
 func (ToolchainProbeResult) eventKind() string { return "ToolchainProbeResult" }
 
-func (*TestHostCmd) commandKind() string        { return "TestHost" }
-func (*TestHostFormCmd) commandKind() string    { return "TestHostForm" }
-func (*ProbeAllHostsCmd) commandKind() string   { return "ProbeAllHosts" }
-func (*StartDeployCmd) commandKind() string     { return "StartDeploy" }
-func (*BuildOnlyCmd) commandKind() string       { return "BuildOnly" }
-func (*RestartOnlyCmd) commandKind() string     { return "RestartOnly" }
-func (*UploadOnlyCmd) commandKind() string      { return "UploadOnly" }
-func (*StopDeployCmd) commandKind() string      { return "StopDeploy" }
-func (*StartTailCmd) commandKind() string       { return "StartTail" }
-func (*StopTailCmd) commandKind() string        { return "StopTail" }
-func (*ListRemoteDirCmd) commandKind() string   { return "ListRemoteDir" }
-func (*ReloadSchedulesCmd) commandKind() string { return "ReloadSchedules" }
-func (*CheckUpdatesCmd) commandKind() string    { return "CheckUpdates" }
-func (*DownloadUpdateCmd) commandKind() string  { return "DownloadUpdate" }
+func (*TestHostCmd) commandKind() string           { return "TestHost" }
+func (*TestHostFormCmd) commandKind() string       { return "TestHostForm" }
+func (*ProbeAllHostsCmd) commandKind() string      { return "ProbeAllHosts" }
+func (*StartDeployCmd) commandKind() string        { return "StartDeploy" }
+func (*BuildOnlyCmd) commandKind() string          { return "BuildOnly" }
+func (*RestartOnlyCmd) commandKind() string        { return "RestartOnly" }
+func (*UploadOnlyCmd) commandKind() string         { return "UploadOnly" }
+func (*StopDeployCmd) commandKind() string         { return "StopDeploy" }
+func (*StartTailCmd) commandKind() string          { return "StartTail" }
+func (*StopTailCmd) commandKind() string           { return "StopTail" }
+func (*ListRemoteDirCmd) commandKind() string      { return "ListRemoteDir" }
+func (*ReloadSchedulesCmd) commandKind() string    { return "ReloadSchedules" }
+func (*SetSchedulerPausedCmd) commandKind() string { return "SetSchedulerPaused" }
+func (*CheckUpdatesCmd) commandKind() string       { return "CheckUpdates" }
+func (*DownloadUpdateCmd) commandKind() string     { return "DownloadUpdate" }
 
 // UiEvent 后台事件（后台 -> UI）。
 type UiEvent interface {

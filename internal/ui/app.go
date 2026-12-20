@@ -134,6 +134,17 @@ type App struct {
 	// toolProbe 最近一次「检测」的结果：kind -> 展示文本（受 a.mu 保护，不持久化）
 	toolProbe map[string]string
 
+	// ---------- 托盘与退出（T-S-08，仅主线程读写；trayAvailable 供截图测试预置） ----------
+	setCloseAction string           // 关闭窗口行为：tray=最小化到托盘（默认） quit=退出应用
+	schedPaused    bool             // 定时任务全局暂停（与设置 scheduler_paused 同步）
+	tray           *mygo.Tray       // 托盘图标（Run 就绪后创建；nil=不可用）
+	trayAvailable  bool             // 托盘是否可用（创建成功；不可用时关闭窗口退化为退出）
+	trayRunAll     []trayRunAllItem // 「立即执行全部」确认弹窗的配置列表
+	exitRunning    []string         // 退出确认弹窗打开时的运行中配置名（最多 4 个）
+	exitTotal      int              // 退出确认弹窗打开时的运行中任务总数
+	trayModal      string           // "" | exit | runall
+	quitting       bool             // 已确认退出：放行窗口关闭并结束事件循环
+
 	// ---------- 设置页「后台服务」状态（受 a.mu 保护，由 ServiceStatusResult / ServiceActionResult 更新） ----------
 	svcLoaded    bool               // 是否已收到过一次状态查询结果
 	svcState     string             // not_installed | stopped | start_pending | running | stop_pending | paused | error | unknown
@@ -281,6 +292,11 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 // 右上角的最小化/最大化/关闭由界面自绘（见 windowControls）。
 func (a *App) Run() error {
 	mygo.App.SetName("Deploy Toolkit")
+	// 单实例：托盘常驻时再次启动只唤起已有窗口（入口 main 已提前申请锁，这里幂等）
+	if !mygo.App.RequestSingleInstanceLock() {
+		return nil
+	}
+	mygo.App.OnSecondInstance(func([]string, string) { a.showMainWindow() })
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:             "Deploy Toolkit",
@@ -298,9 +314,20 @@ func (a *App) Run() error {
 		if err := win.SetIcon(appIconPNG); err != nil {
 			slog.Warn("设置窗口图标失败", "err", err)
 		}
+		// 关闭拦截：close_action=tray 时隐藏到托盘；否则按退出流程（有运行中任务先确认）
+		win.OnClose(a.onWindowClose)
 		// 最大化 / 还原后重绘，切换最大化与还原图标
 		win.OnMaximize(func() { a.invalidate() })
 		win.OnUnmaximize(func() { a.invalidate() })
+		a.setupTray()
+	})
+	// 退出前销毁托盘图标
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if a.tray != nil {
+			a.tray.Destroy()
+			a.tray = nil
+			a.trayAvailable = false
+		}
 	})
 	return mygo.App.Run()
 }
@@ -369,6 +396,8 @@ func (a *App) apply(evt events.UiEvent) {
 			a.detail.filter = ""
 			a.logList.ScrollToEnd()
 		})
+		// 运行中任务数变化：主线程刷新托盘 ToolTip
+		a.queue = append(a.queue, a.syncTray)
 
 	case events.DeployFinished:
 		// 运行结束：更新状态、清理 activeRun，并排队刷新快照与详情数据
@@ -394,6 +423,7 @@ func (a *App) apply(evt events.UiEvent) {
 			}
 			a.notifyRunFinished(runID, ok)
 		})
+		a.queue = append(a.queue, a.syncTray)
 
 	case events.HostTestResult:
 		// 主机测试结果：保存文本供主机列表展示；批量探测中同步累计进度。
@@ -774,6 +804,11 @@ func (a *App) loadSettingsForm() {
 	if a.setNotifyMode != "app" && a.setNotifyMode != "popup" && a.setNotifyMode != "toast" && a.setNotifyMode != "off" {
 		a.setNotifyMode = "app"
 	}
+	a.setCloseAction = get("close_action", "tray")
+	if a.setCloseAction != "tray" && a.setCloseAction != "quit" {
+		a.setCloseAction = "tray"
+	}
+	a.schedPaused = get("scheduler_paused", "0") == "1"
 }
 
 // settingInt 读取整型设置项，缺失时返回默认值。
@@ -829,6 +864,8 @@ func (a *App) view(c *ui.Context) {
 		a.serviceModals(c, p)
 		// 6) 插件市场弹窗（详情 / 安装确认 / 卸载确认 / 错误）
 		a.pluginModals(c, p)
+		// 7) 托盘相关弹窗（退出确认 / 立即执行全部确认）
+		a.trayModals(c, p)
 	})
 }
 

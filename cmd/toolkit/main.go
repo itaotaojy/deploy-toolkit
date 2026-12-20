@@ -23,6 +23,11 @@ func main() {
 		os.Exit(cli.Main(args, os.Stdout, os.Stderr))
 	}
 
+	// 单实例：已有桌面实例（可能最小化在托盘）时只唤起它的主窗口，不新开进程、不重复初始化数据目录。
+	if !ui.ClaimSingleInstance() {
+		return
+	}
+
 	core, err := appinit.Init(appinit.Options{ServiceMode: false, Owner: instance.OwnerGUI})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "启动失败:", err)

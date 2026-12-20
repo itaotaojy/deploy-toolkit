@@ -124,6 +124,9 @@ func (a *App) settingsPage(c *ui.Context) {
 			// ========== 后台服务卡片（Windows 服务安装/启停/卸载） ==========
 			a.serviceCard(c, p)
 
+			// ========== 关闭窗口行为卡片（托盘 / 退出，T-S-08） ==========
+			a.closeBehaviorCard(c, p)
+
 			// ========== 版本更新卡片 ==========
 			a.updateCard(c, p)
 

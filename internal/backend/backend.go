@@ -59,6 +59,13 @@ func New(deps *pipeline.Deps) *Backend {
 
 // Start 启动调度器与后台循环。
 func (b *Backend) Start() {
+	// 托盘菜单「暂停定时任务」持久化在设置 scheduler_paused；启动时恢复，服务模式同样生效。
+	if b.Deps != nil && b.Deps.Store != nil {
+		if v, err := b.Deps.Store.GetSetting("scheduler_paused"); err == nil && v == "1" {
+			b.Sched.SetPaused(true)
+			slog.Info("定时任务处于暂停状态（scheduler_paused=1），恢复前不触发计划")
+		}
+	}
 	b.Sched.Start()
 	b.Deps.Notify.Start()
 	go b.loop()
@@ -108,6 +115,9 @@ func (b *Backend) dispatch(cmd events.Command) {
 		go b.listRemoteDir(c.HostID, c.Path)
 	case *events.ReloadSchedulesCmd:
 		b.Sched.Reload()
+	case *events.SetSchedulerPausedCmd:
+		b.Sched.SetPaused(c.Paused)
+		slog.Info("定时任务全局暂停状态已更新", "paused", c.Paused)
 	case *events.CheckUpdatesCmd:
 		go b.checkUpdates()
 	case *events.DownloadUpdateCmd:

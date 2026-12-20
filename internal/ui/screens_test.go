@@ -552,7 +552,7 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2520, func() {
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 3040, func() {
 			app.navTab = 3
 			app.editingHost = false
 			app.notifyChLoaded = false
@@ -714,6 +714,42 @@ func TestScreens(t *testing.T) {
 			_, p := app.theme(c)
 			app.detailPluginStepsCard(c, p)
 		})
+		// ---------- Iter 6：托盘与退出（T-S-08） ----------
+		shotView("settings-close-behavior-"+mode.suffix, mode.dark, 1120, 240, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.setCloseAction = "tray"
+			_, p := app.theme(c)
+			app.closeBehaviorCard(c, p)
+		})
+		shotView("tray-exit-modal-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.trayAvailable = true
+			app.exitRunning = []string{"cmdb-tianmen", "monitor-dev"}
+			app.exitTotal = 2
+			app.trayModal = "exit"
+			_, p := app.theme(c)
+			app.trayModals(c, p)
+		})
+		shotView("tray-runall-modal-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.trayAvailable = true
+			app.trayRunAll = []trayRunAllItem{
+				{ID: "cfg-cmdb", Name: "cmdb"},
+				{ID: "cfg-monitor", Name: "monitor"},
+				{ID: "cfg-data", Name: "data-tianmen"},
+			}
+			app.trayModal = "runall"
+			_, p := app.theme(c)
+			app.trayModals(c, p)
+		})
+		// 重置托盘弹窗状态，避免影响后续截图
+		app.trayModal = ""
+		app.trayAvailable = false
+		app.exitRunning = nil
+		app.exitTotal = 0
+		app.trayRunAll = nil
+		app.setCloseAction = "tray"
+
 		// 恢复默认（未安装）服务状态与插件状态，避免影响后续详情页截图
 		setSvc("not_installed", "unknown", 0, false, "")
 		setPlugins(true, nil)
