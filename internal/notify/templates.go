@@ -22,6 +22,8 @@ const (
 	EventRunSuccess      = "run_success"
 	EventScheduleSkipped = "schedule_skipped"
 	EventScheduleTimeout = "schedule_timeout"
+	// EventInboundMessage 外部系统经通用入站接口推送的消息（只落通知记录，不参与规则匹配）。
+	EventInboundMessage = "inbound.message"
 )
 
 // AllEvents 全部事件（顺序即配置详情「通知」页签的展示顺序）。
@@ -56,6 +58,8 @@ func EventLabel(event string) string {
 		return "定时跳过"
 	case EventScheduleTimeout:
 		return "定时超时"
+	case EventInboundMessage:
+		return "入站通知"
 	default:
 		return event
 	}
@@ -155,6 +159,8 @@ func triggerLabel(trigger string) string {
 		return "Webhook 触发"
 	case "api":
 		return "API 触发"
+	case "im_callback":
+		return "IM 回调触发"
 	default:
 		return trigger
 	}

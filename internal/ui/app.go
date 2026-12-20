@@ -206,6 +206,19 @@ type App struct {
 	notifyPolicyBad    string // 出错时的输入值（输入改动后清除错误）
 	notifyPolicyErr    string // 校验错误文案
 
+	// ---------- 设置页「入站回调」状态（T-N-10，仅主线程读写） ----------
+	inboundLoaded       bool   // 是否已从设置初始化表单
+	inboundEnabled      bool   // 启用本机入站回调监听
+	inboundPort         string // 监听端口输入框（默认 8787）
+	inboundHasSecret    bool   // 设置中是否已配置入站密钥
+	inboundSecretReveal string // 本次会话刚生成的明文密钥（仅显示一次，关闭/重启后清空）
+	inboundSecretMask   string // 未展示明文时的占位文案
+	inboundErr          string // 校验/保存错误文案
+	inboundBad          string // 出错时的端口输入（改动后清除错误）
+	inboundStatusGot    bool   // 是否收到过后台 InboundStatus
+	inboundStatusAddr   string // 后台回传：实际监听地址
+	inboundStatusErr    string // 后台回传：监听失败原因
+
 	// ---------- 插件页与插件市场状态（P4，受 a.mu 保护；测试/截图可预置） ----------
 	pluginInstalled       []plugin.InstalledPlugin // 已安装聚合列表
 	pluginInstalledLoaded bool                     // 是否已从存储加载
@@ -682,6 +695,23 @@ func (a *App) apply(evt events.UiEvent) {
 		a.pluginRemoveRefs = e.Refs
 		a.pluginInstallErr = ""
 		a.pluginModal = "uninstall"
+
+	case events.InboundStatus:
+		// 入站回调监听状态回传：更新设置页卡片状态文案
+		a.inboundStatusGot = true
+		a.inboundStatusAddr = e.Addr
+		a.inboundStatusErr = e.Err
+
+	case events.InboundNotify:
+		// 通用入站通知：刷新通知记录，并按系统通知设置提醒（主线程执行）
+		a.notifyLogsStamp++
+		ev := e
+		a.queue = append(a.queue, func() { a.showInboundNotify(ev) })
+
+	case events.OpenRunLog:
+		// IM 回调 view_log：主线程打开对应配置详情日志页签
+		cfgID, runID := e.ConfigID, e.RunID
+		a.queue = append(a.queue, func() { a.openRunLogMain(cfgID, runID) })
 
 	default:
 		slog.Debug("未处理的后台事件", "kind", evt)

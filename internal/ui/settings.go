@@ -124,6 +124,9 @@ func (a *App) settingsPage(c *ui.Context) {
 			// ========== 通知发送策略卡片（静默时段 / 限流队列 / 超长截断，T-N-09） ==========
 			a.notifyPolicyCard(c, p)
 
+			// ========== 入站回调卡片（IM 卡片回调 / 通用入站通知，T-N-10） ==========
+			a.inboundCard(c, p)
+
 			// ========== 后台服务卡片（Windows 服务安装/启停/卸载） ==========
 			a.serviceCard(c, p)
 

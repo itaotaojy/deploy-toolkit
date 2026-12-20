@@ -79,12 +79,19 @@ func (d *Deps) RemoveStop(runID string) {
 
 // Stop 中止指定运行（未登记则忽略）。
 func (d *Deps) Stop(runID string) {
+	_ = d.StopRun(runID)
+}
+
+// StopRun 中止指定运行并返回该运行是否仍在进行（登记在 stopMap 中）。
+// 入站回调（cancel_run）等外部入口依赖返回值判断「运行已结束」。
+func (d *Deps) StopRun(runID string) bool {
 	d.mu.Lock()
 	cancel, ok := d.stopMap[runID]
 	d.mu.Unlock()
 	if ok {
 		cancel()
 	}
+	return ok
 }
 
 // ActiveRuns 返回当前登记中的运行数量（含部署/构建/上传等）。

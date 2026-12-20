@@ -552,7 +552,7 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 3340, func() {
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 3740, func() {
 			app.navTab = 3
 			app.editingHost = false
 			app.notifyChLoaded = false
@@ -800,6 +800,91 @@ func TestScreens(t *testing.T) {
 		app.notifyPolicySaved = ""
 		app.notifyPolicyBad = ""
 		app.notifyPolicyErr = ""
+		app.notifyLogs = nil
+		app.notifyLogsLoaded = false
+
+		// ---------- Iter 8：入站回调（T-N-10） ----------
+		const demoInboundSecret = "9f2c4e7a1b6d8c0f3a5e7b9d1c3f5a7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a"
+		shotView("settings-inbound-card-"+mode.suffix, mode.dark, 1120, 440, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.inboundLoaded = true
+			app.inboundEnabled = true
+			app.inboundPort = "8787"
+			app.inboundHasSecret = true
+			app.inboundSecretReveal = demoInboundSecret
+			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
+			app.inboundErr = ""
+			app.inboundBad = ""
+			app.inboundStatusGot = true
+			app.inboundStatusAddr = "127.0.0.1:8787"
+			app.inboundStatusErr = ""
+			_, p := app.theme(c)
+			app.inboundCard(c, p)
+		})
+		shotView("settings-inbound-error-"+mode.suffix, mode.dark, 1120, 480, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.inboundLoaded = true
+			app.inboundEnabled = true
+			app.inboundPort = "99999"
+			app.inboundHasSecret = true
+			app.inboundSecretReveal = ""
+			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
+			app.inboundErr = inboundErrPort
+			app.inboundBad = "99999"
+			app.inboundStatusGot = true
+			app.inboundStatusAddr = ""
+			app.inboundStatusErr = ""
+			_, p := app.theme(c)
+			app.inboundCard(c, p)
+		})
+		shotView("settings-inbound-disabled-"+mode.suffix, mode.dark, 1120, 420, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.inboundLoaded = true
+			app.inboundEnabled = false
+			app.inboundPort = "8787"
+			app.inboundHasSecret = true
+			app.inboundSecretReveal = ""
+			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
+			app.inboundErr = ""
+			app.inboundBad = ""
+			app.inboundStatusGot = true
+			app.inboundStatusAddr = ""
+			app.inboundStatusErr = ""
+			_, p := app.theme(c)
+			app.inboundCard(c, p)
+		})
+		shotView("notify-logs-inbound-"+mode.suffix, mode.dark, 1120, 300, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.notifyLogsLoaded = true
+			app.notifyLogsSeen = app.notifyLogsStamp
+			app.notifyLogsErr = ""
+			app.notifyLogsFilter = ""
+			app.notifyLogs = []model.NotifyLog{
+				{ID: "nl-inb-1", ChannelID: "inbound", ChannelName: "入站通知", Event: "inbound.message",
+					Title: "磁盘告警", Body: "/data 使用率 92%，请尽快清理", Status: "success", Attempts: 1,
+					CreatedAt: "2026-12-21 09:12:40", UpdatedAt: "2026-12-21 09:12:40"},
+				{ID: "nl-inb-2", ChannelID: "inbound", ChannelName: "入站通知", Event: "inbound.message",
+					Title: "构建机器离线", Body: "node-3 心跳丢失超过 3 分钟", Status: "success", Attempts: 1,
+					CreatedAt: "2026-12-21 08:47:05", UpdatedAt: "2026-12-21 08:47:05"},
+				{ID: "nl-ok-1", ChannelID: "ch-1", ChannelName: "运维告警群", ConfigID: "cfg-1", RunID: "r-0",
+					Event: "run_failed", Title: "【Deploy Toolkit】cmdb 部署失败", Body: "原因：测试失败",
+					Status: "success", Attempts: 1, CreatedAt: "2026-12-21 08:05:09", UpdatedAt: "2026-12-21 08:05:10"},
+			}
+			_, p := app.theme(c)
+			app.notifyLogsCard(c, p)
+		})
+		// 重置入站回调与通知记录状态，避免影响后续截图
+		app.inboundLoaded = false
+		app.inboundEnabled = false
+		app.inboundPort = ""
+		app.inboundHasSecret = false
+		app.inboundSecretReveal = ""
+		app.inboundSecretMask = ""
+		app.inboundErr = ""
+		app.inboundBad = ""
+		app.inboundStatusGot = false
+		app.inboundStatusAddr = ""
+		app.inboundStatusErr = ""
 		app.notifyLogs = nil
 		app.notifyLogsLoaded = false
 

@@ -368,6 +368,23 @@ func (s *Store) FinishRun(id string, ok bool, summary string) error {
 	return nil
 }
 
+// GetRun 按 ID 取一条运行记录；不存在时返回 (nil, nil)。
+func (s *Store) GetRun(id string) (*model.DeployRun, error) {
+	var r model.DeployRun
+	err := s.db.QueryRow(
+		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path
+		 FROM deploy_runs WHERE id=?`, id).
+		Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		slog.Error("get_run 失败", "id", id, "err", err)
+		return nil, fmt.Errorf("查询 deploy_run 失败 run=%s: %w", id, err)
+	}
+	return &r, nil
+}
+
 // ListRuns 最近运行记录（按开始时间倒序，limit 条）。
 func (s *Store) ListRuns(limit int64) ([]model.DeployRun, error) {
 	rows, err := s.db.Query(

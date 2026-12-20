@@ -20,6 +20,7 @@ import (
 
 	"deploy-toolkit-go/internal/build"
 	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/inbound"
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/pipeline"
@@ -31,10 +32,11 @@ import (
 
 // Backend 后台调度入口。它持有共享依赖、tail 管理器、定时调度器和命令通道。
 type Backend struct {
-	Deps  *pipeline.Deps      // 共享依赖：存储、SSH 池、事件通道、日志目录、停止信号
-	Tail  *tail.Manager       // 远程日志 tail 流管理器
-	Sched *scheduler.Manager  // cron 调度器
-	Cmd   chan events.Command // UI 投递命令的入站通道（有缓冲，避免阻塞界面线程）
+	Deps    *pipeline.Deps      // 共享依赖：存储、SSH 池、事件通道、日志目录、停止信号
+	Tail    *tail.Manager       // 远程日志 tail 流管理器
+	Sched   *scheduler.Manager  // cron 调度器
+	Inbound *inbound.Server     // 入站回调 HTTP 服务（IM 卡片回调 + 通用入站通知）
+	Cmd     chan events.Command // UI 投递命令的入站通道（有缓冲，避免阻塞界面线程）
 
 	// mu 保护 buildLog；Java 中可理解为守护这段 map 的锁。
 	mu       sync.Mutex
@@ -54,7 +56,39 @@ func New(deps *pipeline.Deps) *Backend {
 	if deps.Notify == nil {
 		deps.Notify = notify.NewDispatcher(deps.Store)
 	}
+	b.Inbound = inbound.New(inbound.Deps{
+		Store:         deps.Store,
+		Pipe:          deps,
+		TriggerDeploy: b.redeployFromCallback,
+		OnChange: func() {
+			if deps.Notify != nil {
+				deps.Notify.NotifyChanged()
+			}
+		},
+	})
 	return b
+}
+
+// redeployFromCallback 供入站 IM 回调 redeploy 动作调用：按原运行的配置重新发起一次部署。
+func (b *Backend) redeployFromCallback(configID string) (string, error) {
+	runID, err := b.startDeployByConfig(configID, false, nil, nil, "im_callback")
+	if err != nil {
+		slog.Error("IM 回调重新部署失败", "config", configID, "err", err)
+		return "", err
+	}
+	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
+	return runID, nil
+}
+
+// reloadInbound 按最新设置启停/重启入站回调监听，并把结果回传 UI。
+func (b *Backend) reloadInbound() {
+	if b.Inbound == nil {
+		return
+	}
+	err := b.Inbound.Reload()
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "入站回调监听失败: " + err.Error()}
+	}
 }
 
 // Start 启动调度器与后台循环。
@@ -68,11 +102,19 @@ func (b *Backend) Start() {
 	}
 	b.Sched.Start()
 	b.Deps.Notify.Start()
+	if b.Inbound != nil {
+		if err := b.Inbound.Reload(); err != nil {
+			slog.Warn("入站回调启动监听失败", "err", err)
+		}
+	}
 	go b.loop()
 }
 
 // Stop 停止全部后台任务。
 func (b *Backend) Stop() {
+	if b.Inbound != nil {
+		b.Inbound.Stop()
+	}
 	b.Sched.Stop()
 	b.Deps.Notify.Stop()
 	b.Tail.StopAll()
@@ -118,6 +160,8 @@ func (b *Backend) dispatch(cmd events.Command) {
 	case *events.SetSchedulerPausedCmd:
 		b.Sched.SetPaused(c.Paused)
 		slog.Info("定时任务全局暂停状态已更新", "paused", c.Paused)
+	case *events.ReloadInboundCmd:
+		go b.reloadInbound()
 	case *events.CheckUpdatesCmd:
 		go b.checkUpdates()
 	case *events.DownloadUpdateCmd:

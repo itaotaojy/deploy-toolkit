@@ -136,6 +136,8 @@ func (a *App) notifyLogRow(c *ui.Context, p appPalette, lg model.NotifyLog) {
 			evFg, evBg := p.TextSecondary, p.NeutralSoft
 			if lg.Event == notify.EventRunFailed || lg.Event == notify.EventScheduleTimeout {
 				evFg, evBg = p.DangerText, p.DangerSoft
+			} else if lg.Event == notify.EventInboundMessage {
+				evFg, evBg = p.AccentTextSoft, p.AccentSoft
 			}
 			chip(c, "nlog-ev-"+lg.ID, notify.EventLabel(lg.Event), evFg, evBg, false)
 			name := lg.ChannelName

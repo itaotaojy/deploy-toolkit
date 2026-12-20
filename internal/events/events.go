@@ -425,3 +425,37 @@ func (PluginIndexUpdated) eventKind() string  { return "PluginIndexUpdated" }
 func (PluginPlanResult) eventKind() string    { return "PluginPlanResult" }
 func (PluginRemoveBlocked) eventKind() string { return "PluginRemoveBlocked" }
 func (PluginOpResult) eventKind() string      { return "PluginOpResult" }
+
+// ---------- 入站回调（T-N-10）命令 / 事件 ----------
+
+// ReloadInboundCmd 入站回调设置变更后，按最新设置启停/重启本机 HTTP 监听。
+type ReloadInboundCmd struct{}
+
+func (*ReloadInboundCmd) commandKind() string { return "ReloadInbound" }
+
+// InboundStatus 入站回调监听状态（后台 Reload 后回传，供设置页卡片回显）。
+type InboundStatus struct {
+	Enabled bool   // 是否按设置启用
+	Addr    string // 实际监听地址（如 127.0.0.1:8787）；未启用为空
+	Err     string // 监听失败原因（非空表示启动/绑定失败）
+}
+
+func (InboundStatus) eventKind() string { return "InboundStatus" }
+
+// InboundNotify 收到外部系统经通用入站接口推送的消息（UI 据此按系统通知设置提醒）。
+type InboundNotify struct {
+	Title string // 标题
+	Text  string // 正文
+	Level string // info | warn | error
+	LogID string // 对应通知记录 ID
+}
+
+func (InboundNotify) eventKind() string { return "InboundNotify" }
+
+// OpenRunLog IM 回调 view_log：让 GUI 打开对应配置详情、切到日志页签并选中该运行。
+type OpenRunLog struct {
+	ConfigID string
+	RunID    string
+}
+
+func (OpenRunLog) eventKind() string { return "OpenRunLog" }

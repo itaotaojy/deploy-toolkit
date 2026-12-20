@@ -77,6 +77,9 @@ func (d *Dispatcher) changed() {
 	}
 }
 
+// NotifyChanged 外部（入站通知）直接写入通知记录后触发变更回调，让 UI 刷新记录列表。
+func (d *Dispatcher) NotifyChanged() { d.changed() }
+
 func (d *Dispatcher) timeNow() time.Time {
 	if d != nil && d.now != nil {
 		return d.now()
