@@ -38,7 +38,7 @@ func (a *App) settingsPage(c *ui.Context) {
 	ui.Scroll(c.Key("settings-scroll")).Grow(1).FillWidth().Children(func() {
 		ui.Column(c.Key("settings")).Gap(16).MaxWidth(1080).FillWidth().Children(func() {
 			// ---------- 页面标题 ----------
-			pageTitle(c, p, "set-title", "设置", "外观主题、全局构建参数、版本更新与运行日志")
+			pageTitle(c, p, "set-title", "设置", "外观主题、全局构建参数、通知渠道、版本更新与运行日志")
 
 			// ========== 外观主题卡片 ==========
 			a.appearanceCard(c, p)
@@ -110,6 +110,9 @@ func (a *App) settingsPage(c *ui.Context) {
 
 			// ========== 系统通知卡片 ==========
 			a.notifyCard(c, p)
+
+			// ========== 通知渠道卡片（钉钉 / 企业微信 / 飞书 / 自定义 Webhook） ==========
+			a.notifyChannelsCard(c, p)
 
 			// ========== 版本更新卡片 ==========
 			a.updateCard(c, p)

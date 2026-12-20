@@ -148,6 +148,19 @@ type App struct {
 	// ---------- 设置页“软件运行日志”预览状态（仅主线程读写） ----------
 	appLogLoaded bool     // 是否已读取过 logs/dtk.log 末尾内容
 	appLogLines  []string // logs/dtk.log 末尾最近 200 行（展示用）
+
+	// ---------- 设置页“通知渠道”状态（仅主线程读写） ----------
+	notifyChLoaded     bool                  // 是否已从存储加载过渠道列表
+	notifyChannels     []model.NotifyChannel // 通知渠道列表（脱敏视图）
+	notifyChErr        string                // 读取渠道失败信息
+	notifyFormOpen     bool                  // 新增/编辑内联表单是否展开
+	notifyFormEditID   string                // 正在编辑的渠道 ID（空=新增）
+	notifyFormN        notifyChannelForm     // 表单字段
+	notifyFormErr      string                // 表单校验错误文案
+	notifyFormErrField string                // 出错字段：name | url
+	notifyFormErrSig   string                // 出错时的表单签名（字段改动后错误失效）
+	notifyTesting      map[string]bool       // 渠道 ID -> 测试消息发送中
+	notifyConfirmDel   string                // 待二次确认删除的渠道 ID
 }
 
 // hostForm 主机编辑表单的临时字段（保存时再转换回 model.Host）。
@@ -186,6 +199,7 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 		testResult:      map[string]string{},
 		tailLines:       map[string][]logLine{},
 		tailActive:      map[string]bool{},
+		notifyTesting:   map[string]bool{},
 	}
 	a.loadSettingsForm()
 	go a.pump()

@@ -1,0 +1,278 @@
+// send.go 通知渠道出站发送器：钉钉 / 企业微信 / 飞书机器人（文本与 Markdown，支持加签）
+// 以及通用 Webhook（JSON POST，可选 HMAC-SHA256 签名请求头）。
+//
+// 与 hook.go 的区别：hook.go 是旧版按 URL 域名自动适配的单次发送；本文件按显式渠道类型
+// 构造 payload、校验各平台返回的业务码，并返回可读的发送结果。
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// 渠道类型（与 model.NotifyKind* 保持一致）。
+const (
+	KindDingTalk = "dingtalk"
+	KindWeCom    = "wecom"
+	KindFeishu   = "feishu"
+	KindWebhook  = "webhook"
+)
+
+// Channel 一条待发送的通知渠道（明文地址与密钥只在内存中使用）。
+type Channel struct {
+	ID        string
+	Name      string
+	Kind      string
+	URL       string
+	Secret    string
+	MsgFormat string // text | markdown
+	AtAll     bool
+}
+
+// SendResult 发送结果：HTTP 状态码、平台展示名、平台业务码（成功为空）。
+type SendResult struct {
+	Status   int
+	Provider string // 钉钉 / 企业微信 / 飞书 / Webhook
+	BizCode  string
+}
+
+// Provider 渠道类型的展示名。
+func (ch Channel) Provider() string {
+	switch ch.Kind {
+	case KindDingTalk:
+		return "钉钉"
+	case KindWeCom:
+		return "企业微信"
+	case KindFeishu:
+		return "飞书"
+	default:
+		return "Webhook"
+	}
+}
+
+// SendChannel 按渠道配置发送一条消息。ctx 控制超时（调用方一般传 10s 超时）。
+func SendChannel(ctx context.Context, ch Channel, title, text string) (SendResult, error) {
+	res := SendResult{Provider: ch.Provider()}
+	if strings.TrimSpace(ch.URL) == "" {
+		return res, fmt.Errorf("渠道未配置消息地址")
+	}
+	endpoint, payload, headers, err := buildRequest(ch, title, text, time.Now())
+	if err != nil {
+		return res, err
+	}
+	body, _ := json.Marshal(payload)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return res, fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return res, fmt.Errorf("网络请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	res.Status = resp.StatusCode
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(raw))
+		if len(snippet) > 120 {
+			snippet = snippet[:120] + "…"
+		}
+		return res, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
+	}
+
+	// 解析平台业务码：钉钉/企微 errcode，飞书 code 或 StatusCode；通用 Webhook 仅看 HTTP 状态。
+	if ch.Kind == KindDingTalk || ch.Kind == KindWeCom || ch.Kind == KindFeishu {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err == nil {
+			if code, msg, ok := extractBizError(ch.Kind, m); ok {
+				res.BizCode = code
+				if msg != "" {
+					return res, fmt.Errorf("业务码 %s: %s", code, msg)
+				}
+				return res, fmt.Errorf("业务码 %s", code)
+			}
+		}
+	}
+	return res, nil
+}
+
+// extractBizError 从平台响应 JSON 中提取业务错误（ok=false 表示成功）。
+func extractBizError(kind string, m map[string]any) (code, msg string, isErr bool) {
+	pick := func(keys ...string) (string, bool) {
+		for _, k := range keys {
+			v, ok := m[k]
+			if !ok || v == nil {
+				continue
+			}
+			switch n := v.(type) {
+			case float64:
+				if n != 0 {
+					return strconv.FormatInt(int64(n), 10), true
+				}
+				return "0", false
+			case string:
+				if n != "" && n != "0" {
+					return n, true
+				}
+				return "0", false
+			}
+		}
+		return "", false
+	}
+	switch kind {
+	case KindDingTalk, KindWeCom:
+		c, bad := pick("errcode", "code")
+		message, _ := m["errmsg"].(string)
+		if message == "" {
+			message, _ = m["msg"].(string)
+		}
+		return c, message, bad
+	case KindFeishu:
+		c, bad := pick("code", "StatusCode")
+		message, _ := m["msg"].(string)
+		if message == "" {
+			message, _ = m["StatusMessage"].(string)
+		}
+		return c, message, bad
+	}
+	return "", "", false
+}
+
+// buildRequest 按渠道类型构造最终 URL、JSON payload 与额外请求头。
+func buildRequest(ch Channel, title, text string, now time.Time) (endpoint string, payload map[string]any, headers map[string]string, err error) {
+	markdown := strings.EqualFold(ch.MsgFormat, "markdown")
+	full := text
+	if title != "" {
+		if markdown {
+			full = "### " + title + "\n\n" + text
+		} else {
+			full = title + "\n" + text
+		}
+	}
+	rawURL := strings.TrimSpace(ch.URL)
+	if u, e := url.Parse(rawURL); e != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", nil, nil, fmt.Errorf("消息地址必须以 http:// 或 https:// 开头")
+	}
+	headers = map[string]string{}
+
+	switch ch.Kind {
+	case KindDingTalk:
+		if ch.Secret != "" {
+			ts := strconv.FormatInt(now.UnixMilli(), 10)
+			mac := hmac.New(sha256.New, []byte(ch.Secret))
+			mac.Write([]byte(ts + "\n" + ch.Secret))
+			sign := url.QueryEscape(base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+			sep := "?"
+			if strings.Contains(rawURL, "?") {
+				sep = "&"
+			}
+			rawURL = rawURL + sep + "timestamp=" + ts + "&sign=" + sign
+		}
+		payload = map[string]any{}
+		if markdown {
+			payload["msgtype"] = "markdown"
+			payload["markdown"] = map[string]any{"title": title, "text": full}
+		} else {
+			payload["msgtype"] = "text"
+			payload["text"] = map[string]any{"content": full}
+		}
+		if ch.AtAll {
+			payload["at"] = map[string]any{"isAtAll": true}
+		}
+
+	case KindWeCom:
+		payload = map[string]any{}
+		if markdown {
+			payload["msgtype"] = "markdown"
+			payload["markdown"] = map[string]any{"content": full}
+		} else {
+			txt := map[string]any{"content": full}
+			if ch.AtAll {
+				txt["mentioned_list"] = []string{"@all"}
+			}
+			payload["msgtype"] = "text"
+			payload["text"] = txt
+		}
+
+	case KindFeishu:
+		// 飞书加签：stringToSign = timestamp + "\n" + secret 作为 HMAC-SHA256 的 key，对空串签名
+		signFields := map[string]any{}
+		if ch.Secret != "" {
+			ts := strconv.FormatInt(now.Unix(), 10)
+			mac := hmac.New(sha256.New, []byte(ts+"\n"+ch.Secret))
+			signFields["timestamp"] = ts
+			signFields["sign"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		}
+		if markdown {
+			content := full
+			if ch.AtAll {
+				content += "\n<at id=all></at>"
+			}
+			payload = map[string]any{
+				"msg_type": "interactive",
+				"card": map[string]any{
+					"config": map[string]any{"wide_screen_mode": true},
+					"elements": []any{
+						map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": content}},
+					},
+					"header": map[string]any{
+						"title":    map[string]any{"tag": "plain_text", "content": title},
+						"template": "blue",
+					},
+				},
+			}
+		} else {
+			content := full
+			if ch.AtAll {
+				content = `<at user_id="all">所有人</at> ` + content
+			}
+			payload = map[string]any{
+				"msg_type": "text",
+				"content":  map[string]any{"text": content},
+			}
+		}
+		for k, v := range signFields {
+			payload[k] = v
+		}
+
+	default: // 通用 Webhook
+		payload = map[string]any{
+			"event":      "notify",
+			"title":      title,
+			"text":       full,
+			"content":    full,
+			"msg_format": map[bool]string{true: "markdown", false: "text"}[markdown],
+			"at_all":     ch.AtAll,
+		}
+		if ch.Secret != "" {
+			// 对去掉签名字段后的 body 计算 HMAC-SHA256：与接收方约定 body 原样参与签名
+			// 这里直接对当前 payload 的紧凑 JSON 序列化结果签名，避免字段顺序歧义。
+			b, _ := json.Marshal(payload)
+			mac := hmac.New(sha256.New, []byte(ch.Secret))
+			mac.Write(b)
+			ts := strconv.FormatInt(now.Unix(), 10)
+			headers["X-DTK-Timestamp"] = ts
+			headers["X-DTK-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		}
+	}
+	return rawURL, payload, headers, nil
+}

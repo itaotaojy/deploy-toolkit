@@ -1,0 +1,105 @@
+# 任务计划：通知 / 多技术栈构建 / Windows 服务模式 / 插件市场
+
+> 依据：`docs/func-design-scope4.md`
+> 分支：`dev`（不直接改 `main`；每个任务完成并自测后提交一次）
+> 开发顺序硬约束：**每个模块先完成 UI 设计（更新 `docs/ui-design.md` 对应章节 + 线框/状态图）并通过 UI 走查截图，再写业务逻辑与存储**。
+> 状态：`[x]` 已完成 ｜ `[~]` 进行中 ｜ `[ ]` 待开始
+
+---
+
+## 0. 工程约束与完成定义（DoD）
+
+每个任务完成的判定标准：
+
+1. `go vet ./...` 通过；
+2. `go test ./...` 通过（新增逻辑带单测；UI 相关跑 `TestScreens` 截图无回归/符合设计）；
+3. `gofmt -l ./internal ./cmd` 无输出；
+4. 涉及 UI 的任务：更新 `docs/ui-design.md` 对应章节，并在 `internal/ui/screens_test.go` 增加截图用例；
+5. 在 `dev` 分支提交，提交信息格式：`feat(<模块>): <任务简述>`，正文引用任务编号（如 `T-N-03`）。
+
+分支约定：先在 `dev` 上以若干小提交推进，阶段性自测通过后再考虑合并 `main`。
+
+---
+
+## 1. 阶段总览
+
+| 阶段 | 模块 | 前置 | 主要产出 |
+|---|---|---|---|
+| P0 | UI 设计 | 无 | `docs/ui-design.md`（四模块页面/组件/状态/文案）+ 截图用例规划 |
+| P1 | 构建后通知 | P0 | 渠道管理、4 种出站发送、系统通知、规则模板、发送记录、异步重试 |
+| P2 | 多技术栈构建 | P0 | Gradle/Go/NPM/Python 插件、工具链设置、动态构建表单、识别向导 |
+| P3 | Windows 服务模式 | P0（依赖 headless 重构） | `dtk service`、服务生命周期、数据迁移、升级替换、GUI 服务卡片、托盘 |
+| P4 | 插件市场 | P0、P1（通知可选） | 插件协议与宿主运行时、索引/安装/校验、插件页、开发工具 |
+
+依赖说明：P2 的 `build@1` 步骤与 P4 插件运行时共用“步骤执行器注册表”，在 P2 中先落 `steps.Registry` 雏形，P4 再扩展外部插件。
+
+---
+
+## 2. 任务清单
+
+### P0 UI 设计（先于一切编码）
+
+- [x] **T-UI-01** 输出 `docs/ui-design.md`：信息架构、四个模块的页面线框、组件选型（沿用 `theme.go` 令牌与 `appBtn/chip/formCol/sectionTitle/emptyState` 等辅助）、全部交互状态与文案、空/错/加载态、截图用例清单。
+- [x] **T-UI-02** 确定导航与页面归属：顶部导航由 3 个页签扩为 4 个（部署配置 / 主机管理 / 插件 / 设置）；通知中心归属设置页；配置详情页签由 4 个扩为 5 个（+通知）。
+- [x] **T-UI-03** 现有 14 组 UI 截图基线归档（`build/ui-preview` 下已有，`TestScreens` 可复现）。
+
+> UI 设计文档是后续每个模块编码的输入；任何新增页面/弹窗/状态需先回写 `docs/ui-design.md` 再实现。
+
+### P1 构建后通知
+
+- [x] **T-N-01** 数据层：`notify_channels` / `notify_rules` / `notify_logs` 表 + `model.NotifyChannel` 等类型 + store CRUD（URL/secret AES-GCM 加密、掩码展示）。
+- [x] **T-N-02** 出站发送器：`internal/notify` 支持 dingtalk（加签）/ wecom / feishu（加签）/ webhook（可选 HMAC 头），统一解析业务码并返回可读错误。
+- [x] **T-N-03** 设置页「通知渠道」卡片 UI：列表、新增/编辑内联表单、类型校验、删除二次确认、启用开关、发送测试。
+- [ ] **T-N-04** 异步通知队列：持久化 pending、worker、指数退避重试（1s/3s/10s）、仅网络/5xx/429 重试、同 (run, channel, event) 去重。
+- [ ] **T-N-05** 通知规则与模板：默认「失败必发 + 成功可选」规则、应用内配置详情「通知」页签、内置 Markdown 模板与变量、失败摘要（最后 10 行日志）。
+- [ ] **T-N-06** 接入流水线结束事件（`finalizeRun`）：生成事件对象 → 匹配规则 → 渲染 → 入队；旧 `hook_url` 自动迁移为 webhook 渠道 + 规则。
+- [ ] **T-N-07** 通知记录 UI：设置页「发送记录」列表（最近 100 条、状态筛选、失败原因、重发）。
+- [ ] **T-N-08** 系统通知补齐：`notify_mode` 扩展 `toast`（WinRT Toast，失败回退 popup）；设置页分段控件加入「系统 Toast」。
+- [ ] **T-N-09**（P1）静默时段、限流队列（同渠道 20 条/分钟）、超长截断。
+- [ ] **T-N-10**（P2）接收能力：IM 卡片回调（取消运行/重新部署）、通用入站通知接口。
+
+### P2 多技术栈构建
+
+- [ ] **T-B-01**（UI 先行）更新 `ui-design.md` 构建表单章节；配置详情页构建类型下拉 + 按类型动态表单（Gradle / Go / NPM / Python），新增截图用例。
+- [ ] **T-B-02** 扩展 `build.Plugin` 接口：`ConfigSchema / Toolchains / CacheDirs / Env / CacheKeyFiles`；公共命令执行层（wrapper 解析、Windows .cmd、进程树取消、超时、环境注入）。
+- [ ] **T-B-03** Gradle 插件：wrapper/系统 gradle、tasks、skip-tests、parallel、max-workers、offline、no-daemon、configuration-cache、heap、project-dir。
+- [ ] **T-B-04** Go 插件：packages、output、ldflags、flags、env（交叉编译）、run-tests、mod-mode、auto-toolchain、版本预检。
+- [ ] **T-B-05** NPM 插件：pm 自动识别、install-cmd、run、test-script、workspace、registry、args、缓存；Windows .cmd 兼容。
+- [ ] **T-B-06** Python 插件：解释器解析、auto-venv、pip/uv/poetry、requirements、build-cmd、test-cmd、缓存。
+- [ ] **T-B-07** 设置页「工具链」分组：gradle/go/node/python 路径 + 检测按钮（显示版本），保存到 settings。
+- [ ] **T-B-08** 项目识别 `build.Detect(dir)` + 产物 glob 建议 + 新建配置自动预填；`dtk build detect` CLI（如已有 CLI 骨架）。
+- [ ] **T-B-09** 失败摘要（退出码 + 最后 50 行）、日志行截断、单测覆盖四插件参数拼装 + 执行冒烟。
+
+### P3 Windows 服务模式
+
+- [ ] **T-S-01**（UI 先行）更新 `ui-design.md` 服务卡片章节；设置页「后台服务」卡片（未安装/已停止/运行中/异常状态、按钮组、确认弹窗、托盘开关），截图用例覆盖各状态。
+- [ ] **T-S-02** 启动逻辑重构：`cmd/toolkit/main.go` 初始化拆到 `internal/appinit`（headless，不依赖 MyGo UI/事件通道）；`cmd/dtk` 控制台二进制骨架（`service`/`run` 子命令）。
+- [ ] **T-S-03** `internal/winservice`：状态查询、安装（CreateService + 延迟启动 + 故障恢复 5s/30s/60s + 事件日志源）、卸载、启停、`status --json`。
+- [ ] **T-S-04** 服务入口：`svc.Run` ServiceMain、优雅停机 30s、`service.ready`、`instance.lock` 单实例互斥、关键事件写 Windows 事件日志。
+- [ ] **T-S-05** 数据目录与迁移：`C:\ProgramData\DeployToolkit`、`config.yaml`、`--migrate` 复制（db/master.key/known_hosts/logs）、目录 ACL。
+- [ ] **T-S-06** GUI 服务卡片接线：检测服务状态、UAC 提权执行 `dtk service ...`、运行中横幅提示与服务互斥降级。
+- [ ] **T-S-07** 服务模式降级：系统通知跳过；升级替换 `pending-update` 流程。
+- [ ] **T-S-08**（P1）托盘模式：关窗最小化托盘、托盘菜单、退出确认。
+
+### P4 插件市场
+
+- [ ] **T-P-01**（UI 先行）更新 `ui-design.md` 插件页章节；顶部导航新增「插件」页签（搜索、tier 筛选、已安装区、市场列表、详情抽屉、安装确认弹窗、空/错状态），截图用例。
+- [ ] **T-P-02** `plugin.yaml` 清单解析与校验（命名/版本/entrypoint/inputs/permissions/保留字）+ 打包/解包安全校验。
+- [ ] **T-P-03** 宿主运行时：`uses: name@ver` 解析、lockfile 复核、stdio NDJSON JSON-RPC 协议（initialize/run/log/cancel/result）、超时强杀、日志脱敏。
+- [ ] **T-P-04** 索引与安装：索引拉取+24h 缓存、search/info/install/upgrade/remove、sha256/签名校验、revoked 处理。
+- [ ] **T-P-05** 插件页接线（`plugins` 表、索引缓存）+ 流水线 `uses:` 补全与未安装提示。
+- [ ] **T-P-06** CLI：`dtk plugin init/dev/pack/publish/search/info/install/list/upgrade/remove`。
+- [ ] **T-P-07** 示例插件 `docker-build` 与端到端验收。
+- [ ] **T-P-08**（P2）容器运行时、`notifier` 插件接入通知渠道。
+
+---
+
+## 3. 迭代节奏
+
+| 迭代 | 内容 | 验收 |
+|---|---|---|
+| Iter 1（当前） | P0 UI 设计 + P1 通知：T-N-01/02/03 | `go vet/test` 通过；设置页可见通知渠道卡片，可新增/编辑/删除/发送测试到钉钉/企微/飞书/通用 Webhook；截图走查通过 |
+| Iter 2 | T-N-04~08 | 部署结束按规则推送到 IM；失败带摘要；发送记录可查可重发；旧 hook_url 迁移；系统 Toast 可用 |
+| Iter 3 | P2 构建：T-B-01~09 | 四种项目可识别、可构建、可取消；配置页动态表单截图通过 |
+| Iter 4 | P3 服务：T-S-01~07 | 安装为 Windows 服务后无人值守执行定时部署；GUI 卡片各状态正确；`--migrate` 数据可用 |
+| Iter 5+ | P4 插件市场：T-P-01~07 | 示例插件从打包→安装→流水线执行全链路通过 |

@@ -176,6 +176,9 @@ func (s *Store) migrate() error {
 		slog.Error("SQLite 建表失败", "err", err)
 		return fmt.Errorf("建表失败: %w", err)
 	}
+	if err := s.migrateNotify(); err != nil {
+		return err
+	}
 	// 旧库列迁移：已存在时忽略报错。
 	alter := []string{
 		"ALTER TABLE deploy_configs ADD COLUMN artifact_path TEXT NOT NULL DEFAULT ''",

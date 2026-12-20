@@ -1,0 +1,67 @@
+package model
+
+// 通知渠道类型常量（notify_channels.kind）。
+const (
+	NotifyKindDingTalk = "dingtalk"
+	NotifyKindWeCom    = "wecom"
+	NotifyKindFeishu   = "feishu"
+	NotifyKindWebhook  = "webhook"
+)
+
+// NotifyChannel 通知渠道（列表展示用的脱敏视图；URL / 加签密钥明文只保存在加密列中）。
+type NotifyChannel struct {
+	ID        string
+	Name      string
+	Kind      string // dingtalk | wecom | feishu | webhook
+	URLMask   string // 脱敏后的地址，如 https://oapi.dingtalk.com/robot/send?access_token=****
+	MsgFormat string // text | markdown
+	AtAll     bool   // 消息中是否 @所有人
+	HasSecret bool   // 是否配置了加签密钥
+	Enabled   bool
+	CreatedAt string
+	UpdatedAt string
+}
+
+// NotifyRule 配置级通知规则（notify_rules）。
+// Event：run_failed | run_success | schedule_skipped | schedule_timeout。
+// ChannelIDs 为空表示「全部已启用渠道」。
+type NotifyRule struct {
+	ID         string
+	ConfigID   string // 空字符串表示全局默认规则
+	Event      string
+	Enabled    bool
+	ChannelIDs []string
+	Template   string
+}
+
+// NotifyLog 渠道发送记录（notify_logs）。
+// Status：pending | retrying | success | failed。
+type NotifyLog struct {
+	ID         string
+	ChannelID  string
+	ChannelNam string
+	ConfigID   string
+	RunID      string
+	Event      string
+	Title      string
+	Body       string
+	Status     string
+	Attempts   int
+	LastError  string
+	CreatedAt  string
+	UpdatedAt  string
+}
+
+// NotifyKindLabel 渠道类型的中文展示名。
+func NotifyKindLabel(kind string) string {
+	switch kind {
+	case NotifyKindDingTalk:
+		return "钉钉机器人"
+	case NotifyKindWeCom:
+		return "企业微信机器人"
+	case NotifyKindFeishu:
+		return "飞书机器人"
+	default:
+		return "自定义 Webhook"
+	}
+}

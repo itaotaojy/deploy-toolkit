@@ -126,6 +126,29 @@ func TestScreens(t *testing.T) {
 	_ = db.SetSetting("log_retention_days", "14")
 	_ = db.SetSetting("remote_login_shell", "1")
 
+	// 通知渠道样例（钉钉 / 企业微信 / 飞书 / 自定义 Webhook 各一）
+	seedChannels := []struct {
+		ch  model.NotifyChannel
+		url string
+		sec string
+	}{
+		{model.NotifyChannel{ID: "nch-ding", Name: "运维告警群", Kind: model.NotifyKindDingTalk, MsgFormat: "markdown", AtAll: true, Enabled: true},
+			"https://oapi.dingtalk.com/robot/send?access_token=8f3a9c21d4e7b605f1a2c3d4e5f6a7b8", "SECa1b2c3d4e5f6"},
+		{model.NotifyChannel{ID: "nch-wecom", Name: "发布通知群", Kind: model.NotifyKindWeCom, MsgFormat: "text", Enabled: true},
+			"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=9b2f4c6e-8a10-4d3c-bb7e-1f2a3b4c5d6e", ""},
+		{model.NotifyChannel{ID: "nch-feishu", Name: "飞书值班群", Kind: model.NotifyKindFeishu, MsgFormat: "markdown", Enabled: true},
+			"https://open.feishu.cn/open-apis/bot/v2/hook/0f3a9c21-7b6d-4e5f-8a9b-0c1d2e3f4a5b", "q9w8e7r6t5y4"},
+		{model.NotifyChannel{ID: "nch-webhook", Name: "自建告警网关", Kind: model.NotifyKindWebhook, MsgFormat: "text", Enabled: false},
+			"https://hooks.example.com/notify/token-3f9a2b7c1d", ""},
+	}
+	for i := range seedChannels {
+		sc := seedChannels[i]
+		sc.ch.CreatedAt = "2026-12-18 10:0" + string(rune('0'+i)) + ":00"
+		if err := db.SaveNotifyChannel(&sc.ch, sc.url, sc.sec, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// ---------- 组装 App ----------
 	runsDir := filepath.Join(dir, "logs", "runs")
 	_ = os.MkdirAll(runsDir, 0o700)
@@ -297,8 +320,38 @@ func TestScreens(t *testing.T) {
 			app.hfTestMsg = "连接正常 145.170.38.218:22"
 			app.hfTestSig = hostFormTestSig(app.hf)
 		})
-		shot("settings-"+mode.suffix, mode.dark, func() { app.navTab = 2; app.editingHost = false })
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 1500, func() { app.navTab = 2; app.editingHost = false })
+		shot("settings-"+mode.suffix, mode.dark, func() {
+			app.navTab = 2
+			app.editingHost = false
+			app.notifyFormOpen = false
+			app.notifyFormErr = ""
+			app.notifyChErr = ""
+			app.notifyConfirmDel = ""
+			app.notifyChLoaded = false // 触发重新加载真实渠道列表
+		})
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2000, func() { app.navTab = 2; app.editingHost = false; app.notifyChLoaded = false })
+		shotSize("settings-notify-empty-"+mode.suffix, mode.dark, 1360, 1500, func() {
+			app.navTab = 2
+			app.notifyChLoaded = true
+			app.notifyChannels = nil
+			app.notifyChErr = ""
+			app.notifyFormOpen = false
+			app.notifyConfirmDel = ""
+		})
+		shotSize("settings-notify-form-"+mode.suffix, mode.dark, 1360, 1900, func() {
+			app.navTab = 2
+			app.notifyChLoaded = false
+			app.notifyConfirmDel = ""
+			app.openNotifyForm(nil)
+			app.notifyFormN.Name = "生产发布通知"
+			app.notifyFormN.Format = "Markdown"
+			app.notifyFormN.URL = "oapi.dingtalk.com/robot/send?access_token=abc"
+			app.notifyFormN.Secret = "SECa1b2c3d4e5f6"
+			app.notifyFormN.AtAll = true
+			app.notifyFormErrField = "url"
+			app.notifyFormErr = "消息地址必须以 http:// 或 https:// 开头"
+			app.notifyFormErrSig = notifyFormSig(app.notifyFormN)
+		})
 		shot("detail-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
