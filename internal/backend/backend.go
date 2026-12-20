@@ -78,6 +78,8 @@ func (b *Backend) dispatch(cmd events.Command) {
 	switch c := cmd.(type) {
 	case *events.TestHostCmd:
 		go b.testHost(c.HostID)
+	case *events.TestHostFormCmd:
+		go b.testHostForm(c)
 	case *events.ProbeAllHostsCmd:
 		go b.probeAllHosts()
 	case *events.StartDeployCmd:
@@ -137,6 +139,31 @@ func (b *Backend) testHostResult(hostID string) (string, error) {
 	}
 	slog.Info("测试连接成功", "host", host.Name, "msg", msg)
 	return msg, nil
+}
+
+// testHostForm 测试主机编辑表单里当前填写（可能尚未保存）的连接信息。
+// 编辑已有主机时，密码/口令留空表示“不修改”，这里回退读取数据库里已保存的凭据再测试。
+func (b *Backend) testHostForm(c *events.TestHostFormCmd) {
+	host := c.Host
+	password := strings.TrimSpace(c.Password)
+	passphrase := strings.TrimSpace(c.Passphrase)
+	if host.ID != "" {
+		if cred, err := b.Deps.Store.GetCredential(host.ID); err == nil {
+			if password == "" && cred.Password != nil {
+				password = *cred.Password
+			}
+			if passphrase == "" && cred.Passphrase != nil {
+				passphrase = *cred.Passphrase
+			}
+		}
+	}
+	insecure := b.Deps.Insecure.Load()
+	msg, err := b.Deps.SSH.TestHostForm(b.Deps.Store, &host, password, passphrase, insecure)
+	if err != nil {
+		b.Deps.Evt <- events.TestHostFormResult{OK: false, Message: err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.TestHostFormResult{OK: true, Message: msg}
 }
 
 // probeAllHosts 并发探测全部主机：最多同时 5 台，逐台结果复用 HostTestResult，结束后发汇总事件。

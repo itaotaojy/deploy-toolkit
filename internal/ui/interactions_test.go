@@ -527,3 +527,113 @@ func TestLogSourceAndTailCloseIdentity(t *testing.T) {
 		t.Fatalf("openTails=%+v, want only b.log", app.detail.openTails)
 	}
 }
+
+// TestHostEditorForm 验证主机详情表单：认证方式切换、标签快选、测试连接的校验/提交/结果内联展示。
+func TestHostEditorForm(t *testing.T) {
+	app := newInteractionApp(t)
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.SetDark(false)
+	tt.Frame()
+
+	if err := tt.Click("主机管理"); err != nil {
+		t.Fatalf("click 主机管理: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("新增主机"); err != nil {
+		t.Fatalf("click 新增主机: %v", err)
+	}
+	tt.Frame()
+
+	// 1) 默认密码认证：显示密码框，不显示私钥路径
+	if !tt.HasText("密码") || tt.HasText("私钥路径") {
+		t.Fatalf("密码认证下应只显示密码字段；texts=%v", tt.Texts())
+	}
+	// 2) 切换到私钥认证：认证凭据区切换为私钥路径 + 私钥口令
+	if err := tt.Click("私钥认证"); err != nil {
+		t.Fatalf("click 私钥认证: %v", err)
+	}
+	tt.Frame()
+	if app.hf.AuthType != "private_key" {
+		t.Fatalf("AuthType=%q, want private_key", app.hf.AuthType)
+	}
+	if !tt.HasText("私钥路径") || !tt.HasText("私钥口令") {
+		t.Fatalf("私钥认证下应显示私钥路径与私钥口令；texts=%v", tt.Texts())
+	}
+	if err := tt.Click("密码认证"); err != nil {
+		t.Fatalf("click 密码认证: %v", err)
+	}
+	tt.Frame()
+
+	// 3) 标签快选：点已有主机的标签 “prod” 填入，再点一次取消
+	if err := tt.Click("prod"); err != nil {
+		t.Fatalf("click tag prod: %v", err)
+	}
+	tt.Frame()
+	if app.hf.Tag != "prod" {
+		t.Fatalf("Tag=%q, want prod", app.hf.Tag)
+	}
+	if err := tt.Click("prod"); err != nil {
+		t.Fatalf("click tag prod again: %v", err)
+	}
+	tt.Frame()
+	if app.hf.Tag != "" {
+		t.Fatalf("Tag=%q, want empty after toggle", app.hf.Tag)
+	}
+
+	// 4) 测试连接：地址为空时拦截并提示
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatalf("click 测试连接: %v", err)
+	}
+	tt.Frame()
+	if app.hfTesting {
+		t.Fatal("地址为空时不应发起测试")
+	}
+	if !tt.HasText("请先填写主机地址") {
+		t.Fatalf("缺少校验提示；texts=%v", tt.Texts())
+	}
+
+	// 5) 填好表单后测试：应向后端投递 TestHostFormCmd，并进入“测试中”
+	app.mu.Lock()
+	app.hf.Addr = "10.0.0.9"
+	app.hf.Port = "2222"
+	app.hf.Username = "deploy"
+	app.hf.Password = "secret"
+	app.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatalf("click 测试连接(有效): %v", err)
+	}
+	tt.Frame()
+	if !app.hfTesting {
+		t.Fatal("发起测试后 hfTesting 应为 true")
+	}
+	select {
+	case cmd := <-app.be.Cmd:
+		c, ok := cmd.(*events.TestHostFormCmd)
+		if !ok {
+			t.Fatalf("command=%T, want *events.TestHostFormCmd", cmd)
+		}
+		if c.Host.Host != "10.0.0.9" || c.Host.Port != 2222 || c.Host.Username != "deploy" || c.Password != "secret" {
+			t.Fatalf("command=%+v, want 表单当前值", c)
+		}
+	default:
+		t.Fatal("未收到 TestHostFormCmd")
+	}
+	if !tt.HasText("正在测试连接") {
+		t.Fatalf("测试中应显示状态文案；texts=%v", tt.Texts())
+	}
+
+	// 6) 结果事件回传后内联展示“测试通过”；修改地址后旧结果自动过期
+	app.apply(events.TestHostFormResult{OK: true, Message: "连接正常 10.0.0.9:2222"})
+	tt.Frame()
+	if !tt.HasText("测试通过") || !tt.HasText("连接正常") {
+		t.Fatalf("应展示测试通过结果；texts=%v", tt.Texts())
+	}
+	app.mu.Lock()
+	app.hf.Addr = "10.0.0.10"
+	app.mu.Unlock()
+	tt.Frame()
+	if tt.HasText("测试通过") {
+		t.Fatal("修改表单后旧测试结果应隐藏")
+	}
+}

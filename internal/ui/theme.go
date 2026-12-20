@@ -284,6 +284,25 @@ func appBtn(c *ui.Context, p appPalette, key any, label string, o btnOpts) ui.El
 	return b
 }
 
+// appIconBtn 仅图标的小方按钮（如密码显隐的眼睛按钮）：36×36，与输入框高度一致。
+// active=true 时用强调色柔和底表示“已开启”（例如正在明文显示密码）。
+func appIconBtn(c *ui.Context, p appPalette, key any, icon *ui.SVG, tip string, active bool) ui.Element {
+	b := ui.ButtonBase(c.Key(key)).Size(36, 36).Radius(8).AlignItems(ui.Center).Justify(ui.Center).
+		Border(1, p.Border).Background(p.Control).TextColor(p.TextSecondary)
+	if tip != "" {
+		b.Tooltip(tip)
+	}
+	if active {
+		b.Background(p.AccentSoft).BorderColor(p.AccentBorder).TextColor(p.AccentTextSoft)
+	} else if b.Pressed() {
+		b.Background(p.ControlPressed)
+	} else if b.Hovered() {
+		b.Background(p.ControlHover).BorderColor(p.BorderStrong).TextColor(p.Text)
+	}
+	b.Children(func() { ui.Icon(c, icon).FontSize(16) })
+	return b
+}
+
 // pillTab 胶囊式选中按钮（日志子标签、筛选等使用）：选中为强调色柔和底，未选中为控件底色。
 func pillTab(c *ui.Context, p appPalette, key any, active bool) ui.Element {
 	b := ui.ButtonBase(c.Key(key)).Padding(5, 12).Radius(8).Gap(6).AlignItems(ui.Center).Border(1, ui.Transparent).FontSize(13)

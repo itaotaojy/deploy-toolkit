@@ -62,6 +62,14 @@ type Command interface {
 // TestHostCmd 测试主机连通性（连接 + 认证 + echo ok）。
 type TestHostCmd struct{ HostID string }
 
+// TestHostFormCmd 用主机编辑表单中当前填写（尚未保存）的连接信息和凭据测试连通性。
+// Password / Passphrase 为空且 Host.ID 非空时，后台会回退使用数据库里已保存的凭据。
+type TestHostFormCmd struct {
+	Host       model.Host
+	Password   string
+	Passphrase string
+}
+
 // ProbeAllHostsCmd 一键探测全部已保存主机；逐台结果通过 HostTestResult 回传，汇总通过 ProbeAllFinished。
 type ProbeAllHostsCmd struct{}
 
@@ -129,6 +137,7 @@ type DownloadUpdateCmd struct {
 }
 
 func (*TestHostCmd) commandKind() string        { return "TestHost" }
+func (*TestHostFormCmd) commandKind() string    { return "TestHostForm" }
 func (*ProbeAllHostsCmd) commandKind() string   { return "ProbeAllHosts" }
 func (*StartDeployCmd) commandKind() string     { return "StartDeploy" }
 func (*BuildOnlyCmd) commandKind() string       { return "BuildOnly" }
@@ -186,6 +195,12 @@ type DeployFinished struct {
 // HostTestResult 主机连通性测试结果。
 type HostTestResult struct {
 	HostID  string
+	OK      bool
+	Message string
+}
+
+// TestHostFormResult 主机编辑表单“测试连接”的结果（仅展示在表单内，不写入主机列表状态）。
+type TestHostFormResult struct {
 	OK      bool
 	Message string
 }
@@ -255,6 +270,7 @@ func (HostResult) eventKind() string             { return "HostResult" }
 func (DeployStarted) eventKind() string          { return "DeployStarted" }
 func (DeployFinished) eventKind() string         { return "DeployFinished" }
 func (HostTestResult) eventKind() string         { return "HostTestResult" }
+func (TestHostFormResult) eventKind() string     { return "TestHostFormResult" }
 func (ProbeAllStarted) eventKind() string        { return "ProbeAllStarted" }
 func (ProbeAllFinished) eventKind() string       { return "ProbeAllFinished" }
 func (TailLine) eventKind() string               { return "TailLine" }

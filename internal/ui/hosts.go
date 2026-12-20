@@ -44,6 +44,11 @@ func (a *App) hostsPage(c *ui.Context) {
 			pageTitle(c, p, "host-title", "主机管理", subtitle)
 			ui.Box(c.Key("host-spacer")).Grow(1)
 			if hostsTab == "hosts" {
+				a.transferButtons(c, p, transferHosts)
+			} else {
+				a.transferButtons(c, p, transferCommands)
+			}
+			if hostsTab == "hosts" {
 				if appBtn(c, p, "host-probe-all", "探测全部", btnOpts{kind: btnSecondary, icon: iconWifi, disabled: probeRunning || len(hosts) == 0, tip: "并发测试全部主机的 SSH 连通性"}).Clicked() {
 					a.send(&events.ProbeAllHostsCmd{})
 				}
@@ -95,6 +100,8 @@ func (a *App) hostsPage(c *ui.Context) {
 			a.hostEditor(c, t, p)
 		}
 
+		a.hostBulkToolbar(c, p, hosts, probeRunning)
+
 		// ---------- 空状态 ----------
 		if len(hosts) == 0 {
 			emptyState(c, p, "host-empty", iconServer, "尚未添加主机", "点击右上角「新增主机」，添加第一台可部署的远程主机。")
@@ -104,9 +111,70 @@ func (a *App) hostsPage(c *ui.Context) {
 		// ---------- 主机卡片：两列网格（minWidth=430），每张卡片含名称、连接信息与测试状态 ----------
 		ui.GridView(c.Key("host-grid"), &a.hostGrid, len(hosts), 540, 94, func(i int) {
 			h := hosts[i]
-			a.hostCard(c, p, h, results[h.ID], probeRunning)
+			a.hostCard(c, p, h, results[h.ID], probeRunning, a.selectedHostIDs[h.ID])
 		}).Grow(1).FillWidth().Gap(12)
 	})
+}
+
+// hostBulkToolbar 主机批量选择工具栏：全选、已选数量、清空与批量删除。
+func (a *App) hostBulkToolbar(c *ui.Context, p appPalette, hosts []model.Host, probeRunning bool) {
+	if len(hosts) == 0 {
+		return
+	}
+	selectable := make([]model.Host, 0, len(hosts))
+	for _, h := range hosts {
+		if !probeRunning {
+			selectable = append(selectable, h)
+		}
+	}
+	allSelected := len(selectable) > 0 && len(a.selectedHostIDs) == len(selectable)
+
+	ui.Row(c.Key("host-bulk-bar")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+		allBox := ui.Checkbox(c.Key("host-select-all"), &allSelected, "全选")
+		if allBox.Changed() {
+			if allSelected {
+				for _, h := range selectable {
+					a.selectedHostIDs[h.ID] = true
+				}
+			} else {
+				a.selectedHostIDs = map[string]bool{}
+			}
+		}
+		ui.Text(c.Key("host-selected-count"), fmt.Sprintf("已选 %d 台", len(a.selectedHostIDs))).FontSize(12.5).TextColor(p.TextSecondary)
+		ui.Box(c.Key("host-bulk-spacer")).Grow(1)
+		if appBtn(c, p, "host-bulk-clear", "清空", btnOpts{kind: btnGhost, small: true, disabled: len(a.selectedHostIDs) == 0}).Clicked() {
+			a.selectedHostIDs = map[string]bool{}
+		}
+		label := fmt.Sprintf("删除 %d 台", len(a.selectedHostIDs))
+		if appBtn(c, p, "host-bulk-delete", label, btnOpts{kind: btnDanger, small: true, icon: iconTrash, disabled: len(a.selectedHostIDs) == 0 || probeRunning, tip: "删除勾选的主机"}).Clicked() {
+			a.deleteSelectedHosts()
+		}
+	})
+}
+
+// deleteSelectedHosts 批量删除勾选的主机。
+func (a *App) deleteSelectedHosts() {
+	if len(a.selectedHostIDs) == 0 {
+		return
+	}
+	deleted, failed := 0, 0
+	for id := range a.selectedHostIDs {
+		if err := a.store.DeleteHost(id); err != nil {
+			failed++
+			continue
+		}
+		deleted++
+	}
+	a.selectedHostIDs = map[string]bool{}
+	a.post(a.reloadSnapshots)
+	switch {
+	case deleted == 0:
+		a.toast("主机删除失败", false)
+	case failed > 0:
+		a.toast(fmt.Sprintf("已删除 %d 台，%d 台失败", deleted, failed), false)
+	default:
+		a.toast(fmt.Sprintf("已删除 %d 台主机", deleted), true)
+	}
 }
 
 // probeStatusBar 批量探测进度条：展示总数、已完成、成功、失败与当前状态。
@@ -149,25 +217,90 @@ func (a *App) commandLibraryPage(c *ui.Context, p appPalette, commands []string)
 			return
 		}
 
-		ui.Column(c.Key("cmd-list")).FillWidth().Gap(8).Children(func() {
-			for i, cmd := range commands {
-				cmd := cmd
-				row := p.card(ui.Row(c.Key("cmd-row-"+strconv.Itoa(i)))).FillWidth().Padding(12, 14).Gap(12).AlignItems(ui.Center)
-				row.Children(func() {
-					tile(c, p, "cmd-tile-"+strconv.Itoa(i), "", iconTerminal, p.AccentTextSoft, p.AccentSoft)
-					ui.Text(c.Key("cmd-text-"+strconv.Itoa(i)), cmd).FontSize(12.5).Font("monospace").TextColor(p.Text).Grow(1).Tooltip(cmd)
-					if appBtn(c, p, "cmd-del-"+strconv.Itoa(i), "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
-						if err := a.store.DeleteSavedCommand(cmd); err != nil {
-							a.toast("删除命令失败: "+err.Error(), false)
-							return
+		a.cmdBulkToolbar(c, p, commands)
+
+		// 命令数量较多时，列表区域独立纵向滚动；顶部“保存命令”卡片保持固定。
+		ui.Scroll(c.Key("cmd-list-scroll")).Grow(1).FillWidth().Children(func() {
+			ui.Column(c.Key("cmd-list")).FillWidth().Gap(8).Children(func() {
+				for i, cmd := range commands {
+					cmd := cmd
+					row := p.card(ui.Row(c.Key("cmd-row-"+strconv.Itoa(i)))).FillWidth().Padding(12, 14).Gap(12).AlignItems(ui.Center)
+					row.Children(func() {
+						checked := a.selectedCmdIDs[cmd]
+						ui.Checkbox(c.Key("cmd-check-"+strconv.Itoa(i)), &checked, "")
+						if checked {
+							a.selectedCmdIDs[cmd] = true
+						} else {
+							delete(a.selectedCmdIDs, cmd)
 						}
-						a.post(a.reloadSnapshots)
-						a.toast("命令已删除", true)
-					}
-				})
-			}
+						tile(c, p, "cmd-tile-"+strconv.Itoa(i), "", iconTerminal, p.AccentTextSoft, p.AccentSoft)
+						ui.Text(c.Key("cmd-text-"+strconv.Itoa(i)), cmd).FontSize(12.5).Font("monospace").TextColor(p.Text).Grow(1).Tooltip(cmd)
+						if appBtn(c, p, "cmd-del-"+strconv.Itoa(i), "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
+							if err := a.store.DeleteSavedCommand(cmd); err != nil {
+								a.toast("删除命令失败: "+err.Error(), false)
+								return
+							}
+							delete(a.selectedCmdIDs, cmd)
+							a.post(a.reloadSnapshots)
+							a.toast("命令已删除", true)
+						}
+					})
+				}
+			})
 		})
 	})
+}
+
+// cmdBulkToolbar 命令库批量选择工具栏：全选、已选数量、清空与批量删除。
+func (a *App) cmdBulkToolbar(c *ui.Context, p appPalette, commands []string) {
+	allSelected := len(commands) > 0 && len(a.selectedCmdIDs) == len(commands)
+
+	ui.Row(c.Key("cmd-bulk-bar")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+		allBox := ui.Checkbox(c.Key("cmd-select-all"), &allSelected, "全选")
+		if allBox.Changed() {
+			if allSelected {
+				for _, cmd := range commands {
+					a.selectedCmdIDs[cmd] = true
+				}
+			} else {
+				a.selectedCmdIDs = map[string]bool{}
+			}
+		}
+		ui.Text(c.Key("cmd-selected-count"), fmt.Sprintf("已选 %d 条", len(a.selectedCmdIDs))).FontSize(12.5).TextColor(p.TextSecondary)
+		ui.Box(c.Key("cmd-bulk-spacer")).Grow(1)
+		if appBtn(c, p, "cmd-bulk-clear", "清空", btnOpts{kind: btnGhost, small: true, disabled: len(a.selectedCmdIDs) == 0}).Clicked() {
+			a.selectedCmdIDs = map[string]bool{}
+		}
+		label := fmt.Sprintf("删除 %d 条", len(a.selectedCmdIDs))
+		if appBtn(c, p, "cmd-bulk-delete", label, btnOpts{kind: btnDanger, small: true, icon: iconTrash, disabled: len(a.selectedCmdIDs) == 0, tip: "删除勾选的命令"}).Clicked() {
+			a.deleteSelectedCommands()
+		}
+	})
+}
+
+// deleteSelectedCommands 批量删除勾选的命令库条目。
+func (a *App) deleteSelectedCommands() {
+	if len(a.selectedCmdIDs) == 0 {
+		return
+	}
+	deleted, failed := 0, 0
+	for cmd := range a.selectedCmdIDs {
+		if err := a.store.DeleteSavedCommand(cmd); err != nil {
+			failed++
+			continue
+		}
+		deleted++
+	}
+	a.selectedCmdIDs = map[string]bool{}
+	a.post(a.reloadSnapshots)
+	switch {
+	case deleted == 0:
+		a.toast("命令删除失败", false)
+	case failed > 0:
+		a.toast(fmt.Sprintf("已删除 %d 条，%d 条失败", deleted, failed), false)
+	default:
+		a.toast(fmt.Sprintf("已删除 %d 条命令", deleted), true)
+	}
 }
 
 // saveDraftCommand 把命令库草稿保存到 SQLite，并刷新界面快照。
@@ -203,8 +336,8 @@ func (a *App) saveCurrentCommand(cmd string) {
 	a.toast("命令已加入命令库", true)
 }
 
-// hostCard 单台主机卡片：图标块 + 名称/标签 + 连接信息 + 测试状态 + 操作按钮。
-func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string, probeRunning bool) {
+// hostCard 单台主机卡片：选择框 + 图标块 + 名称/标签 + 连接信息 + 测试状态 + 操作按钮。
+func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string, probeRunning, selected bool) {
 	auth := h.AuthType
 	authLabel := "密码认证"
 	if auth == "private_key" {
@@ -213,6 +346,18 @@ func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string,
 
 	row := p.cardInteractive(ui.Row(c.Key("host-"+h.ID))).Grow(1).FillWidth().Padding(12, 14).Gap(12).AlignItems(ui.Center)
 	row.Children(func() {
+		if probeRunning {
+			ui.Box(c.Key("host-check-sp-"+h.ID)).Size(20, 20)
+		} else {
+			checked := selected
+			ui.Checkbox(c.Key("host-check-"+h.ID), &checked, "")
+			if checked {
+				a.selectedHostIDs[h.ID] = true
+			} else {
+				delete(a.selectedHostIDs, h.ID)
+			}
+		}
+
 		tile(c, p, "host-tile-"+h.ID, "", iconServer, p.AccentTextSoft, p.AccentSoft)
 
 		// 中间信息区
@@ -259,6 +404,7 @@ func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string,
 			}
 			if appBtn(c, p, "del-"+h.ID, "删除", btnOpts{kind: btnDanger, icon: iconTrash, small: true}).Clicked() {
 				if err := a.store.DeleteHost(h.ID); err == nil {
+					delete(a.selectedHostIDs, h.ID)
 					a.post(a.reloadSnapshots)
 				}
 			}
@@ -275,11 +421,29 @@ func hostResultColor(p appPalette, msg string) ui.Color {
 	return p.DangerText
 }
 
+// resetHostFormState 重置编辑表单的临时 UI 状态（明文显示开关、测试连接状态）。
+func (a *App) resetHostFormState() {
+	a.hfShowPw = false
+	a.hfShowPh = false
+	a.hfTesting = false
+	a.hfTestDone = false
+	a.hfTestOK = false
+	a.hfTestMsg = ""
+	a.hfTestSig = ""
+}
+
+// hostFormTestSig 把表单里参与 SSH 连接的字段拼成签名，用来判断测试结果是否已过期：
+// 用户在测试后修改了地址、端口、用户名、认证方式或凭据，旧结果不再展示。
+func hostFormTestSig(hf hostForm) string {
+	return strings.Join([]string{hf.Addr, hf.Port, hf.Username, hf.AuthType, hf.KeyPath, hf.Password, hf.Passphrase}, "\x00")
+}
+
 // newHostForm 清空表单准备新增。
 func (a *App) newHostForm() {
 	a.mu.Lock()
 	a.editingHost = true
-	a.hf = hostForm{Port: "22", Username: "root", AuthType: "password", Group: "Default"}
+	a.hf = hostForm{Port: "22", Username: "root", AuthType: "password"}
+	a.resetHostFormState()
 	a.mu.Unlock()
 }
 
@@ -307,10 +471,56 @@ func (a *App) editHostForm(h model.Host) {
 	if cred.Passphrase != nil {
 		a.hf.Passphrase = *cred.Passphrase
 	}
+	a.resetHostFormState()
 	a.mu.Unlock()
 }
 
-// hostEditor 主机编辑表单：卡片式面板，标签置顶、分三行排布，底部右对齐操作区。
+// hostTagSuggestions 收集当前已有主机使用过的标签（去重、最多 6 个），用于表单里快速点选。
+func hostTagSuggestions(hosts []model.Host) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 6)
+	for _, h := range hosts {
+		tg := strings.TrimSpace(h.Tag)
+		if tg == "" {
+			continue
+		}
+		key := strings.ToLower(tg)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, tg)
+		if len(out) == 6 {
+			break
+		}
+	}
+	return out
+}
+
+// secretInput 密码类输入框：右侧带“眼睛”按钮，点击切换明文 / 密文显示。
+// MyGo 约定：本帧调用 .Password() 即隐藏内容，不调用则恢复明文，因此这里按 show 条件调用。
+func (a *App) secretInput(c *ui.Context, p appPalette, key string, val *string, show *bool, placeholder string) ui.Element {
+	row := ui.Row(c.Key(key + "-row")).FillWidth().AlignItems(ui.Center).Gap(6)
+	row.Children(func() {
+		in := ui.TextInput(c.Key(key), val).Placeholder(placeholder).Grow(1).Padding(7, 10).Radius(8)
+		if !*show {
+			in.Password()
+		}
+		icon, tip := iconEye, "显示明文"
+		if *show {
+			icon, tip = iconEyeOff, "隐藏明文"
+		}
+		if appIconBtn(c, p, key+"-eye", icon, tip, *show).Clicked() {
+			*show = !*show
+		}
+	})
+	return row
+}
+
+// hostEditor 主机新增/编辑详情表单：
+// 自上而下分为「连接信息」（名称/地址/端口/凭据方式/标签）与「认证凭据」两段，
+// 认证字段随认证方式自适应显示；底部提供内联测试结果与 取消 / 测试连接 / 保存主机 操作。
+// 分组与默认日志路径属于历史兼容字段，不在新增/编辑表单中暴露。
 func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 	title := "新增主机"
 	subtitle := "填写 SSH 连接信息，凭据将加密保存在本机"
@@ -318,6 +528,15 @@ func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 		title = "编辑主机"
 		subtitle = "修改 " + a.hf.Name + " 的连接信息"
 	}
+
+	// 拷出渲染需要的只读状态：测试状态与已有标签（避免渲染过程中后台 goroutine 写 map/slice）
+	a.mu.Lock()
+	testing := a.hfTesting
+	testDone := a.hfTestDone && a.hfTestSig == hostFormTestSig(a.hf)
+	testOK := a.hfTestOK
+	testMsg := a.hfTestMsg
+	hostsCopy := append([]model.Host(nil), a.hosts...)
+	a.mu.Unlock()
 
 	// 固定宽度列（用于端口、认证方式等短字段）
 	fixed := func(key, label string, w float32, control func() ui.Element) ui.Element {
@@ -329,11 +548,22 @@ func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 	textIn := func(key any, val *string, ph string) ui.Element {
 		return ui.TextInput(c.Key(key), val).Placeholder(ph).FillWidth().Padding(7, 10).Radius(8)
 	}
+	// 分节标题：小号文字 + 右侧延伸的细分隔线，不额外套框
+	secHead := func(key, label string) ui.Element {
+		row := ui.Row(c.Key(key)).FillWidth().AlignItems(ui.Center).Gap(10)
+		row.Children(func() {
+			ui.Text(c.Key(key+"-t"), label).FontSize(12).FontWeight(600).TextColor(p.TextMuted).SingleLine()
+			ui.Box(c.Key(key + "-line")).Grow(1).Height(1).Background(p.Divider)
+		})
+		return row
+	}
 
 	panel := p.card(ui.Column(c.Key("host-editor"))).FillWidth().Padding(18, 20).Gap(14)
 	panel.Children(func() {
 		sectionTitle(c, p, "ed-head", title, subtitle, iconServer)
 
+		// ===== 连接信息 =====
+		secHead("hf-sec-conn", "连接信息")
 		// 第一行：名称 / 地址 / 端口
 		ui.Row(c.Key("hf-row1")).Gap(12).Children(func() {
 			formCol(c, p, "hf-f-name", "名称", "", func() ui.Element {
@@ -347,57 +577,213 @@ func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 			})
 		})
 
-		// 第二行：用户名 / 认证方式 / 标签 / 分组
+		// 第二行：用户名 / 认证方式（分段切换：密码认证 / 私钥认证）
 		ui.Row(c.Key("hf-row2")).Gap(12).Children(func() {
 			formCol(c, p, "hf-f-user", "用户名", "", func() ui.Element {
 				return textIn("hf-user", &a.hf.Username, "root")
 			})
-			fixed("hf-f-auth", "认证方式", 150, func() ui.Element {
-				return ui.Select(c.Key("hf-auth"), &a.hf.AuthType, []string{"password", "private_key"}).FillWidth()
-			})
-			formCol(c, p, "hf-f-tag", "标签", "用于按名称/标签匹配", func() ui.Element {
-				return textIn("hf-tag", &a.hf.Tag, "例如 prod / v3.2.1")
-			})
-			formCol(c, p, "hf-f-group", "分组", "", func() ui.Element {
-				return textIn("hf-group", &a.hf.Group, "Default")
+			authCol := ui.Column(c.Key("hf-f-auth")).Width(216).Grow(0).Gap(6)
+			authCol.Children(func() {
+				fieldLabel(c, p, "hf-f-auth-l", "认证方式")
+				seg := ui.Row(c.Key("hf-auth-seg")).FillWidth().Padding(3).Gap(3).Radius(9).Background(p.Inset).Border(1, p.Border)
+				seg.Children(func() {
+					for _, opt := range []struct{ val, label string }{{"password", "密码认证"}, {"private_key", "私钥认证"}} {
+						active := a.hf.AuthType == opt.val
+						b := ui.ButtonBase(c.Key("hf-auth-"+opt.val)).Grow(1).Padding(5, 8).Radius(7).AlignItems(ui.Center).Justify(ui.Center).Border(1, ui.Transparent)
+						if active {
+							b.Background(p.Surface).BorderColor(p.AccentBorder).TextColor(p.AccentTextSoft).FontWeight(600)
+						} else {
+							b.Background(ui.Transparent).TextColor(p.TextSecondary)
+							if b.Pressed() {
+								b.Background(p.ControlPressed)
+							} else if b.Hovered() {
+								b.Background(p.ControlHover).TextColor(p.Text)
+							}
+						}
+						b.Children(func() { ui.Text(c, opt.label).FontSize(12.5).SingleLine() })
+						if b.Clicked() {
+							a.hf.AuthType = opt.val
+							// 切换认证方式后旧的测试结果不再可信，清空提示
+							a.hfTestDone = false
+							a.hfTestMsg = ""
+						}
+					}
+				})
 			})
 		})
 
-		// 第三行：私钥路径 / 默认日志路径
-		ui.Row(c.Key("hf-row3")).Gap(12).Children(func() {
-			formCol(c, p, "hf-f-key", "私钥路径", "仅密钥认证时使用，留空则使用默认密钥", func() ui.Element {
-				return textIn("hf-key", &a.hf.KeyPath, "~/.ssh/id_rsa")
+		// 第三行：标签 / 别名（自由输入 + 常用标签快选 + 一键清除）
+		formCol(c, p, "hf-f-tag", "标签 / 别名", "用于按名称或标签匹配主机；留空时按主机名匹配", func() ui.Element {
+			row := ui.Row(c.Key("hf-tag-row")).FillWidth().AlignItems(ui.Center).Gap(8)
+			row.Children(func() {
+				textIn("hf-tag", &a.hf.Tag, "例如 prod、v3.2.1")
+				if strings.TrimSpace(a.hf.Tag) != "" {
+					if appBtn(c, p, "hf-tag-clear", "清除", btnOpts{kind: btnGhost, small: true, tip: "清空标签"}).Clicked() {
+						a.hf.Tag = ""
+					}
+				}
 			})
-			formCol(c, p, "hf-f-log", "默认日志路径", "远程主机上的应用日志文件位置", func() ui.Element {
-				return textIn("hf-log", &a.hf.LogPath, "/opt/app/logs/app.log")
-			})
+			return row
 		})
-
-		// 第四行：密码 / 私钥口令
-		ui.Row(c.Key("hf-row4")).Gap(12).Children(func() {
-			formCol(c, p, "hf-f-pw", "密码", "", func() ui.Element {
-				return ui.TextInput(c.Key("hf-pw"), &a.hf.Password).Placeholder("留空则不修改").Password().FillWidth().Padding(7, 10).Radius(8)
+		if tags := hostTagSuggestions(hostsCopy); len(tags) > 0 {
+			ui.Row(c.Key("hf-tag-sug-row")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c.Key("hf-tag-sug-label"), "常用标签").FontSize(12).TextColor(p.TextMuted).Shrink(0)
+				for i, tg := range tags {
+					tg := tg
+					active := strings.EqualFold(strings.TrimSpace(a.hf.Tag), tg)
+					b := pillTab(c, p, "hf-tag-sug-"+strconv.Itoa(i), active)
+					b.Children(func() { ui.Text(c, tg).FontSize(12).SingleLine() })
+					if b.Clicked() {
+						// 再次点击已选中的标签 = 取消选择
+						if active {
+							a.hf.Tag = ""
+						} else {
+							a.hf.Tag = tg
+						}
+					}
+				}
 			})
-			formCol(c, p, "hf-f-ph", "私钥口令", "", func() ui.Element {
-				return ui.TextInput(c.Key("hf-ph"), &a.hf.Passphrase).Placeholder("留空则不修改").Password().FillWidth().Padding(7, 10).Radius(8)
-			})
-		})
+		}
 
-		// 底部分隔线 + 操作区
+		// ===== 认证凭据 =====
+		secHead("hf-sec-auth", "认证凭据")
+		if a.hf.AuthType == "private_key" {
+			// 私钥认证：私钥路径 + 私钥口令（带眼睛按钮）
+			ui.Row(c.Key("hf-row-key")).Gap(12).Children(func() {
+				keyCol := formCol(c, p, "hf-f-key", "私钥路径", "留空则使用默认密钥 ~/.ssh/id_rsa", func() ui.Element {
+					return textIn("hf-key", &a.hf.KeyPath, "~/.ssh/id_rsa")
+				})
+				keyCol.Grow(1.6)
+				phHint := "私钥有口令时填写，无口令可留空"
+				phPlaceholder := "无口令可留空"
+				if a.hf.ID != "" {
+					phHint = "留空则不修改已保存的私钥口令"
+					phPlaceholder = "留空则不修改"
+				}
+				formCol(c, p, "hf-f-ph", "私钥口令", phHint, func() ui.Element {
+					return a.secretInput(c, p, "hf-ph", &a.hf.Passphrase, &a.hfShowPh, phPlaceholder)
+				})
+			})
+		} else {
+			// 密码认证：密码（带眼睛按钮）
+			pwHint := "保存时使用本机密钥加密存储"
+			pwPlaceholder := "请输入 SSH 密码"
+			if a.hf.ID != "" {
+				pwHint = "留空则不修改已保存的密码"
+				pwPlaceholder = "留空则不修改"
+			}
+			ui.Row(c.Key("hf-row-pw")).Gap(12).Children(func() {
+				pwCol := formCol(c, p, "hf-f-pw", "密码", pwHint, func() ui.Element {
+					return a.secretInput(c, p, "hf-pw", &a.hf.Password, &a.hfShowPw, pwPlaceholder)
+				})
+				pwCol.Width(480).Grow(0)
+			})
+		}
+
+		// 底部分隔线 + 操作区：左侧展示测试连接的状态/结果，右侧为 取消 / 测试连接 / 保存主机
 		ui.Box(c.Key("hf-divider")).FillWidth().Height(1).Background(p.Divider)
 		ui.Row(c.Key("hf-actions")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c.Key("hf-hint"), "保存后可在主机卡片上点击「测试」验证连通性").FontSize(12).TextColor(p.TextMuted)
+			switch {
+			case testing:
+				ui.Box(c.Key("hf-test-dot")).Size(7, 7).Radius(4).Background(p.Accent)
+				ui.Text(c.Key("hf-test-running"), "正在测试连接…").FontSize(12.5).TextColor(p.AccentTextSoft).SingleLine()
+			case testDone:
+				if testOK {
+					chip(c, "hf-test-chip", "测试通过", p.SuccessText, p.SuccessSoft, true)
+				} else {
+					chip(c, "hf-test-chip", "测试失败", p.DangerText, p.DangerSoft, true)
+				}
+				msgColor := p.DangerText
+				if testOK {
+					msgColor = p.SuccessText
+				}
+				ui.Text(c.Key("hf-test-msg"), testMsg).FontSize(12).TextColor(msgColor).SingleLine().Grow(1).Tooltip(testMsg)
+			default:
+				ui.Text(c.Key("hf-hint"), "可先测试当前填写的信息，确认连通后再保存").FontSize(12).TextColor(p.TextMuted).SingleLine()
+			}
 			ui.Box(c.Key("hf-actions-sp")).Grow(1)
 			if appBtn(c, p, "hf-cancel", "取消", btnOpts{kind: btnGhost}).Clicked() {
 				a.mu.Lock()
 				a.editingHost = false
+				a.resetHostFormState()
 				a.mu.Unlock()
+			}
+			testLabel := "测试连接"
+			if testing {
+				testLabel = "测试中…"
+			}
+			if appBtn(c, p, "hf-test", testLabel, btnOpts{kind: btnSecondary, icon: iconWifi, disabled: testing, tip: "用当前填写的主机信息与凭据测试 SSH 连通性（无需先保存）"}).Clicked() {
+				a.testHostForm()
 			}
 			if appBtn(c, p, "hf-save", "保存主机", btnOpts{kind: btnPrimary, icon: iconCheck}).Clicked() {
 				a.saveHost()
 			}
 		})
 	})
+}
+
+// testHostForm 校验表单并向后端投递“表单直连测试”命令；结果通过 TestHostFormResult 事件回传到表单内联展示。
+func (a *App) testHostForm() {
+	a.mu.Lock()
+	hf := a.hf
+	a.mu.Unlock()
+
+	addr := strings.TrimSpace(hf.Addr)
+	if addr == "" {
+		a.toast("请先填写主机地址", false)
+		return
+	}
+	port := int64(22)
+	if p := strings.TrimSpace(hf.Port); p != "" {
+		v, err := strconv.ParseInt(p, 10, 64)
+		if err != nil || v <= 0 || v > 65535 {
+			a.toast("端口格式不正确，请输入 1-65535", false)
+			return
+		}
+		port = v
+	}
+	username := strings.TrimSpace(hf.Username)
+	if username == "" {
+		a.toast("请填写用户名", false)
+		return
+	}
+	authType := hf.AuthType
+	if authType == "" {
+		authType = "password"
+	}
+	// 新增主机时没有已保存的凭据可回退，必须先填写对应的认证信息
+	if hf.ID == "" {
+		if authType == "private_key" && strings.TrimSpace(hf.KeyPath) == "" {
+			a.toast("请填写私钥路径", false)
+			return
+		}
+		if authType != "private_key" && strings.TrimSpace(hf.Password) == "" {
+			a.toast("请填写密码", false)
+			return
+		}
+	}
+
+	host := model.Host{
+		ID:             hf.ID,
+		Name:           strings.TrimSpace(hf.Name),
+		Host:           addr,
+		Port:           port,
+		Username:       username,
+		AuthType:       authType,
+		PrivateKeyPath: strings.TrimSpace(hf.KeyPath),
+	}
+	if host.Name == "" {
+		host.Name = addr
+	}
+
+	a.mu.Lock()
+	a.hfTesting = true
+	a.hfTestDone = false
+	a.hfTestMsg = ""
+	a.hfTestSig = hostFormTestSig(hf)
+	a.mu.Unlock()
+	a.invalidate()
+	a.send(&events.TestHostFormCmd{Host: host, Password: hf.Password, Passphrase: hf.Passphrase})
 }
 
 // formField 标签 + 输入控件一行（供设置页等复用）。
@@ -456,6 +842,7 @@ func (a *App) saveHost() {
 	}
 	a.mu.Lock()
 	a.editingHost = false
+	a.resetHostFormState()
 	a.mu.Unlock()
 	a.post(a.reloadSnapshots)
 	a.post(func() { a.toast("主机已保存", true) })

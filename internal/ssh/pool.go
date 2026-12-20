@@ -88,6 +88,37 @@ func alive(c *ssh.Client) bool {
 	return err == nil
 }
 
+// buildAuth 根据主机认证方式与明文凭据构造 SSH 认证方法。
+// 正式连接（凭据来自数据库）和表单直连测试（凭据来自输入框）共用这一份逻辑。
+func buildAuth(host *model.Host, password, passphrase string) ([]ssh.AuthMethod, error) {
+	switch host.AuthType {
+	case "private_key":
+		path := trimSpace(host.PrivateKeyPath)
+		if path == "" {
+			return nil, fmt.Errorf("主机 %s 配置为私钥认证但未填写私钥路径", host.Name)
+		}
+		keyBytes, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("加载私钥失败 path=%s: %w", path, err)
+		}
+		var signer ssh.Signer
+		if passphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(passphrase))
+		} else {
+			signer, err = ssh.ParsePrivateKey(keyBytes)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("解析私钥失败 path=%s: %w", path, err)
+		}
+		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+	default:
+		if password == "" {
+			return nil, fmt.Errorf("主机 %s 未填写密码，请填写后再试", host.Name)
+		}
+		return []ssh.AuthMethod{ssh.Password(password)}, nil
+	}
+}
+
 // connect 新建连接并认证。耗时与失败原因全部落盘。
 func (p *Pool) connect(s *store.Store, host *model.Host, insecure bool) (*ssh.Client, error) {
 	started := time.Now()
@@ -105,34 +136,17 @@ func (p *Pool) connect(s *store.Store, host *model.Host, insecure bool) (*ssh.Cl
 		return nil, fmt.Errorf("读取凭据失败 host=%s: %w", host.Name, err)
 	}
 
-	var auth []ssh.AuthMethod
-	switch host.AuthType {
-	case "private_key":
-		path := host.PrivateKeyPath
-		if trimmed := trimSpace(path); trimmed == "" {
-			return nil, fmt.Errorf("主机 %s 配置为私钥认证但未填写私钥路径", host.Name)
-		} else {
-			path = trimmed
-		}
-		keyBytes, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("加载私钥失败 path=%s: %w", path, err)
-		}
-		var signer ssh.Signer
-		if cred.Passphrase != nil && *cred.Passphrase != "" {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(*cred.Passphrase))
-		} else {
-			signer, err = ssh.ParsePrivateKey(keyBytes)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("解析私钥失败 path=%s: %w", path, err)
-		}
-		auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
-	default:
-		if cred.Password == nil {
-			return nil, fmt.Errorf("主机 %s 未保存密码，请在主机页填写", host.Name)
-		}
-		auth = []ssh.AuthMethod{ssh.Password(*cred.Password)}
+	// 凭据表中的字段是可空指针：nil 统一按空字符串处理，再交给 buildAuth 组装认证方法。
+	var password, passphrase string
+	if cred.Password != nil {
+		password = *cred.Password
+	}
+	if cred.Passphrase != nil {
+		passphrase = *cred.Passphrase
+	}
+	auth, err := buildAuth(host, password, passphrase)
+	if err != nil {
+		return nil, err
 	}
 
 	addr := net.JoinHostPort(host.Host, strconv.FormatInt(host.Port, 10))
@@ -266,6 +280,72 @@ func (p *Pool) TestHost(s *store.Store, host *model.Host, insecure bool) (string
 	}
 	return "", fmt.Errorf("echo 校验异常 exit=%d stdout=%q stderr=%q",
 		res.ExitCode, trimSpace(res.Stdout), trimSpace(res.Stderr))
+}
+
+// TestHostForm 用“主机编辑表单”里当前填写的主机信息与凭据做一次临时连接测试：
+// 不读取数据库凭据、不写入连接池（host.ID 可能为空或尚未保存），测试完立即关闭连接。
+func (p *Pool) TestHostForm(s *store.Store, host *model.Host, password, passphrase string, insecure bool) (string, error) {
+	started := time.Now()
+	timeoutSecs, _ := s.GetSettingInt64("connect_timeout_secs", 10)
+	timeoutSecs = clamp(timeoutSecs, 1, 120)
+	timeout := time.Duration(timeoutSecs) * time.Second
+
+	auth, err := buildAuth(host, password, passphrase)
+	if err != nil {
+		return "", err
+	}
+	tofu := &tofu{path: p.knownHosts, insecure: insecure}
+	addr := net.JoinHostPort(host.Host, strconv.FormatInt(host.Port, 10))
+	cfg := &ssh.ClientConfig{
+		User:            host.Username,
+		Auth:            auth,
+		HostKeyCallback: tofu.callback(host.Host, uint32(host.Port)),
+		Timeout:         timeout,
+		ClientVersion:   "SSH-2.0-deploy-toolkit",
+	}
+
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		msg := fmt.Sprintf("SSH 连接失败 %s:%d: %v", host.Host, host.Port, err)
+		slog.Error(msg)
+		return "", fmt.Errorf("%s", msg)
+	}
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		_ = conn.Close()
+		msg := fmt.Sprintf("SSH 认证/握手失败 %s:%d: %v", host.Host, host.Port, err)
+		slog.Error(msg)
+		return "", fmt.Errorf("%s", msg)
+	}
+	client := ssh.NewClient(c, chans, reqs)
+	defer client.Close()
+
+	session, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("打开 channel 失败 host=%s: %w", host.Name, err)
+	}
+	defer session.Close()
+
+	var stdout, stderr strings.Builder
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+	outCh := make(chan error, 1)
+	go func() { outCh <- session.Run("echo ok") }()
+	select {
+	case err := <-outCh:
+		if err != nil {
+			return "", fmt.Errorf("echo 校验失败 host=%s: %w", host.Name, err)
+		}
+		if trimSpace(stdout.String()) != "ok" {
+			return "", fmt.Errorf("echo 校验异常 stdout=%q stderr=%q", trimSpace(stdout.String()), trimSpace(stderr.String()))
+		}
+		slog.Info("表单连接测试成功", "host", host.Name, "addr", addr, "ms", time.Since(started).Milliseconds())
+		return fmt.Sprintf("连接正常 %s:%d", host.Host, host.Port), nil
+	case <-time.After(15 * time.Second):
+		_ = session.Close()
+		return "", fmt.Errorf("远程命令超时(15s) host=%s", host.Host)
+	}
 }
 
 // WithRemoteCwd 在远端执行命令并 cd 到指定目录（与原版语义一致：cd 'dir' && ( cmds )）。

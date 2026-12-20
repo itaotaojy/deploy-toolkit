@@ -3,6 +3,7 @@ package ui
 
 import (
 	"fmt"
+	"log/slog"
 
 	"github.com/egoist/mygo/ui"
 
@@ -68,12 +69,16 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 				a.filterBar(c, p, counts, len(configs))
 			}
 			ui.Box(c.Key("home-head-spacer")).Grow(1)
+			if appBtn(c, p, "home-new-config", "新增配置", btnOpts{kind: btnPrimary, icon: iconPlus, tip: "新建一条部署配置"}).Clicked() {
+				a.openNewConfig()
+			}
+			a.transferButtons(c, p, transferConfigs)
 			a.viewSwitch(c, p)
 		})
 
 		// ---------- 空状态 ----------
 		if len(configs) == 0 {
-			emptyState(c, p, "home-empty", iconPackage, "暂无部署配置", "可通过 .deploy.yml 导入，或在后续版本中新建。")
+			emptyState(c, p, "home-empty", iconPackage, "暂无部署配置", "点击右上角「新增配置」创建，或通过 JSON / .deploy.yml 导入。")
 			return
 		}
 
@@ -94,6 +99,8 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 
 		// ---------- 列表模式 ----------
 		a.cfgList.FollowEnd = false
+		a.homeListToolbar(c, p, filtered)
+		a.configListHeader(c, p)
 		ui.List(c.Key("cfg-list"), &a.cfgList, len(filtered), func(i int) {
 			it := filtered[i]
 			// 外层包裹容器用于在虚拟列表项之间留出间距
@@ -272,23 +279,47 @@ func (a *App) configGridCard(c *ui.Context, p appPalette, it homeItem) {
 	})
 }
 
+// configListHeader 列表模式的表头：配置 / 状态 / 操作三列对齐，弱化层级。
+func (a *App) configListHeader(c *ui.Context, p appPalette) {
+	ui.Row(c.Key("cfg-list-head")).FillWidth().Padding(6, 16).Gap(12).AlignItems(ui.Center).Children(func() {
+		ui.Box(c.Key("cfg-head-check")).Size(20, 20)
+		ui.Box(c.Key("cfg-head-tile")).Size(36, 36)
+		ui.Text(c.Key("cfg-head-name"), "配置").FontSize(11.5).FontWeight(600).TextColor(p.TextMuted).Grow(1)
+		ui.Row(c.Key("cfg-head-status")).Width(88).Justify(ui.Center).Children(func() {
+			ui.Text(c.Key("cfg-head-status-text"), "状态").FontSize(11.5).FontWeight(600).TextColor(p.TextMuted)
+		})
+		ui.Row(c.Key("cfg-head-actions")).Width(304).Justify(ui.End).Children(func() {
+			ui.Text(c.Key("cfg-head-actions-text"), "操作").FontSize(11.5).FontWeight(600).TextColor(p.TextMuted)
+		})
+	})
+}
+
 // configListRow 列表模式下的一行部署配置。
 func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 	cfg, status := it.cfg, it.status
 	running := status == "running"
 	fg, bg := statusColors(p, status)
+	label, sfg, sbg, dot := statusStyle(p, status)
 
 	row := p.cardInteractive(ui.Row(c.Key("cfg-"+cfg.ID))).Padding(12, 16).Gap(12).AlignItems(ui.Center)
 	row.Children(func() {
+		if running {
+			ui.Box(c.Key("cfg-check-sp-"+cfg.ID)).Size(20, 20)
+		} else {
+			checked := a.selectedCfgIDs[cfg.ID]
+			ui.Checkbox(c.Key("cfg-check-"+cfg.ID), &checked, "")
+			if checked {
+				a.selectedCfgIDs[cfg.ID] = true
+			} else {
+				delete(a.selectedCfgIDs, cfg.ID)
+			}
+		}
+
 		tile(c, p, "cfg-tile-"+cfg.ID, firstLetter(cfg.Name), nil, fg, bg)
 
-		// 左侧信息区
+		// 左侧信息区：名称 + 项目目录/构建摘要，主信息占满中间空间。
 		ui.Column(c.Key("cfg-info-" + cfg.ID)).Grow(1).Gap(4).Children(func() {
-			ui.Row(c.Key("cfg-title-" + cfg.ID)).Gap(8).AlignItems(ui.Center).Children(func() {
-				a.detailLink(c, p, "cfg-name-"+cfg.ID, cfg.Name, 14.5, cfg)
-				label, sfg, sbg, dot := statusStyle(p, status)
-				chip(c, "cfg-badge-"+cfg.ID, label, sfg, sbg, dot)
-			})
+			a.detailLink(c, p, "cfg-name-"+cfg.ID, cfg.Name, 14.5, cfg)
 			ui.Row(c.Key("cfg-meta-" + cfg.ID)).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, iconFolder).FontSize(12).TextColor(p.TextMuted)
 				ui.Text(c.Key("cfg-dir-"+cfg.ID), cfg.ProjectDir).FontSize(12).Font("monospace").TextColor(p.TextMuted).SingleLine().Tooltip(cfg.ProjectDir)
@@ -297,17 +328,22 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 			})
 		})
 
-		// 右侧操作区
-		ui.Row(c.Key("cfg-actions-" + cfg.ID)).Gap(6).AlignItems(ui.Center).Children(func() {
+		// 固定状态列，保证多行列表状态胶囊对齐。
+		ui.Row(c.Key("cfg-status-" + cfg.ID)).Width(88).Justify(ui.Center).Children(func() {
+			chip(c, "cfg-badge-"+cfg.ID, label, sfg, sbg, dot)
+		})
+
+		// 固定操作区：主操作突出，次要操作弱化，详情作为右侧链接。
+		ui.Row(c.Key("cfg-actions-" + cfg.ID)).Width(304).Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
 			dep := appBtn(c, p, "deploy-"+cfg.ID, "部署", btnOpts{kind: btnPrimary, icon: iconPlay, disabled: running})
 			if dep.Clicked() {
 				a.send(&events.StartDeployCmd{ConfigID: cfg.ID, SkipBuild: false})
 			}
-			restart := appBtn(c, p, "restart-"+cfg.ID, "重启", btnOpts{kind: btnSecondary, icon: iconRestart, disabled: running})
+			restart := appBtn(c, p, "restart-"+cfg.ID, "重启", btnOpts{kind: btnSecondary, icon: iconRestart, small: true, disabled: running, tip: "跳过构建与上传，直接执行远程重启"})
 			if restart.Clicked() {
 				a.send(&events.RestartOnlyCmd{ConfigID: cfg.ID})
 			}
-			build := appBtn(c, p, "build-"+cfg.ID, "打包", btnOpts{kind: btnSecondary, icon: iconPackage, disabled: running})
+			build := appBtn(c, p, "build-"+cfg.ID, "打包", btnOpts{kind: btnSecondary, icon: iconPackage, small: true, disabled: running, tip: "只执行构建阶段，不上传、不执行远程命令"})
 			if build.Clicked() {
 				a.send(&events.BuildOnlyCmd{ConfigID: cfg.ID})
 			}
@@ -318,6 +354,73 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 			}
 		})
 	})
+}
+
+// homeListToolbar 列表模式批量选择工具栏：全选、已选数量、清空与批量删除。
+func (a *App) homeListToolbar(c *ui.Context, p appPalette, filtered []homeItem) {
+	selectable := make([]homeItem, 0, len(filtered))
+	for _, it := range filtered {
+		if it.status != "running" {
+			selectable = append(selectable, it)
+		}
+	}
+	selectedCount := len(a.selectedCfgIDs)
+	allSelected := len(selectable) > 0 && selectedCount == len(selectable)
+
+	ui.Row(c.Key("cfg-bulk-bar")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+		allBox := ui.Checkbox(c.Key("cfg-select-all"), &allSelected, "全选")
+		if allBox.Changed() {
+			if allSelected {
+				for _, it := range selectable {
+					a.selectedCfgIDs[it.cfg.ID] = true
+				}
+			} else {
+				a.selectedCfgIDs = map[string]bool{}
+			}
+		}
+		ui.Text(c.Key("cfg-selected-count"), fmt.Sprintf("已选 %d 项", len(a.selectedCfgIDs))).FontSize(12.5).TextColor(p.TextSecondary)
+		ui.Box(c.Key("cfg-bulk-spacer")).Grow(1)
+		if appBtn(c, p, "cfg-bulk-clear", "清空", btnOpts{kind: btnGhost, small: true, disabled: len(a.selectedCfgIDs) == 0}).Clicked() {
+			a.selectedCfgIDs = map[string]bool{}
+		}
+		label := fmt.Sprintf("删除 %d 项", len(a.selectedCfgIDs))
+		if appBtn(c, p, "cfg-bulk-delete", label, btnOpts{kind: btnDanger, small: true, icon: iconTrash, disabled: len(a.selectedCfgIDs) == 0, tip: "删除勾选的部署配置"}).Clicked() {
+			a.deleteSelectedConfigs()
+		}
+	})
+}
+
+// deleteSelectedConfigs 批量删除勾选的部署配置；正在运行的配置跳过不删。
+func (a *App) deleteSelectedConfigs() {
+	if len(a.selectedCfgIDs) == 0 {
+		return
+	}
+	deleted, failed := 0, 0
+	for id := range a.selectedCfgIDs {
+		a.mu.Lock()
+		running := a.activeRun[id] != ""
+		a.mu.Unlock()
+		if running {
+			failed++
+			continue
+		}
+		if err := a.store.DeleteConfig(id); err != nil {
+			slog.Error("批量删除配置失败", "id", id, "err", err)
+			failed++
+			continue
+		}
+		deleted++
+	}
+	a.selectedCfgIDs = map[string]bool{}
+	a.post(a.reloadSnapshots)
+	switch {
+	case deleted == 0:
+		a.toast("没有可删除的配置，运行中的任务已跳过", false)
+	case failed > 0:
+		a.toast(fmt.Sprintf("已删除 %d 项，%d 项未删除", deleted, failed), false)
+	default:
+		a.toast(fmt.Sprintf("已删除 %d 项配置", deleted), true)
+	}
 }
 
 // configRunState 计算某配置最近的运行 ID 与状态。

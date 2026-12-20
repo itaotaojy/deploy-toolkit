@@ -64,6 +64,11 @@ type App struct {
 	scene     viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
 	cfgFilter string   // 部署配置页状态筛选：""=全部 running success fail idle
 
+	// ---------- 批量选择（仅界面态，主线程读写） ----------
+	selectedCfgIDs  map[string]bool // 列表模式下勾选的部署配置 ID
+	selectedHostIDs map[string]bool // 主机管理页勾选的主机 ID
+	selectedCmdIDs  map[string]bool // 命令库勾选的命令内容（按命令原文匹配）
+
 	// ---------- 存储快照（主线程加锁读取） ----------
 	configs       []model.DeployConfig // 全部部署配置
 	hosts         []model.Host         // 全部主机
@@ -125,6 +130,13 @@ type App struct {
 	// ---------- 主机管理内联编辑表单 ----------
 	editingHost bool
 	hf          hostForm
+	hfShowPw    bool   // 表单：密码是否明文显示（眼睛按钮切换）
+	hfShowPh    bool   // 表单：私钥口令是否明文显示
+	hfTesting   bool   // 表单：“测试连接”是否进行中
+	hfTestDone  bool   // 表单：是否已有一次测试结果（用于展示内联结果）
+	hfTestOK    bool   // 表单：最近一次测试是否通过
+	hfTestMsg   string // 表单：最近一次测试结果文案
+	hfTestSig   string // 表单：发起测试时的表单签名（字段改动后旧结果自动视为过期）
 
 	// ---------- 部署配置详情页状态 ----------
 	detailOpen bool        // 是否正在显示详情页（部署配置页签内）
@@ -158,19 +170,22 @@ type hostForm struct {
 // NewApp 创建界面应用并初始化各缓存表。
 func NewApp(be *backend.Backend, s *store.Store) *App {
 	a := &App{
-		be:            be,
-		store:         s,
-		navTab:        0,
-		scene:         viewModeCard, // 需求：默认卡片展示
-		hostsTab:      "hosts",
-		savedCommands: []string{},
-		logs:          map[string][]logLine{},
-		logLoaded:     map[string]bool{},
-		runStatus:     map[string]string{},
-		activeRun:     map[string]string{},
-		testResult:    map[string]string{},
-		tailLines:     map[string][]logLine{},
-		tailActive:    map[string]bool{},
+		be:              be,
+		store:           s,
+		navTab:          0,
+		scene:           viewModeCard, // 需求：默认卡片展示
+		hostsTab:        "hosts",
+		savedCommands:   []string{},
+		selectedCfgIDs:  map[string]bool{},
+		selectedHostIDs: map[string]bool{},
+		selectedCmdIDs:  map[string]bool{},
+		logs:            map[string][]logLine{},
+		logLoaded:       map[string]bool{},
+		runStatus:       map[string]string{},
+		activeRun:       map[string]string{},
+		testResult:      map[string]string{},
+		tailLines:       map[string][]logLine{},
+		tailActive:      map[string]bool{},
 	}
 	a.loadSettingsForm()
 	go a.pump()
@@ -308,6 +323,13 @@ func (a *App) apply(evt events.UiEvent) {
 				a.probeFail++
 			}
 		}
+
+	case events.TestHostFormResult:
+		// 主机编辑表单“测试连接”结果：只更新表单内联状态，不影响主机卡片上的测试结果。
+		a.hfTesting = false
+		a.hfTestDone = true
+		a.hfTestOK = e.OK
+		a.hfTestMsg = e.Message
 
 	case events.ProbeAllStarted:
 		// 批量探测开始：清空旧结果，卡片进入“探测中”状态。
@@ -475,6 +497,35 @@ func (a *App) loadSnapshotsLocked() {
 		slog.Error("加载命令库失败", "err", err)
 	} else {
 		a.savedCommands = cmds
+	}
+
+	// 清理已失效的批量勾选状态：配置/主机/命令删除后，避免残留无效 ID。
+	validCfg := make(map[string]bool, len(a.configs))
+	for _, cfg := range a.configs {
+		validCfg[cfg.ID] = true
+	}
+	for id := range a.selectedCfgIDs {
+		if !validCfg[id] {
+			delete(a.selectedCfgIDs, id)
+		}
+	}
+	validHost := make(map[string]bool, len(a.hosts))
+	for _, h := range a.hosts {
+		validHost[h.ID] = true
+	}
+	for id := range a.selectedHostIDs {
+		if !validHost[id] {
+			delete(a.selectedHostIDs, id)
+		}
+	}
+	validCmd := make(map[string]bool, len(a.savedCommands))
+	for _, cmd := range a.savedCommands {
+		validCmd[cmd] = true
+	}
+	for cmd := range a.selectedCmdIDs {
+		if !validCmd[cmd] {
+			delete(a.selectedCmdIDs, cmd)
+		}
 	}
 }
 

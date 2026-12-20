@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -156,6 +155,19 @@ func (a *App) openDetail(cfg model.DeployConfig) {
 
 	// 选定日志页要展示的运行：仅限当前配置自身的运行（优先正在运行的，否则最近一次）
 	a.ensureDeployRun()
+}
+
+// openNewConfig 打开空白配置详情页，默认停留在“配置详情”页签供用户填写。
+func (a *App) openNewConfig() {
+	blank := model.DeployConfig{
+		ID:          uuid.NewString(),
+		BuildType:   "maven",
+		MaxParallel: 1,
+		CreatedAt:   model.Now(),
+		UpdatedAt:   model.Now(),
+	}
+	a.openDetail(blank)
+	a.detail.tab = 1
 }
 
 // commandPick 计算命令库下拉框初始选中项：当前命令已在库中则选中它，否则取第一条历史命令。
@@ -455,9 +467,8 @@ func (a *App) detailPage(c *ui.Context, t *ui.Theme) {
 // detailHeader 顶部信息卡：
 //
 //	第一行：← 返回 | 配置名 | 状态胶囊 | run xxxxxxxx ……… [部署过程 →]
-//	第二行：项目目录 | 内嵌路径条 | [复制] [项目目录]
 //	分隔线
-//	第三行（操作栏）：执行 | [部署] [重启] [上传] [打包] [停止] [跳过构建] | 配置 | [保存配置]
+//	操作栏：执行 | [部署] [重启] [上传] [打包] [停止] [跳过构建]
 func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 	cfg := a.detail.cfg
 
@@ -487,27 +498,9 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 			}
 		})
 
-		// ---------- 第二行：项目目录 ----------
-		ui.Row(c.Key("dh-row2")).AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Text(c.Key("dh-dir-label"), "项目目录").FontSize(12).TextColor(p.TextMuted).Width(56)
-			dirBox := p.inset(ui.Row(c.Key("dh-dir-box"))).Grow(1).Padding(5, 10).AlignItems(ui.Center)
-			dirBox.Children(func() {
-				ui.Icon(c, iconFolder).FontSize(13).TextColor(p.TextMuted)
-				ui.Box(c.Key("dh-dir-gap")).Width(6)
-				ui.Text(c.Key("dh-dir"), cfg.ProjectDir).FontSize(12.5).Font("monospace").TextColor(p.TextSecondary).SingleLine().Grow(1).Tooltip(cfg.ProjectDir)
-			})
-			if appBtn(c, p, "dh-copy-dir", "复制", btnOpts{kind: btnSecondary, icon: iconCopy, small: true, tip: "复制项目目录到剪贴板"}).Clicked() {
-				mygo.Clipboard.WriteText(cfg.ProjectDir)
-				a.toast("已复制项目目录", true)
-			}
-			if appBtn(c, p, "dh-project-dir", "项目目录", btnOpts{kind: btnSecondary, icon: iconFolder, small: true, tip: "在系统文件管理器中打开项目目录"}).Clicked() {
-				a.openProjectDir(cfg)
-			}
-		})
-
 		ui.Box(c.Key("dh-divider")).FillWidth().Height(1).Background(p.Divider)
 
-		// ---------- 第四行：执行操作栏 ----------
+		// ---------- 执行操作栏 ----------
 		a.detailActionBar(c, t, p, cfg, running)
 	})
 }
@@ -747,8 +740,7 @@ func (a *App) detailTargetInline(c *ui.Context, p appPalette) {
 }
 
 // detailActionBar 详情页操作栏：
-// 「执行」区：部署（带跳过构建开关）/ 重启 / 上传 / 打包 / 运行中显示“停止”；
-// 「配置」区：保存配置（把“配置详情”表单写回数据库）。
+// 「执行」区：部署（带跳过构建开关）/ 重启 / 上传 / 打包 / 运行中显示“停止”。
 func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg model.DeployConfig, running bool) {
 	ui.Row(c.Key("dh-actions")).AlignItems(ui.Center).Gap(8).Children(func() {
 		ui.Text(c.Key("dh-exec-label"), "执行").FontSize(12).TextColor(p.TextMuted).Width(40)
@@ -782,15 +774,6 @@ func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg mode
 
 		// 跳过构建开关
 		ui.Checkbox(c.Key("detail-skip"), &a.detail.skipBuild, "跳过构建").Tooltip("勾选后点「部署」将跳过本地构建阶段")
-
-		// 竖向分隔线
-		ui.Box(c.Key("dh-sep")).Width(1).Height(20).Background(p.Border)
-
-		// 配置区
-		ui.Text(c.Key("dh-cfg-label"), "配置").FontSize(12).TextColor(p.TextMuted).Width(28)
-		if appBtn(c, p, "detail-save", "保存配置", btnOpts{kind: btnSecondary, icon: iconSave, tip: "保存“配置详情”页签中的修改"}).Clicked() {
-			a.saveDetailConfig()
-		}
 	})
 }
 
@@ -846,24 +829,6 @@ func (a *App) detailTabs(c *ui.Context, t *ui.Theme, p appPalette) {
 			})
 		}
 	})
-}
-
-// openProjectDir 在系统文件管理器中打开当前配置的项目目录。
-func (a *App) openProjectDir(cfg model.DeployConfig) {
-	dir := strings.TrimSpace(cfg.ProjectDir)
-	if dir == "" {
-		a.toast("该配置未填写项目目录", false)
-		return
-	}
-	if _, err := os.Stat(dir); err != nil {
-		a.toast("目录不存在: "+dir, false)
-		return
-	}
-	if err := openFolder(dir); err != nil {
-		a.toast("打开目录失败: "+err.Error(), false)
-		return
-	}
-	a.toast("已打开目录: "+dir, true)
 }
 
 // ensureDeployRun 确保 detail.runID 是当前配置自己的运行：
@@ -1175,7 +1140,7 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 							ui.Checkbox(c.Key("dc-entry-en-"+strconv.Itoa(ei)), &ef.Enabled, "启用")
 							ui.TextInput(c.Key("dc-entry-art-"+strconv.Itoa(ei)), &ef.Artifact).Placeholder("产物路径或 glob，如 monitor-manager/target/*.jar").Grow(1).Font("monospace").FontSize(12.5)
 							if appBtn(c, p, "dc-entry-browse-"+strconv.Itoa(ei), "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从项目文件夹中选择产物文件"}).Clicked() {
-								a.browseArtifact(ef, cfg.ProjectDir)
+								a.browseArtifact(ef, f.ProjectDir)
 							}
 							if appBtn(c, p, "dc-entry-del-"+strconv.Itoa(ei), "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash, tip: "删除产物"}).Clicked() {
 								dropEntryIDs = append(dropEntryIDs, ef.ID)

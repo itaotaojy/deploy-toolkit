@@ -137,11 +137,21 @@ func TestScreens(t *testing.T) {
 	app.activeRun = runningIDs
 	app.testResult["host-145.170.38.218"] = "连接成功 (12ms)"
 	app.testResult["host-145.170.38.219"] = "dial tcp: i/o timeout"
-	for _, cmd := range []string{
+	sampleCommands := []string{
 		"systemctl restart cmdb",
 		"/opt/app/restart.sh --force",
 		"tail -n 100 /opt/app/logs/app.log",
-	} {
+		"systemctl restart collector",
+		"/opt/app/stop.sh && /opt/app/start.sh",
+		"journalctl -u app -n 200 --no-pager",
+		"chmod +x /opt/app/deploy.sh && /opt/app/deploy.sh",
+		"systemctl status cmdb --no-pager",
+		"rsync -avz /tmp/app.jar /opt/app/",
+		"/opt/app/health-check.sh",
+		"systemctl daemon-reload && systemctl restart app",
+		"tail -f /opt/app/logs/error.log",
+	}
+	for _, cmd := range sampleCommands {
 		_ = db.AddSavedCommand(cmd)
 	}
 	app.reloadSnapshots()
@@ -234,9 +244,20 @@ func TestScreens(t *testing.T) {
 			app.cfgFilter = ""
 			app.modalOpen = false
 		})
-		shot("home-list-"+mode.suffix, mode.dark, func() { app.navTab = 0; app.detailOpen = false; app.scene = viewModeList })
+		shot("home-list-"+mode.suffix, mode.dark, func() {
+			app.navTab = 0
+			app.detailOpen = false
+			app.scene = viewModeList
+			app.selectedCfgIDs = map[string]bool{"cfg-cmdb": true, "cfg-data": true}
+		})
 		shot("home-filter-"+mode.suffix, mode.dark, func() { app.navTab = 0; app.detailOpen = false; app.scene = viewModeCard; app.cfgFilter = "success" })
-		shot("hosts-"+mode.suffix, mode.dark, func() { app.navTab = 1; app.editingHost = false; app.cfgFilter = "" })
+		shot("hosts-"+mode.suffix, mode.dark, func() {
+			app.navTab = 1
+			app.editingHost = false
+			app.cfgFilter = ""
+			app.hostsTab = "hosts"
+			app.selectedHostIDs = map[string]bool{"host-145.170.38.218": true, "host-145.170.38.219": true}
+		})
 		shot("hosts-probe-"+mode.suffix, mode.dark, func() {
 			app.navTab = 1
 			app.editingHost = false
@@ -250,11 +271,31 @@ func TestScreens(t *testing.T) {
 		shot("hosts-commands-"+mode.suffix, mode.dark, func() {
 			app.navTab = 1
 			app.hostsTab = "commands"
+			app.selectedCmdIDs = map[string]bool{
+				"systemctl restart cmdb":      true,
+				"/opt/app/restart.sh --force": true,
+			}
 		})
 		shot("hosts-edit-"+mode.suffix, mode.dark, func() {
 			app.navTab = 1
-			app.hf = hostForm{Name: "web-prod-01", Addr: "145.170.38.218", Port: "22", Username: "root", AuthType: "password", Group: "Default"}
+			app.hostsTab = "hosts"
+			app.probeRunning, app.probeTotal, app.probeDone, app.probeOK, app.probeFail = false, 0, 0, 0, 0
+			app.hf = hostForm{Name: "web-prod-01", Addr: "145.170.38.218", Port: "22", Username: "root", AuthType: "password", Tag: "prod", Password: "demo-pass"}
+			app.resetHostFormState()
 			app.editingHost = true
+		})
+		shot("hosts-edit-key-"+mode.suffix, mode.dark, func() {
+			app.navTab = 1
+			app.hostsTab = "hosts"
+			app.probeRunning, app.probeTotal, app.probeDone, app.probeOK, app.probeFail = false, 0, 0, 0, 0
+			app.hf = hostForm{ID: "host-145.170.38.218", Name: "web-prod-01", Addr: "145.170.38.218", Port: "22", Username: "root", AuthType: "private_key", KeyPath: "~/.ssh/id_rsa", Tag: "prod", Passphrase: "demo-pass"}
+			app.resetHostFormState()
+			app.hfShowPh = true
+			app.editingHost = true
+			app.hfTestDone = true
+			app.hfTestOK = true
+			app.hfTestMsg = "连接正常 145.170.38.218:22"
+			app.hfTestSig = hostFormTestSig(app.hf)
 		})
 		shot("settings-"+mode.suffix, mode.dark, func() { app.navTab = 2; app.editingHost = false })
 		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 1500, func() { app.navTab = 2; app.editingHost = false })
@@ -281,6 +322,10 @@ func TestScreens(t *testing.T) {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
 			app.detail.tab = 1
+		})
+		shotSize("detail-new-"+mode.suffix, mode.dark, 1360, 1900, func() {
+			app.navTab = 0
+			app.openNewConfig()
 		})
 		shotSize("detail-picker-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 0
