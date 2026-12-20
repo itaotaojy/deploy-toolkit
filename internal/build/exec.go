@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ToolRun 一次外部工具运行。
@@ -32,12 +33,21 @@ type ToolRun struct {
 // EnvVar 环境变量覆盖项。
 type EnvVar struct{ Key, Value string }
 
-// RunTool 执行外部工具并流式回传输出；stop 触发时杀掉子进程并返回「已中止」。
+// MaxLogLineBytes 单行日志最大字节数，超过即截断（功能设计 2.5 规则 3）。
+const MaxLogLineBytes = 64 * 1024
+
+// failTailLines 构建失败时附带的最近输出行数。
+const failTailLines = 50
+
+// RunTool 执行外部工具并流式回传输出；stop 触发（用户取消或超时）时杀掉整个进程树。
 func RunTool(t *ToolRun) error {
 	info, err := osStat(t.CurrentDir)
 	if err != nil || !info.IsDir() {
 		slog.Error("构建目录不存在", "dir", t.CurrentDir)
 		return fmt.Errorf("项目目录不存在: %s", t.CurrentDir)
+	}
+	if t.Stop == nil {
+		t.Stop = context.Background()
 	}
 
 	var cmd *exec.Cmd
@@ -70,14 +80,42 @@ func RunTool(t *ToolRun) error {
 		return fmt.Errorf("启动 %s 失败 (%s): %w", t.Label, t.Program, err)
 	}
 
+	// 保留最近 failTailLines 行，构建失败时随错误一起返回（失败摘要：退出码 + 最后 50 行）。
+	var tailMu sync.Mutex
+	var recent []string
+	record := func(line string) {
+		if strings.TrimSpace(line) == "" {
+			return
+		}
+		if len(line) > 400 {
+			runes := []rune(line)
+			if len(runes) > 200 {
+				line = string(runes[:200]) + " …"
+			}
+		}
+		tailMu.Lock()
+		recent = append(recent, line)
+		if len(recent) > failTailLines {
+			recent = recent[len(recent)-failTailLines:]
+		}
+		tailMu.Unlock()
+	}
 	var wg sync.WaitGroup
 	pump := func(r io.Reader, onLine func(string)) {
 		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			if onLine != nil {
-				onLine(sc.Text())
+		// 用 bufio.Reader 逐行读取：超长行（无换行或 >64KB）截断到 MaxLogLineBytes 后继续，
+		// 不会像 Scanner 那样因 token too long 提前中止。
+		br := bufio.NewReaderSize(r, 64*1024)
+		for {
+			line, tooLong, rerr := readLogLine(br)
+			if len(line) > 0 || !tooLong {
+				if onLine != nil && (len(line) > 0 || rerr == nil) {
+					record(line)
+					onLine(line)
+				}
+			}
+			if rerr != nil {
+				return
 			}
 		}
 	}
@@ -91,7 +129,17 @@ func RunTool(t *ToolRun) error {
 	select {
 	case <-t.Stop.Done():
 		_ = killProcess(cmd)
-		wg.Wait()
+		// 强杀后最多等待 2s 回收管道与子进程，避免管道读阻塞导致 wg 永不返回。
+		waitDone := make(chan struct{})
+		go func() { wg.Wait(); close(waitDone) }()
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+		if t.Stop.Err() == context.DeadlineExceeded {
+			slog.Warn("构建超时被终止", "tool", t.Label)
+			return fmt.Errorf("%s 构建超时，已终止", t.Label)
+		}
 		slog.Info("构建被用户中止", "tool", t.Label)
 		return fmt.Errorf("构建已被用户中止")
 	case err := <-done:
@@ -102,10 +150,56 @@ func RunTool(t *ToolRun) error {
 				code = ee.ExitCode()
 			}
 			slog.Error("构建失败", "tool", t.Label, "exit", code, "dir", t.CurrentDir)
-			return fmt.Errorf("%s 构建失败 exit=%d（详见上方输出）", t.Label, code)
+			tailMu.Lock()
+			lines := append([]string(nil), recent...)
+			tailMu.Unlock()
+			if len(lines) > 0 {
+				return fmt.Errorf("%s 构建失败 exit=%d，最后 %d 行输出：\n%s", t.Label, code, len(lines), strings.Join(lines, "\n"))
+			}
+			return fmt.Errorf("%s 构建失败 exit=%d", t.Label, code)
 		}
 		slog.Info("构建成功", "tool", t.Label)
 		return nil
+	}
+}
+
+// readLogLine 读取一行（不含换行符）；超过 MaxLogLineBytes 的部分丢弃并标记 tooLong。
+// 返回的 rerr 仅在 EOF 或读错误时非 nil（EOF 前若有内容仍会先返回该行）。
+func readLogLine(br *bufio.Reader) (line string, tooLong bool, rerr error) {
+	var buf []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if len(buf) < MaxLogLineBytes {
+			remain := MaxLogLineBytes - len(buf)
+			if len(chunk) > remain {
+				buf = append(buf, chunk[:remain]...)
+				tooLong = true
+			} else {
+				buf = append(buf, chunk...)
+			}
+		} else if len(chunk) > 0 {
+			tooLong = true
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			rerr = err
+		} else if err == io.EOF {
+			rerr = io.EOF
+		}
+		line = strings.TrimRight(string(buf), "\r\n")
+		if tooLong {
+			line += " …（行过长已截断）"
+		}
+		if rerr == io.EOF && len(line) == 0 && !tooLong {
+			return "", false, io.EOF
+		}
+		if rerr == io.EOF {
+			// 返回最后一行内容，同时提示调用方结束
+			return line, tooLong, io.EOF
+		}
+		return line, tooLong, nil
 	}
 }
 

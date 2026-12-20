@@ -3,7 +3,10 @@
 // build/xxx.go 实现 + 注册。对应 Rust 版 src/build/mod.rs。
 package build
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // BuildRequest 一次构建请求（由 pipeline / 仅打包入口组装，插件消费）。
 type BuildRequest struct {
@@ -19,7 +22,7 @@ type BuildRequest struct {
 	Modules []string
 	// ForceClean 一次性全量构建（maven: 强制加 clean；不影响持久化配置）。
 	ForceClean bool
-	// ConfiguredTool 设置页配置的工具路径（maven_path）。
+	// ConfiguredTool 设置页配置的工具路径（按插件对应：maven_path / gradle_path / go_path / node_path / python_path）。
 	ConfiguredTool string
 	// JavaHome 构建用环境覆盖（如 JAVA_HOME）。
 	JavaHome string
@@ -31,6 +34,16 @@ type BuildRequest struct {
 	BuildCache bool
 	// StopDaemon 构建结束后停止 mvnd 守护进程，回收常驻内存。
 	StopDaemon bool
+	// Options 新插件（Gradle/Go/NPM/Python）的构建选项（deploy_configs.build_options 解析结果）。
+	Options map[string]any
+	// Timeout 本次构建超时（0 = 默认 30 分钟）。
+	Timeout time.Duration
+	// GetSetting 读取设置项（如 build_timeout_mins 或其它工具路径），可空。
+	GetSetting func(key string) string
+	// RunID / ConfigName / Commit 注入为 DTK_RUN_ID / DTK_CONFIG_NAME / DTK_COMMIT。
+	RunID      string
+	ConfigName string
+	Commit     string
 	// OnLine 流式日志回调（pipeline 已封装 UI+文件回写；插件的过程行也走这里）。
 	OnLine func(string)
 	// Stop 停止信号（UI「中止」）：收到后插件应杀掉子进程并报「已中止」。
@@ -44,8 +57,7 @@ type Caps struct {
 	Modules   bool
 }
 
-// Plugin 构建后端插件。Java 视角：这是策略接口；当前内置 Maven，
-// 后续新增 Gradle/NPM 等只需实现同一组方法并在 init() 注册。
+// Plugin 构建后端插件。Java 视角：这是策略接口。
 type Plugin interface {
 	// ID 注册 id（配置里的 build_type，如 "maven"）。
 	ID() string
@@ -55,8 +67,18 @@ type Plugin interface {
 	Detect(projectDir string) bool
 	// Marker 探测命中的特征文件名（UI「自动检测」来源提示用）。
 	Marker() string
-	// Caps 高级选项可用性。
+	// Caps 高级选项可用性（Maven 旧表单用）。
 	Caps() Caps
+	// ConfigSchema 动态配置表单字段（空 = 使用 Maven 旧表单字段）。
+	ConfigSchema() []Field
+	// Toolchains 依赖的工具链元信息（设置页探测 / 错误提示用）。
+	Toolchains() []Toolchain
+	// CacheDirs 本地缓存目录声明（~ 开头表示用户主目录；仅日志提示，不清理）。
+	CacheDirs() []string
+	// Env 插件注入的环境变量（给定请求，如 GOTOOLCHAIN / MAVEN_OPTS / JAVA_HOME）。
+	Env(req *BuildRequest) []EnvVar
+	// CacheKeyFiles 影响缓存有效性的特征文件（相对项目目录）。
+	CacheKeyFiles() []string
 	// ListModules 模块/子项目列表（UI 勾选行）；无此概念返回空。
 	ListModules(projectDir, entryFile string) []string
 	// ComposeGoal 组装最终 goal 文本（与 run 实际执行一致；供日志展示）。
@@ -70,9 +92,9 @@ type Plugin interface {
 // plugins 是编译期注册的插件表；init() 在包首次被加载时自动执行。
 var plugins []Plugin
 
-// init 注册内置构建插件。新增插件时在这里追加，或在对应插件文件中保持注册。
+// init 注册内置构建插件（顺序即 UI 下拉顺序）。
 func init() {
-	plugins = []Plugin{&MavenPlugin{}}
+	plugins = []Plugin{&MavenPlugin{}, &GradlePlugin{}, &GoPlugin{}, &NPMPlugin{}, &PythonPlugin{}}
 }
 
 // All 全部已注册插件。

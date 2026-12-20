@@ -351,13 +351,25 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2000, func() {
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2250, func() {
 			app.navTab = 2
 			app.editingHost = false
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
 		})
-		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2450, func() {
+		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 2700, func() {
+			app.navTab = 2
+			app.notifyChLoaded = false
+			app.notifyFormOpen = false
+			app.notifyLogsLoaded = false
+			app.toolProbe = map[string]string{
+				"gradle": "✓ Gradle 8.7",
+				"go":     "✓ go version go1.27.3 windows/amd64",
+				"node":   "✓ v20.11.0",
+				"python": "✗ 未找到 Python（已尝试：设置页路径；PATH 中未找到 python3 / python）",
+			}
+		})
+		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2700, func() {
 			app.navTab = 2
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
@@ -409,6 +421,50 @@ func TestScreens(t *testing.T) {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
 			app.detail.tab = 1
+		})
+		// 多技术栈动态构建表单（识别 → 应用建议 → schema 渲染）：每种栈一个临时项目目录
+		mkMarker := func(marker, content string) string {
+			dir, err := os.MkdirTemp("", "dtk-ui-build-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			if err := os.WriteFile(filepath.Join(dir, marker), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		shotSize("detail-build-gradle-"+mode.suffix, mode.dark, 1360, 1860, func() {
+			app.navTab = 0
+			app.openDetail(app.configs[0])
+			app.detail.tab = 1
+			app.detail.form.ProjectDir = mkMarker("build.gradle.kts", `plugins { java }`)
+			app.detectProject()
+		})
+		shotSize("detail-build-go-"+mode.suffix, mode.dark, 1360, 1860, func() {
+			app.navTab = 0
+			app.openDetail(app.configs[0])
+			app.detail.tab = 1
+			app.detail.form.ProjectDir = mkMarker("go.mod", "module example.com/order-svc\n\ngo 1.22\n")
+			app.detectProject()
+		})
+		shotSize("detail-build-npm-"+mode.suffix, mode.dark, 1360, 1860, func() {
+			app.navTab = 0
+			app.openDetail(app.configs[0])
+			app.detail.tab = 1
+			dir := mkMarker("package.json", `{"name":"web","scripts":{"build":"vite build"}}`)
+			if err := os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("lockfileVersion: 9\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			app.detail.form.ProjectDir = dir
+			app.detectProject()
+		})
+		shotSize("detail-build-python-"+mode.suffix, mode.dark, 1360, 1860, func() {
+			app.navTab = 0
+			app.openDetail(app.configs[0])
+			app.detail.tab = 1
+			app.detail.form.ProjectDir = mkMarker("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\n")
+			app.detectProject()
 		})
 		shotSize("detail-new-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 0

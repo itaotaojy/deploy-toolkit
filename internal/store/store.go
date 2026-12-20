@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS deploy_configs (
     build_type TEXT NOT NULL DEFAULT 'maven',
     build_cache INTEGER NOT NULL DEFAULT 1,
     build_offline INTEGER NOT NULL DEFAULT 0,
+    build_options TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -191,6 +192,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE deploy_configs ADD COLUMN build_type TEXT NOT NULL DEFAULT 'maven'",
 		"ALTER TABLE deploy_configs ADD COLUMN build_cache INTEGER NOT NULL DEFAULT 1",
 		"ALTER TABLE deploy_configs ADD COLUMN build_offline INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE deploy_configs ADD COLUMN build_options TEXT NOT NULL DEFAULT ''",
 	}
 	for _, q := range alter {
 		if _, err := s.db.Exec(q); err != nil {

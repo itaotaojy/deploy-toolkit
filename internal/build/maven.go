@@ -31,6 +31,19 @@ func (MavenPlugin) Detect(projectDir string) bool {
 
 func (MavenPlugin) Caps() Caps { return Caps{SkipTests: true, Threads: true, Modules: true} }
 
+func (MavenPlugin) ConfigSchema() []Field { return nil }
+
+func (MavenPlugin) Toolchains() []Toolchain {
+	return []Toolchain{{Kind: "maven", Name: "Maven", SettingKey: "maven_path", CacheDirs: []string{"~/.m2/repository"}, VersionArgs: []string{"--version"}}}
+}
+
+func (MavenPlugin) CacheDirs() []string { return []string{"~/.m2/repository"} }
+
+// Env 返回 Maven 相关环境注入（JAVA_HOME 覆盖）；MAVEN_OPTS 由 Run 内部处理。
+func (MavenPlugin) Env(req *BuildRequest) []EnvVar { return CommonEnv(req, "maven") }
+
+func (MavenPlugin) CacheKeyFiles() []string { return []string{"pom.xml"} }
+
 func (MavenPlugin) ListModules(projectDir, entryFile string) []string {
 	pom := filepath.Join(projectDir, strings.TrimSpace(entryFile))
 	if strings.TrimSpace(entryFile) == "" {
@@ -63,6 +76,8 @@ func (MavenPlugin) ComposeGoal(goal string, modules []string, forceClean bool) s
 
 // Run 执行构建：探测工具 → 组装参数 → RunTool → 可选清理守护进程。
 func (p MavenPlugin) Run(req *BuildRequest) error {
+	ctx, cancel := withBuildTimeout(req.Stop, req.Timeout)
+	defer cancel()
 	goal := p.ComposeGoal(req.Goal, req.Modules, req.ForceClean)
 	extra := SpeedArgs(goal, req.SkipTests, req.Threads)
 	extra = append(extra, OptionArgs(goal, req)...)
@@ -113,7 +128,7 @@ func (p MavenPlugin) Run(req *BuildRequest) error {
 		CurrentDir: req.ProjectDir,
 		Envs:       envs,
 		OnLine:     req.OnLine,
-		Stop:       req.Stop,
+		Stop:       ctx,
 	})
 
 	// 构建结束（成功 / 失败 / 中止）后可选清理 mvnd 守护进程，回收常驻内存。

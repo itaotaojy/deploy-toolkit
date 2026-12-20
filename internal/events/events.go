@@ -136,6 +136,23 @@ type DownloadUpdateCmd struct {
 	AssetName string
 }
 
+// ProbeToolchainCmd 设置页「工具链 → 检测」：探测指定工具链并回传版本。
+type ProbeToolchainCmd struct {
+	Kind string // gradle | go | node | python | maven
+	Path string // 当前输入框中的路径（可空=自动探测）
+}
+
+func (*ProbeToolchainCmd) commandKind() string { return "ProbeToolchain" }
+
+// ToolchainProbeResult 工具链检测结果（仅展示，不持久化）。
+type ToolchainProbeResult struct {
+	Kind    string
+	OK      bool
+	Message string
+}
+
+func (ToolchainProbeResult) eventKind() string { return "ToolchainProbeResult" }
+
 func (*TestHostCmd) commandKind() string        { return "TestHost" }
 func (*TestHostFormCmd) commandKind() string    { return "TestHostForm" }
 func (*ProbeAllHostsCmd) commandKind() string   { return "ProbeAllHosts" }

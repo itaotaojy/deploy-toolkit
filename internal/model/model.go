@@ -52,8 +52,10 @@ type DeployConfig struct {
 	BuildType    string   `json:"build_type"`
 	BuildCache   bool     `json:"build_cache"`
 	BuildOffline bool     `json:"build_offline"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	// BuildOptions 新构建插件（gradle/go/npm/python）的选项 JSON，结构由各插件 ConfigSchema 决定。
+	BuildOptions string `json:"build_options"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 // DeployRun 一次部署运行记录。

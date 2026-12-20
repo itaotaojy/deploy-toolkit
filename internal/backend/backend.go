@@ -112,6 +112,8 @@ func (b *Backend) dispatch(cmd events.Command) {
 		go b.checkUpdates()
 	case *events.DownloadUpdateCmd:
 		go b.downloadUpdate(c.AssetURL, c.AssetName)
+	case *events.ProbeToolchainCmd:
+		go b.probeToolchain(c.Kind, c.Path)
 	default:
 		slog.Warn("未知后台命令", "kind", cmd)
 	}
@@ -288,7 +290,10 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 	}
 	plugin := build.ByID(config.BuildType)
 	modules := splitCSV(config.BuildModules)
-	goal := plugin.ComposeGoal(config.BuildGoal, modules, forceClean)
+	buildDesc := fmt.Sprintf("type=%s dir=%s", plugin.ID(), config.ProjectDir)
+	if len(plugin.ConfigSchema()) == 0 {
+		buildDesc = "goal=" + plugin.ComposeGoal(config.BuildGoal, modules, forceClean)
+	}
 
 	runID, err := b.Deps.Store.CreateRun(config.ID, "build")
 	if err != nil {
@@ -314,8 +319,6 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 		defer b.Deps.RemoveStop(runID)
 		defer b.closeBuildLog(runID)
 
-		configured := b.settingString("maven_path")
-		javaHome := b.settingString("java_home")
 		label := ""
 		if forceClean {
 			label = "（强制 clean，全量重编译）"
@@ -334,26 +337,13 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 			}
 			targetDesc = "目标主机: " + strings.Join(names, "、")
 		}
-		b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 打包模式%s goal=%s dir=%s（%s）", label, goal, config.ProjectDir, targetDesc), events.LevelInfo)
+		b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 打包模式%s（%s）%s（%s）", label, plugin.Label(), buildDesc, targetDesc), events.LevelInfo)
 
-		req := &build.BuildRequest{
-			ProjectDir:     config.ProjectDir,
-			EntryFile:      config.PomPath,
-			Goal:           config.BuildGoal,
-			SkipTests:      config.SkipTests,
-			Threads:        config.BuildThreads,
-			Modules:        modules,
-			ForceClean:     forceClean,
-			ConfiguredTool: configured,
-			JavaHome:       javaHome,
-			HeapSize:       b.settingString("maven_heap"),
-			Offline:        config.BuildOffline,
-			BuildCache:     config.BuildCache,
-			StopDaemon:     b.settingBool("maven_stop_daemon", true),
-			OnLine: func(line string) {
-				b.writeBuildLine(runID, f, line, events.FromLine(line))
-			},
-			Stop: ctx,
+		req := build.RequestFromConfig(config, func(k string) string { return b.settingString(k) }, runID, func(line string) {
+			b.writeBuildLine(runID, f, line, events.FromLine(line))
+		}, ctx)
+		if forceClean {
+			req.ForceClean = true
 		}
 		if err := plugin.Run(req); err != nil {
 			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+err.Error(), events.LevelError)
@@ -370,6 +360,16 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 	}()
 	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
 	b.Deps.Evt <- events.Toast{OK: true, Message: "构建已启动 run=" + runID}
+}
+
+// probeToolchain 设置页「工具链 → 检测」：解析并执行 --version 后回传结果。
+func (b *Backend) probeToolchain(kind, path string) {
+	msg, err := build.ProbeToolchain(kind, path)
+	if err != nil {
+		b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, OK: false, Message: err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, OK: true, Message: msg}
 }
 
 // notifyBuildResult 仅打包结束后按通知规则分发（失败时附日志末尾）。

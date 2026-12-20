@@ -108,6 +108,9 @@ func (a *App) settingsPage(c *ui.Context) {
 				})
 			})
 
+			// ========== 工具链卡片（Gradle / Go / Node.js / Python） ==========
+			a.toolchainCard(c, p)
+
 			// ========== 系统通知卡片 ==========
 			a.notifyCard(c, p)
 
@@ -404,6 +407,10 @@ func (a *App) saveSettings() {
 	prefix := a.setEnvPrefix
 	loginShell := a.setLoginShell
 	notifyMode := a.setNotifyMode
+	gradlePath := a.setGradlePath
+	goPath := a.setGoPath
+	nodePath := a.setNodePath
+	pythonPath := a.setPythonPath
 	a.mu.Unlock()
 
 	set := func(key, val string) { _ = a.store.SetSetting(key, val) }
@@ -417,6 +424,10 @@ func (a *App) saveSettings() {
 	set("remote_env_prefix", prefix)
 	set("remote_login_shell", boolStr(loginShell))
 	set("notify_mode", notifyMode)
+	set("gradle_path", gradlePath)
+	set("go_path", goPath)
+	set("node_path", nodePath)
+	set("python_path", pythonPath)
 
 	a.be.Deps.Insecure.Store(insecure)
 	a.post(func() { a.toast("设置已保存", true) })

@@ -60,15 +60,15 @@
 
 ### P2 多技术栈构建
 
-- [ ] **T-B-01**（UI 先行）更新 `ui-design.md` 构建表单章节；配置详情页构建类型下拉 + 按类型动态表单（Gradle / Go / NPM / Python），新增截图用例。
-- [ ] **T-B-02** 扩展 `build.Plugin` 接口：`ConfigSchema / Toolchains / CacheDirs / Env / CacheKeyFiles`；公共命令执行层（wrapper 解析、Windows .cmd、进程树取消、超时、环境注入）。
-- [ ] **T-B-03** Gradle 插件：wrapper/系统 gradle、tasks、skip-tests、parallel、max-workers、offline、no-daemon、configuration-cache、heap、project-dir。
-- [ ] **T-B-04** Go 插件：packages、output、ldflags、flags、env（交叉编译）、run-tests、mod-mode、auto-toolchain、版本预检。
-- [ ] **T-B-05** NPM 插件：pm 自动识别、install-cmd、run、test-script、workspace、registry、args、缓存；Windows .cmd 兼容。
-- [ ] **T-B-06** Python 插件：解释器解析、auto-venv、pip/uv/poetry、requirements、build-cmd、test-cmd、缓存。
-- [ ] **T-B-07** 设置页「工具链」分组：gradle/go/node/python 路径 + 检测按钮（显示版本），保存到 settings。
-- [ ] **T-B-08** 项目识别 `build.Detect(dir)` + 产物 glob 建议 + 新建配置自动预填；`dtk build detect` CLI（如已有 CLI 骨架）。
-- [ ] **T-B-09** 失败摘要（退出码 + 最后 50 行）、日志行截断、单测覆盖四插件参数拼装 + 执行冒烟。
+- [x] **T-B-01**（UI 先行）更新 `ui-design.md` 构建表单章节；配置详情页构建类型下拉 + 按类型动态表单（Gradle / Go / NPM / Python），新增截图用例。
+- [x] **T-B-02** 扩展 `build.Plugin` 接口：`ConfigSchema / Toolchains / CacheDirs / Env / CacheKeyFiles`；公共命令执行层（wrapper 解析、Windows .cmd、进程树取消、超时、环境注入）。
+- [x] **T-B-03** Gradle 插件：wrapper/系统 gradle、tasks、skip-tests、parallel、max-workers、offline、no-daemon、configuration-cache、heap、project-dir。
+- [x] **T-B-04** Go 插件：packages、output、ldflags、flags、env（交叉编译）、run-tests、mod-mode、auto-toolchain、版本预检。
+- [x] **T-B-05** NPM 插件：pm 自动识别、install-cmd、run、test-script、workspace、registry、args、缓存；Windows .cmd 兼容。
+- [x] **T-B-06** Python 插件：解释器解析、auto-venv、pip/uv/poetry、requirements、build-cmd、test-cmd、缓存。
+- [x] **T-B-07** 设置页「工具链」分组：gradle/go/node/python 路径 + 检测按钮（显示版本），保存到 settings。
+- [x] **T-B-08** 项目识别 `build.Detect(dir)` + 产物 glob 建议 + 新建配置自动预填；`dtk build detect` CLI（如已有 CLI 骨架）。
+- [x] **T-B-09** 失败摘要（退出码 + 最后 50 行）、日志行截断、单测覆盖四插件参数拼装 + 执行冒烟。
 
 ### P3 Windows 服务模式
 
@@ -100,6 +100,6 @@
 |---|---|---|
 | Iter 1（已完成） | P0 UI 设计 + P1 通知：T-N-01/02/03 | `go vet/test` 通过；设置页可见通知渠道卡片，可新增/编辑/删除/发送测试到钉钉/企微/飞书/通用 Webhook；截图走查通过 |
 | Iter 2（已完成） | T-N-04~08 | 部署结束按规则推送到 IM；失败带摘要；发送记录可查可重发；旧 hook_url 迁移；系统 Toast 可用 |
-| Iter 3（下一步） | P2 构建：T-B-01~09 | 四种项目可识别、可构建、可取消；配置页动态表单截图通过 |
-| Iter 4 | P3 服务：T-S-01~07 | 安装为 Windows 服务后无人值守执行定时部署；GUI 卡片各状态正确；`--migrate` 数据可用 |
+| Iter 3（已完成） | P2 构建：T-B-01~09 | 四种项目可识别、可构建、可取消；配置页动态表单截图通过 |
+| Iter 4（下一步） | P3 服务：T-S-01~07 | 安装为 Windows 服务后无人值守执行定时部署；GUI 卡片各状态正确；`--migrate` 数据可用 |
 | Iter 5+ | P4 插件市场：T-P-01~07 | 示例插件从打包→安装→流水线执行全链路通过 |

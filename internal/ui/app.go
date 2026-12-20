@@ -125,7 +125,13 @@ type App struct {
 	setLogRetention    float64
 	setEnvPrefix       string
 	setLoginShell      bool
-	setNotifyMode      string // 任务结果通知：app=应用内弹窗 popup=Windows 弹窗 off=关闭
+	setNotifyMode      string // 任务结果通知：app=应用内弹窗 popup=Windows 弹窗 toast=系统 Toast off=关闭
+	setGradlePath      string // 工具链：Gradle 路径（留空自动探测）
+	setGoPath          string // 工具链：Go 路径
+	setNodePath        string // 工具链：Node.js 路径
+	setPythonPath      string // 工具链：Python 路径
+	// toolProbe 最近一次「检测」的结果：kind -> 展示文本（受 a.mu 保护，不持久化）
+	toolProbe map[string]string
 
 	// ---------- 主机管理内联编辑表单 ----------
 	editingHost bool
@@ -417,6 +423,18 @@ func (a *App) apply(evt events.UiEvent) {
 			a.detail.browseEntries = entries
 		})
 
+	case events.ToolchainProbeResult:
+		if a.toolProbe == nil {
+			a.toolProbe = map[string]string{}
+		}
+		if e.OK {
+			a.toolProbe[e.Kind] = "✓ " + e.Message
+			a.setToastLocked("检测通过："+e.Message, true)
+		} else {
+			a.toolProbe[e.Kind] = "✗ " + e.Message
+			a.setToastLocked("检测失败："+e.Message, false)
+		}
+
 	case events.UpdateCheckResult:
 		// “检查更新”结果：写入设置页版本更新状态，并弹一条 toast
 		a.upd.checking = false
@@ -572,6 +590,10 @@ func (a *App) loadSettingsForm() {
 	a.setJavaHome = get("java_home", "")
 	a.setMavenHeap = get("maven_heap", "")
 	a.setMavenStopDaemon = get("maven_stop_daemon", "1") == "1"
+	a.setGradlePath = get("gradle_path", "")
+	a.setGoPath = get("go_path", "")
+	a.setNodePath = get("node_path", "")
+	a.setPythonPath = get("python_path", "")
 	a.setLogRetention = float64(a.settingInt("log_retention_days", 14))
 	a.setEnvPrefix = get("remote_env_prefix", "")
 	a.setLoginShell = get("remote_login_shell", "1") == "1"

@@ -88,6 +88,14 @@ type detailState struct {
 	notifyRules    map[string]notifyRuleEdit // 事件 -> 可编辑规则（事件列表见 notify.AllEvents）
 	notifyRulesFor string                    // 已加载规则的配置 ID
 	notifyRulesErr string                    // 读取通知规则失败信息
+
+	// ---------- 构建（多技术栈）状态 ----------
+	buildOpts     map[string]any    // 当前构建类型的动态表单态（键同 build.Field.Key）
+	buildOptsType string            // buildOpts 对应的构建插件 ID
+	detectResults []build.Detection // 最近一次「重新识别」的候选结果
+	detectPick    string            // 多候选时下拉选中的候选文案
+	detectNote    string            // 识别/应用建议后的附加提示
+	artifactHint  string            // 当前构建类型的默认产物 glob 提示
 }
 
 // entryTargetForm 可编辑的目标主机（主机 + 远程目录）。
@@ -143,6 +151,18 @@ type configForm struct {
 	After        string  // 多行文本：每行一条命令
 }
 
+// initBuildOpts 按当前配置的构建类型与 build_options 初始化动态表单态。
+func (a *App) initBuildOpts() {
+	f := a.detail.form
+	plugin := build.ByID(f.BuildType)
+	a.detail.buildOpts = build.FormFromJSON(plugin.ConfigSchema(), a.detail.cfg.BuildOptions)
+	a.detail.buildOptsType = plugin.ID()
+	a.detail.artifactHint = plugin.ArtifactHint()
+	a.detail.detectResults = nil
+	a.detail.detectPick = ""
+	a.detail.detectNote = ""
+}
+
 // openDetail 进入某个部署配置的详情页，并同步加载关联数据与该配置最近一次运行的日志。
 func (a *App) openDetail(cfg model.DeployConfig) {
 	a.detailOpen = true
@@ -153,6 +173,7 @@ func (a *App) openDetail(cfg model.DeployConfig) {
 		autoScroll:      true,
 		newSchedEnabled: true,
 	}
+	a.initBuildOpts()
 	// 从存储加载产物品目 / 日志源 / 当前配置的运行记录 / 定时任务
 	a.refreshDetailData()
 	a.loadEntryForms()
@@ -250,6 +271,8 @@ func (a *App) browseProjectDir(f *configForm) {
 		return
 	}
 	f.ProjectDir = paths[0]
+	// 选择目录后自动执行一次项目识别（US-B1）
+	a.detectProject()
 }
 
 // applyEntryDrops 按待删除清单过滤条目与目标主机。必须在整帧渲染结束后调用，
@@ -1045,6 +1068,17 @@ func (a *App) saveDetailConfig() {
 		}
 	}
 	updated := formToConfig(a.detail.cfg, f)
+	// 新构建插件：校验并序列化动态选项；Maven 保持旧列，清空 build_options
+	if schema := build.ByID(updated.BuildType).ConfigSchema(); len(schema) > 0 {
+		optsJSON, oerr := build.JSONFromForm(schema, a.detail.buildOpts)
+		if oerr != nil {
+			a.toast("构建选项校验失败："+oerr.Error(), false)
+			return
+		}
+		updated.BuildOptions = optsJSON
+	} else {
+		updated.BuildOptions = ""
+	}
 	if err := a.store.UpsertConfig(&updated); err != nil {
 		a.toast("保存配置失败: "+err.Error(), false)
 		return
@@ -1068,6 +1102,7 @@ func (a *App) saveDetailConfig() {
 	a.loadEntryForms()
 	a.initTargetSelection()
 	a.detail.form = configToForm(a.detail.cfg)
+	a.initBuildOpts()
 	a.toast("配置已保存", true)
 }
 
@@ -1092,37 +1127,22 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			// ===== 基础信息卡片 =====
 			basic := p.card(ui.Column(c.Key("dc-basic"))).FillWidth().Gap(12).Padding(18, 20)
 			basic.Children(func() {
-				sectionTitle(c, p, "dc-basic-head", "基础信息", "名称、项目目录、构建 goal 与选项", iconSliders)
+				sectionTitle(c, p, "dc-basic-head", "基础信息", "名称、项目目录与构建方式（按技术栈动态显示选项）", iconSliders)
 				a.detailField(c, t, "名称", func() ui.Element {
 					return ui.TextInput(c.Key("dc-name"), &f.Name).FillWidth()
 				})
 				a.detailField(c, t, "项目目录", func() ui.Element {
 					return ui.Row(c.Key("dc-dir-row")).Gap(10).AlignItems(ui.Center).Children(func() {
 						ui.TextInput(c.Key("dc-dir"), &f.ProjectDir).Placeholder("本地项目根目录，例如 D:\\code\\my-app").Grow(1)
-						if appBtn(c, p, "dc-dir-browse", "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从文件夹选择项目目录"}).Clicked() {
+						if appBtn(c, p, "dc-dir-browse", "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从文件夹选择项目目录（选择后自动识别技术栈）"}).Clicked() {
 							a.browseProjectDir(f)
+						}
+						if appBtn(c, p, "dc-dir-detect", "重新识别", btnOpts{kind: btnSecondary, small: true, tip: "扫描项目目录及最多 3 层子目录，识别 Gradle/Go/NPM/Python/Maven 并填入建议值"}).Clicked() {
+							a.detectProject()
 						}
 					})
 				})
-				a.detailField(c, t, "构建 goal", func() ui.Element {
-					return ui.TextInput(c.Key("dc-goal"), &f.BuildGoal).Placeholder("例如 clean package").FillWidth()
-				})
-				a.detailField(c, t, "构建选项", func() ui.Element {
-					return ui.Column(c.Key("dc-buildopts-col")).Gap(6).Children(func() {
-						ui.Row(c.Key("dc-buildopts")).Gap(16).AlignItems(ui.Center).Wrap().Children(func() {
-							ui.Checkbox(c.Key("dc-skiptests"), &f.SkipTests, "跳过单元测试")
-							ui.Checkbox(c.Key("dc-backup"), &f.Backup, "上传前备份旧产物")
-							ui.Checkbox(c.Key("dc-cache"), &f.BuildCache, "构建缓存")
-							ui.Checkbox(c.Key("dc-offline"), &f.BuildOffline, "离线构建（-o）")
-						})
-						ui.Text(c.Key("dc-buildopts-hint"), "构建缓存复用未改动模块产物，需在项目 .mvn/extensions.xml 声明 Maven Build Cache 扩展；离线模式只使用本地仓库依赖。").
-							FontSize(11.5).TextColor(p.TextMuted)
-					})
-				})
-				a.detailField(c, t, "构建线程", func() ui.Element {
-					ui.Text(c.Key("dc-threads-hint"), "0 表示跟随构建工具默认").FontSize(11.5).TextColor(p.TextMuted)
-					return ui.NumberInput(c.Key("dc-threads"), &f.BuildThreads, 0, 64, 1).Width(140)
-				})
+				a.detailBuildSection(c, t, p)
 			})
 
 			// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====

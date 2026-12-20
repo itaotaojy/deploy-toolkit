@@ -330,31 +330,18 @@ func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEnt
 	}
 
 	// ---- BUILD ----
-	javaHome := deps.settingString("java_home", "")
 	if skipBuild {
 		logLine(deps, runID, rl, "[BUILD] 已跳过构建（skip-build）", events.LevelInfo)
 	} else {
 		plugin := build.ByID(config.BuildType)
-		logLine(deps, runID, rl, fmt.Sprintf("[BUILD] 构建开始（%s）goal=%s", plugin.Label(), strings.TrimSpace(config.BuildGoal)), events.LevelInfo)
-		modules := splitCSV(config.BuildModules)
-		req := &build.BuildRequest{
-			ProjectDir:     config.ProjectDir,
-			EntryFile:      config.PomPath,
-			Goal:           config.BuildGoal,
-			SkipTests:      config.SkipTests,
-			Threads:        config.BuildThreads,
-			Modules:        modules,
-			ConfiguredTool: deps.settingString("maven_path", ""),
-			JavaHome:       javaHome,
-			HeapSize:       deps.settingString("maven_heap", ""),
-			Offline:        config.BuildOffline,
-			BuildCache:     config.BuildCache,
-			StopDaemon:     deps.settingBool("maven_stop_daemon", true),
-			OnLine: func(line string) {
-				logLine(deps, runID, rl, line, events.FromLine(line))
-			},
-			Stop: ctx,
+		desc := fmt.Sprintf("type=%s dir=%s", plugin.ID(), config.ProjectDir)
+		if len(plugin.ConfigSchema()) == 0 {
+			desc = "goal=" + strings.TrimSpace(config.BuildGoal)
 		}
+		logLine(deps, runID, rl, fmt.Sprintf("[BUILD] 构建开始（%s）%s", plugin.Label(), desc), events.LevelInfo)
+		req := build.RequestFromConfig(config, func(k string) string { return deps.settingString(k, "") }, runID, func(line string) {
+			logLine(deps, runID, rl, line, events.FromLine(line))
+		}, ctx)
 		if err := plugin.Run(req); err != nil {
 			return nil, fmt.Errorf("[BUILD] %w", err)
 		}

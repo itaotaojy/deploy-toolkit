@@ -16,7 +16,7 @@ import (
 func (s *Store) ListConfigs() ([]model.DeployConfig, error) {
 	rows, err := s.db.Query(`SELECT id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
-		build_threads,build_modules,build_type,build_cache,build_offline,created_at,updated_at
+		build_threads,build_modules,build_type,build_cache,build_offline,build_options,created_at,updated_at
 		FROM deploy_configs ORDER BY name`)
 	if err != nil {
 		slog.Error("list_configs 失败", "err", err)
@@ -41,7 +41,7 @@ func scanConfig(r rowScanner) (model.DeployConfig, error) {
 	var buildThreads sql.NullInt64
 	if err := r.Scan(&c.ID, &c.Name, &c.ProjectDir, &c.BuildGoal, &c.PomPath, &c.ArtifactGlob, &artifactPath,
 		&c.RemotePath, &backup, &c.MaxParallel, &beforeJSON, &afterJSON, &c.HealthCmd, &c.LogPath,
-		&hookURL, &skipTests, &buildThreads, &buildModules, &buildType, &buildCache, &buildOffline, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&hookURL, &skipTests, &buildThreads, &buildModules, &buildType, &buildCache, &buildOffline, &c.BuildOptions, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return c, fmt.Errorf("读取部署配置失败: %w", err)
 	}
 	c.ArtifactPath = artifactPath
@@ -92,8 +92,8 @@ func (s *Store) UpsertConfig(c *model.DeployConfig) error {
 	_, err = tx.Exec(
 		`INSERT INTO deploy_configs (id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		 remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
-		 build_threads,build_modules,build_type,build_cache,build_offline,created_at,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 build_threads,build_modules,build_type,build_cache,build_offline,build_options,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, project_dir=excluded.project_dir,
 		   build_goal=excluded.build_goal, pom_path=excluded.pom_path, artifact_glob=excluded.artifact_glob,
 		   artifact_path=excluded.artifact_path, remote_path=excluded.remote_path, backup=excluded.backup,
@@ -101,11 +101,11 @@ func (s *Store) UpsertConfig(c *model.DeployConfig) error {
 		   health_cmd=excluded.health_cmd, log_path=excluded.log_path, hook_url=excluded.hook_url,
 		   skip_tests=excluded.skip_tests, build_threads=excluded.build_threads, build_modules=excluded.build_modules,
 		   build_type=excluded.build_type, build_cache=excluded.build_cache, build_offline=excluded.build_offline,
-		   updated_at=excluded.updated_at`,
+		   build_options=excluded.build_options, updated_at=excluded.updated_at`,
 		c.ID, c.Name, c.ProjectDir, c.BuildGoal, c.PomPath, c.ArtifactGlob, c.ArtifactPath,
 		c.RemotePath, boolToInt(c.Backup), c.MaxParallel, string(before), string(after),
 		c.HealthCmd, c.LogPath, c.HookURL, boolToInt(c.SkipTests), c.BuildThreads, c.BuildModules,
-		c.BuildType, boolToInt(c.BuildCache), boolToInt(c.BuildOffline), created, now(),
+		c.BuildType, boolToInt(c.BuildCache), boolToInt(c.BuildOffline), c.BuildOptions, created, now(),
 	)
 	if err != nil {
 		slog.Error("upsert_config 失败", "name", c.Name, "err", err)

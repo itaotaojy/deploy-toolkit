@@ -191,84 +191,63 @@
 
 ## 4. 模块二：多技术栈构建（P2）
 
-### 4.1 配置表单：构建区动态渲染
+### 4.1 配置表单：构建区动态渲染（T-B-01，Iter 3 定稿）
 
-位置：`detailConfigTab` 中现有「构建」分组。第一行「构建类型」下拉，选项来自 `build.All()`：Maven、Gradle、Go、NPM（pnpm/yarn）、Python。切换类型时保留通用字段（项目目录/产物路径/构建选项中的「构建缓存」「离线/离线模式」），按类型显隐专用字段。所有字段值仍保存在 `configForm`（新增对应字段并写入 `config.Extra` 或专列，见功能设计）。
+位置：`detailConfigTab`「基础信息」卡片内，名称 / 项目目录之后，部署目标卡片之前。构建参数采用**模式驱动（schema-driven）**：每个构建插件通过 `ConfigSchema()` 声明字段（`bool / enum / int / string / list / map`），UI 按字段类型统一渲染，不再为每种工具手写一套控件。
 
-通用行（所有类型可见）：
+**识别与切换**
 
-| 标签 | 控件 | 说明 |
+| 控件 | 位置 | 行为 |
 |---|---|---|
-| 构建类型 | `Select` | 选择构建工具 |
-| 项目目录 | `TextInput` | 相对项目根，留空为根目录（Gradle/Go/NPM/Python 均适用） |
-| 产物路径（glob） | `TextInput` + 右侧「识别」按钮 | 占位提示随类型变化；点击「识别」调用 `build.Detect` 重新建议 |
-| 执行超时 | `NumberInput` 秒 | 已有 `exec_timeout` 语义 |
+| 项目目录 +「浏览」 | 基础信息 | 选择目录后自动执行一次识别（`build.Detect`，扫描根目录及最多 3 层子目录，跳过 `node_modules/.git/vendor/target/dist`） |
+| 「重新识别」按钮 | 项目目录行右侧 | 手动重新识别；未填目录时 toast「请先填写项目目录」 |
+| 识别结果条 | 项目目录下一行（`p.inset`） | 单候选：`识别到：Gradle（build.gradle.kts）· 已应用建议`；多候选：`识别到 N 个构建工具` + `Select` 候选（`类型 · 相对目录`）+「应用建议」按钮；无候选：`未识别到常见构建工具，可手动选择构建类型` |
+| 构建类型 | `Select` | 选项来自 `build.All()`：`Maven / Gradle / Go / NPM / Python`；切换类型时按新插件 schema 初始化默认值（Maven 保留原有 goal/选项/线程表单） |
+| 建议产物行 | 构建字段下方（`p.inset` 细条或 hint 文本） | `默认产物：<ArtifactHint()>`，如 `dist/**`、`build/libs/*.jar`、`bin/*`；识别后同步展示 `建议产物：…`，用户可复制到部署目标的产物 glob |
 
-按类型的专用行：
+**Maven（原有表单保持不变）**：构建 goal、构建选项（跳过测试 / 上传前备份 / 构建缓存 / 离线构建）、构建线程。
 
-**Gradle**
+**新四类插件动态表单**（字段清单以 `build.Plugin.ConfigSchema()` 为准，字段中文标签与控件映射）：
 
-| 标签 | 控件 | 默认 |
+| 字段类型 | 控件 | 交互约定 |
 |---|---|---|
-| Gradle 任务 | `TextInput`，占位 `build`（空格分隔） | `build` |
-| Gradle 选项 | Checkbox 组：跳过测试（`-x test`）、并行（`--parallel`）、离线（`--offline`）、无守护进程（`--no-daemon`，默认开）、配置缓存（`--configuration-cache`） | 无守护进程=开 |
-| 最大 Worker | `NumberInput`，0=Gradle 默认 | 0 |
-| JVM 堆 | `TextInput`，占位 `-Xmx1g` | 空 |
-| 使用项目 Wrapper | `Switch`，默认开 | 开（检测 `gradlew`，不存在则回退系统 gradle） |
+| `bool` | `Checkbox` | 写回布尔值 |
+| `enum` | `Select` | 选项来自 `Field.Options`，默认 `Field.Default` |
+| `int` | `NumberInput`（带 Min/Max） | 0 或空表示跟随工具默认；越界在保存时 toast 校验错误 |
+| `string` | `TextInput` | placeholder 提示示例 |
+| `list` | `TextInput` | 逗号或换行分隔；保存时拆为 `[]string` |
+| `map` | `TextInput`（多行） | 每行 `KEY=VALUE`，用于插件 `env`；保存时解析为 `map[string]string`，格式错误 toast `「环境变量」第 N 行格式应为 KEY=VALUE` |
 
-**Go**
+表单布局：两列栅格（`formCol`），每列宽约 50%，标签在上、控件在下；`bool` 字段可与相邻项同行；每个字段下方一行 11.5px 灰字 hint（来自 `Field.Hint`）。全部字段写入 `deploy_configs.build_options`（JSON），与 Maven 旧列互不影响。
 
-| 标签 | 控件 | 默认 |
-|---|---|---|
-| 构建包 | `TextInput`，占位 `./...` 或 `./cmd/app` | `./cmd/...`（识别后回填） |
-| 输出文件 | `TextInput`，占位 `bin/app`（单包构建时） | 空 |
-| ldflags | `TextInput`，占位 `-s -w -X main.version=...` | 空 |
-| 构建标签/参数 | `TextInput`，占位 `-trimpath -tags=prod` | `-trimpath` |
-| 环境变量 | `TextInput`，`KEY=VALUE;KEY2=VALUE2`，占位 `GOOS=linux;GOARCH=amd64` | 空 |
-| 运行测试 | `Checkbox`（`go test ./...`） | 关 |
-| 模块模式 | `Select`：默认 / readonly / vendor | 默认 |
-| 自动下载工具链 | `Checkbox`（`GOTOOLCHAIN=auto`） | 关 |
+各插件字段（与 `docs/func-design-scope4.md` 2.4 一致，均含通用 `working-directory / timeout(分钟) / env / extra-args`）：
 
-**NPM**
+- **Gradle**：`tasks`(list, 默认 `build`)、`skip-tests`、`parallel`、`max-workers`(int 1–64)、`offline`、`no-daemon`(默认开)、`configuration-cache`、`heap`、`project-dir`、`args`(list)。
+- **Go**：`packages`(list, 默认 `./...`)、`output`、`ldflags`、`flags`(list)、`env`(map)、`run-tests`、`test-args`(list)、`mod-mode`(enum `default/vendor/readonly`)、`auto-toolchain`(默认开)、`extra-args`(list)。
+- **NPM**：`pm`(enum `auto/npm/pnpm/yarn`)、`install-cmd`、`run`(默认 `build`)、`test-script`、`workspace`、`registry`、`args`(list)、`cache`(默认开)、`node-version-min`、`extra-args`(list)。
+- **Python**：`python`、`auto-venv`(默认开)、`installer`(enum `pip/uv/poetry`)、`requirements`、`install-args`(list)、`build-cmd`、`test-cmd`、`cache`(默认开)、`extra-args`(list)。
 
-| 标签 | 控件 | 默认 |
-|---|---|---|
-| 包管理器 | `Select`：自动识别 / pnpm / yarn / npm | 自动识别 |
-| 安装命令 | `Select`：`ci`（推荐）/ `install` | `ci` |
-| 构建脚本 | `TextInput`，占位 `build` | `build` |
-| 测试脚本 | `TextInput`，占位 `test`（留空不执行） | 空 |
-| 额外参数 | `TextInput`，占位 `--mode production` | 空 |
-| Workspace | `TextInput`，占位 `packages/*`（仅 pnpm/yarn） | 空 |
-| Registry | `TextInput`，占位 `https://registry.npmmirror.com` | 空 |
+**保存校验**：保存配置时 `build.OptionsFromForm` 做类型/范围/枚举校验，失败 toast 具体字段名且不落库。
 
-**Python**
+### 4.2 设置页「工具链」卡片（T-B-07）
 
-| 标签 | 控件 | 默认 |
-|---|---|---|
-| 解释器 | `TextInput`，占位 `python`（留空自动探测 python3/python） | 空 |
-| 环境管理 | `Select`：自动 Venv / 系统 Python / pip / uv / Poetry | 自动 Venv |
-| Python 版本 | `TextInput`，占位 `3.12`（仅 auto-venv 生效） | 空 |
-| 依赖文件 | `TextInput`，占位 `requirements.txt` | 自动探测 |
-| 构建命令 | `TextInput`，占位 `python -m build` | `python -m build` |
-| 测试命令 | `TextInput`，占位 `pytest -q` | 空 |
-| 额外 pip 参数 | `TextInput`，占位 `--index-url ...` | 空 |
+在「基础设置」卡片之后新增独立卡片「工具链」（沿用 `p.card` + `sectionTitle(..., "工具链", "指定各构建工具的位置；留空自动探测（wrapper / PATH）", iconSliders)`），「基础设置」内的 Maven 路径 / JAVA_HOME / 堆上限保持原位。
 
-### 4.2 设置页「工具链」分组
+每行结构（`ui.Row`，高约 44）：工具名（宽 90）｜路径 `TextInput`（`Grow(1)`，placeholder「留空自动探测（wrapper / PATH）」）｜结果文本（最宽 260，单行省略，带 Tooltip）｜「检测」按钮（`btnSecondary small`）。
 
-在基础设置卡片内新增分区（或独立卡片）「构建工具链」，标题行 `sectionTitle(..., "构建工具链", "指定各构建工具的路径；留空则从 PATH 与常见安装目录自动探测", iconSliders)`。
+| 工具 | 设置键 | 检测命令 | 结果示例 |
+|---|---|---|---|
+| Gradle | `gradle_path` | `gradle --version`（或配置指向的路径） | `✓ Gradle 8.7` / `✗ 未找到 Gradle（已尝试…）` |
+| Go | `go_path` | `go version` | `✓ go version go1.22.3 windows/amd64` |
+| Node.js | `node_path` | `node --version` | `✓ v20.11.0` |
+| Python | `python_path` | `python --version` | `✓ Python 3.11.4` |
 
-每行：工具名（固定宽 80）｜路径 `TextInput`（占位「留空自动探测」）｜状态 `chip`（已检测到 go1.x / 未检测到）｜「检测」按钮。工具：Gradle、Go、Node.js、Python（Maven/Java 保留在原有位置）。
+- 点击「检测」：`a.send(&events.ProbeToolchainCmd{Kind, Path})` → 后台探测（5–8s 超时）→ `ToolchainProbeResult{Kind, OK, Message}` → 更新该行结果文本并 toast；结果不持久化。
+- 修改路径后需点击「保存设置」，与基础设置共用底部保存按钮。
 
-- 点击「检测」：后台 `exec.LookPath` + `<cmd> --version`（5s 超时），更新状态 chip 与 `toast`；状态不持久化缓存，仅展示最近一次检测结果。
-- 路径保存在 settings：`gradle_path`、`go_path`、`node_path`、`python_path`。
+### 4.3 新建配置：项目识别（轻量）
 
-### 4.3 新建配置：项目识别向导（轻量）
-
-现有「新建配置」弹窗在填写「项目目录」失焦或点击「识别项目」按钮后：
-
-- 弹窗内出现一个 `p.inset` 识别结果条：`已识别：Gradle 项目（build.gradle.kts）· 建议产物 build/libs/*.jar`；
-- 「应用建议」按钮一键回填构建类型、构建任务、产物 glob；
-- 识别不到时展示：「未识别到常见构建工具，可手动选择构建类型」。
+不新增独立向导弹窗：新建配置进入详情页后，在「项目目录」填入或浏览选择目录即自动识别，结果条与「应用建议」按钮即 4.1 所述；「应用建议」回填构建类型、该类型默认选项与建议产物提示。识别不到时不阻塞保存。
 
 ---
 
@@ -481,8 +460,8 @@
 | `settings_notify_form` | 新增渠道内联表单展开、含校验错误 | ✅ Iter 1 已实现 |
 | `settings_notify_records` | 通知记录列表（成功/失败/重试中） | ✅ Iter 2 已实现 |
 | `settings_service_states` | 后台服务卡片四种状态点（未安装/已停止/运行中/异常） | P3 |
-| `settings_toolchains` | 工具链分组（Gradle/Go/Node/Python 检测状态） | P2 |
-| `detail_build_gradle` / `_go` / `_npm` / `_python` | 配置详情构建区四种动态表单 | P2 |
+| `settings_toolchains` | 工具链分组（Gradle/Go/Node/Python 检测状态） | ✅ Iter 3 已实现 |
+| `detail_build_gradle` / `_go` / `_npm` / `_python` | 配置详情构建区四种动态表单（真实项目目录识别驱动） | ✅ Iter 3 已实现 |
 | `detail_notify_tab` | 配置详情「通知」页签 | ✅ Iter 2 已实现 |
 | `plugins_page` | 插件页（已安装 + 市场卡片 + 筛选） | P4 |
 | `plugins_empty` | 插件页空状态 / 索引不可用 | P4 |
