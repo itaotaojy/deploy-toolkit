@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS notify_logs (
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
+    not_before TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -413,10 +414,10 @@ func (s *Store) CreateNotifyLog(l *model.NotifyLog) error {
 	l.CreatedAt = nowTS
 	l.UpdatedAt = nowTS
 	_, err := s.db.Exec(
-		`INSERT INTO notify_logs (id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,created_at,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO notify_logs (id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		l.ID, l.ChannelID, l.ChannelName, l.ConfigID, l.RunID, l.Event, l.Title, l.Body,
-		l.Status, l.Attempts, l.LastError, l.CreatedAt, l.UpdatedAt,
+		l.Status, l.Attempts, l.LastError, l.NotBefore, l.CreatedAt, l.UpdatedAt,
 	)
 	if err != nil {
 		slog.Error("create_notify_log 失败", "channel", l.ChannelID, "err", err)
@@ -429,11 +430,11 @@ func (s *Store) CreateNotifyLog(l *model.NotifyLog) error {
 
 // GetNotifyLog 按 ID 取一条通知记录。
 func (s *Store) GetNotifyLog(id string) (*model.NotifyLog, error) {
-	row := s.db.QueryRow(`SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,created_at,updated_at
+	row := s.db.QueryRow(`SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,created_at,updated_at
 		FROM notify_logs WHERE id=?`, id)
 	var l model.NotifyLog
 	if err := row.Scan(&l.ID, &l.ChannelID, &l.ChannelName, &l.ConfigID, &l.RunID, &l.Event, &l.Title, &l.Body,
-		&l.Status, &l.Attempts, &l.LastError, &l.CreatedAt, &l.UpdatedAt); err != nil {
+		&l.Status, &l.Attempts, &l.LastError, &l.NotBefore, &l.CreatedAt, &l.UpdatedAt); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -455,17 +456,17 @@ func (s *Store) UpdateNotifyLogResult(id, status string, attempts int, lastErr s
 }
 
 // ListNotifyLogs 最近的发送记录（按创建时间倒序）；status 为空返回全部，否则按状态过滤
-// （"pending" 同时包含 pending 与 retrying）。
+// （"pending" 同时包含 pending、retrying 与 deferred，供扫描恢复使用）。
 func (s *Store) ListNotifyLogs(limit int, status string) ([]model.NotifyLog, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	query := `SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,created_at,updated_at
+	query := `SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,created_at,updated_at
 		FROM notify_logs`
 	var args []any
 	switch status {
 	case "pending":
-		query += ` WHERE status IN ('pending','retrying')`
+		query += ` WHERE status IN ('pending','retrying','deferred')`
 	case "success", "failed":
 		query += ` WHERE status=?`
 		args = append(args, status)
@@ -481,7 +482,7 @@ func (s *Store) ListNotifyLogs(limit int, status string) ([]model.NotifyLog, err
 	for rows.Next() {
 		var l model.NotifyLog
 		if err := rows.Scan(&l.ID, &l.ChannelID, &l.ChannelName, &l.ConfigID, &l.RunID, &l.Event, &l.Title, &l.Body,
-			&l.Status, &l.Attempts, &l.LastError, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			&l.Status, &l.Attempts, &l.LastError, &l.NotBefore, &l.CreatedAt, &l.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("读取通知记录失败: %w", err)
 		}
 		out = append(out, l)
@@ -489,15 +490,15 @@ func (s *Store) ListNotifyLogs(limit int, status string) ([]model.NotifyLog, err
 	return out, rows.Err()
 }
 
-// PendingNotifyLogs 待发送 / 重试中的记录（调度器启动恢复与兜底扫描使用）。
+// PendingNotifyLogs 待发送 / 重试中 / 静默暂缓的记录（调度器启动恢复与兜底扫描使用）。
 func (s *Store) PendingNotifyLogs() ([]model.NotifyLog, error) {
-	return s.ListNotifyLogs(100, "pending")
+	return s.ListNotifyLogs(200, "pending")
 }
 
-// ResetNotifyLogForRetry 把一条失败记录重置为待发送（attempts 归零），用于手动重发。
+// ResetNotifyLogForRetry 把一条失败记录重置为待发送（attempts 归零、清除 not_before），用于手动重发。
 func (s *Store) ResetNotifyLogForRetry(id string) error {
 	_, err := s.db.Exec(
-		"UPDATE notify_logs SET status='pending', attempts=0, last_error='', updated_at=? WHERE id=?", now(), id)
+		"UPDATE notify_logs SET status='pending', attempts=0, last_error='', not_before='', updated_at=? WHERE id=?", now(), id)
 	if err != nil {
 		return fmt.Errorf("重置通知记录失败: %w", err)
 	}

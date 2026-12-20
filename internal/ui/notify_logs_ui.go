@@ -33,9 +33,19 @@ func notifyLogStatusStyle(p appPalette, status string) (label string, fg, bg ui.
 		return "失败", p.DangerText, p.DangerSoft
 	case "retrying":
 		return "重试中", p.WarningText, p.WarningSoft
+	case "deferred":
+		return "已暂缓", p.WarningText, p.WarningSoft
 	default:
 		return "排队中", p.AccentTextSoft, p.AccentSoft
 	}
+}
+
+// deferredSendHint 静默暂缓记录的预计合并发送时间提示（如 "预计 07:00 后合并发送 · "）。
+func deferredSendHint(notBefore string) string {
+	if len(notBefore) >= 16 && notBefore[10] == ' ' && notBefore[13] == ':' {
+		return "预计 " + notBefore[11:16] + " 后合并发送 · "
+	}
+	return "静默时段结束后合并发送 · "
 }
 
 // shortLogTime 把 "2006-01-02 15:04:05" 缩短为 "01-02 15:04:05"。
@@ -160,6 +170,8 @@ func (a *App) notifyLogRow(c *ui.Context, p appPalette, lg model.NotifyLog) {
 		if lg.LastError != "" {
 			sub = lg.LastError
 			subColor = p.DangerText
+		} else if lg.Status == "deferred" {
+			sub = deferredSendHint(lg.NotBefore) + sub
 		}
 		if sub != "" {
 			ui.Text(c.Key("nlog-sub-"+lg.ID), sub).FontSize(11.5).TextColor(subColor).SingleLine().Tooltip(sub)

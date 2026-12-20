@@ -121,6 +121,9 @@ func (a *App) settingsPage(c *ui.Context) {
 			// ========== 通知记录卡片（最近发送结果与失败重发） ==========
 			a.notifyLogsCard(c, p)
 
+			// ========== 通知发送策略卡片（静默时段 / 限流队列 / 超长截断，T-N-09） ==========
+			a.notifyPolicyCard(c, p)
+
 			// ========== 后台服务卡片（Windows 服务安装/启停/卸载） ==========
 			a.serviceCard(c, p)
 

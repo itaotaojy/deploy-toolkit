@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 渠道类型（与 model.NotifyKind* 保持一致）。
@@ -194,6 +195,8 @@ func buildRequest(ch Channel, title, text string, now time.Time) (endpoint strin
 			full = title + "\n" + text
 		}
 	}
+	// 超长消息按渠道上限截断（保留头部，通知记录中仍保留完整正文）
+	full = TruncateMessage(ch.Kind, ch.MsgFormat, full)
 	rawURL := strings.TrimSpace(ch.URL)
 	if u, e := url.Parse(rawURL); e != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", nil, nil, fmt.Errorf("消息地址必须以 http:// 或 https:// 开头")
@@ -261,7 +264,7 @@ func buildRequest(ch Channel, title, text string, now time.Time) (endpoint strin
 						map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": content}},
 					},
 					"header": map[string]any{
-						"title":    map[string]any{"tag": "plain_text", "content": title},
+						"title":    map[string]any{"tag": "plain_text", "content": truncateRunes(title, 80)},
 						"template": "blue",
 					},
 				},
@@ -301,4 +304,51 @@ func buildRequest(ch Channel, title, text string, now time.Time) (endpoint strin
 		}
 	}
 	return rawURL, payload, headers, nil
+}
+
+// TruncationSuffix 超长消息截断后追加到末尾的提示（保留头部，完整正文见通知记录）。
+const TruncationSuffix = "\n…（已截断，完整内容见通知记录）"
+
+// ChannelContentLimit 返回渠道消息正文的字节上限（0 表示不截断）：
+// 企业微信 markdown 4096 / text 2048；钉钉 18000；飞书 20000；通用 Webhook 不截断。
+func ChannelContentLimit(kind, msgFormat string) int {
+	switch kind {
+	case KindWeCom:
+		if strings.EqualFold(msgFormat, "markdown") {
+			return 4096
+		}
+		return 2048
+	case KindDingTalk:
+		return 18000
+	case KindFeishu:
+		return 20000
+	default:
+		return 0
+	}
+}
+
+// TruncateMessage 按渠道上限截断完整消息（标题 + 正文），保留开头并在 UTF-8 字符边界截断，
+// 末尾追加 TruncationSuffix。未超限或渠道不限长时原样返回。
+func TruncateMessage(kind, msgFormat, full string) string {
+	limit := ChannelContentLimit(kind, msgFormat)
+	if limit <= 0 || len(full) <= limit {
+		return full
+	}
+	cut := limit - len(TruncationSuffix)
+	if cut < 0 {
+		cut = 0
+	}
+	// 向前退到 UTF-8 字符边界，避免截断半个汉字
+	for cut > 0 && !utf8.RuneStart(full[cut]) {
+		cut--
+	}
+	return strings.TrimRight(full[:cut], "\n ") + TruncationSuffix
+}
+
+// truncateRunes 按字符数截断（用于飞书卡片标题等短字段）。
+func truncateRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max]) + "…"
 }

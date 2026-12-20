@@ -35,7 +35,7 @@ type NotifyRule struct {
 }
 
 // NotifyLog 渠道发送记录（notify_logs）。
-// Status：pending | retrying | success | failed。
+// Status：pending（排队中）| retrying（重试中）| deferred（静默时段暂缓，到期后合并发送）| success | failed。
 type NotifyLog struct {
 	ID          string
 	ChannelID   string
@@ -48,6 +48,7 @@ type NotifyLog struct {
 	Status      string
 	Attempts    int
 	LastError   string
+	NotBefore   string // deferred 记录的最早发送时间（本地时间 "2006-01-02 15:04:05"，空=立即可发）
 	CreatedAt   string
 	UpdatedAt   string
 }

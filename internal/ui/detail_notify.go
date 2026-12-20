@@ -193,6 +193,19 @@ func (a *App) detailNotifyTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			card.Children(func() {
 				sectionTitle(c, p, "dnotify-sec", "通知规则", "针对当前配置覆盖全局规则；未配置的事件使用内置默认（失败必发、成功不发）", iconWifi)
 
+				// 全局静默时段提示（T-N-09）
+				if a.store != nil {
+					if spec, err := a.store.GetSetting(notify.SettingQuietHours); err == nil && strings.TrimSpace(spec) != "" {
+						if qh, on, perr := notify.ParseQuietHours(spec); perr == nil && on {
+							ui.Row(c.Key("dnotify-quiet")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Icon(c, iconInfo).FontSize(13).TextColor(p.TextMuted).Shrink(0)
+								ui.Text(c.Key("dnotify-quiet-t"), fmt.Sprintf("当前全局静默时段 %s：期间仅「任务失败」立即发送，其余通知暂缓到结束后合并推送", qh.String())).
+									FontSize(11.5).TextColor(p.TextMuted).Grow(1)
+							})
+						}
+					}
+				}
+
 				if len(channels) == 0 {
 					empty := p.inset(ui.Column(c.Key("dnotify-noch"))).FillWidth().Padding(24, 20).Gap(8).AlignItems(ui.Center)
 					empty.Children(func() {

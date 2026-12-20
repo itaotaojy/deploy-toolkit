@@ -552,13 +552,13 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 3040, func() {
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 3340, func() {
 			app.navTab = 3
 			app.editingHost = false
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
 		})
-		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 2960, func() {
+		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 3260, func() {
 			app.navTab = 3
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
@@ -570,7 +570,7 @@ func TestScreens(t *testing.T) {
 				"python": "✗ 未找到 Python（已尝试：设置页路径；PATH 中未找到 python3 / python）",
 			}
 		})
-		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2960, func() {
+		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 3260, func() {
 			app.navTab = 3
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
@@ -749,6 +749,59 @@ func TestScreens(t *testing.T) {
 		app.exitTotal = 0
 		app.trayRunAll = nil
 		app.setCloseAction = "tray"
+
+		// ---------- Iter 7：通知发送策略（T-N-09） ----------
+		shotView("settings-notify-policy-"+mode.suffix, mode.dark, 1120, 300, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.notifyPolicyLoaded = true
+			app.notifyPolicyInput = "23:00-07:00"
+			app.notifyPolicySaved = "23:00-07:00"
+			app.notifyPolicyErr = ""
+			app.notifyPolicyBad = ""
+			_, p := app.theme(c)
+			app.notifyPolicyCard(c, p)
+		})
+		shotView("settings-notify-policy-error-"+mode.suffix, mode.dark, 1120, 360, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.notifyPolicyLoaded = true
+			app.notifyPolicyInput = "25:99-07:00"
+			app.notifyPolicySaved = "23:00-07:00"
+			app.notifyPolicyBad = "25:99-07:00"
+			app.notifyPolicyErr = notifyPolicyErrText
+			_, p := app.theme(c)
+			app.notifyPolicyCard(c, p)
+		})
+		shotView("notify-logs-deferred-"+mode.suffix, mode.dark, 1120, 360, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.notifyLogsLoaded = true
+			app.notifyLogsSeen = app.notifyLogsStamp
+			app.notifyLogsErr = ""
+			app.notifyLogsFilter = ""
+			app.notifyLogs = []model.NotifyLog{
+				{ID: "nl-def-1", ChannelID: "ch-1", ChannelName: "运维告警群", ConfigID: "cfg-1", RunID: "r-1",
+					Event: "run_success", Title: "【Deploy Toolkit】cmdb 部署成功", Body: "配置：cmdb",
+					Status: "deferred", NotBefore: "2026-12-21 07:00:00", CreatedAt: "2026-12-20 23:15:42", UpdatedAt: "2026-12-20 23:15:42"},
+				{ID: "nl-pend-1", ChannelID: "ch-2", ChannelName: "发布通知群", ConfigID: "cfg-2", RunID: "r-2",
+					Event: "run_failed", Title: "【Deploy Toolkit】monitor 部署失败", Body: "原因：连接超时",
+					Status: "pending", CreatedAt: "2026-12-20 22:40:11", UpdatedAt: "2026-12-20 22:40:11"},
+				{ID: "nl-ok-1", ChannelID: "ch-1", ChannelName: "运维告警群", ConfigID: "cfg-1", RunID: "r-0",
+					Event: "run_failed", Title: "【Deploy Toolkit】cmdb 部署失败", Body: "原因：测试失败",
+					Status: "success", Attempts: 1, CreatedAt: "2026-12-20 21:05:09", UpdatedAt: "2026-12-20 21:05:10"},
+				{ID: "nl-fail-1", ChannelID: "ch-4", ChannelName: "自建告警网关", ConfigID: "cfg-3", RunID: "r-3",
+					Event: "schedule_timeout", Title: "【Deploy Toolkit】data 定时任务超时", Body: "超过 30 分钟未完成",
+					Status: "failed", Attempts: 4, LastError: "HTTP 502: bad gateway", CreatedAt: "2026-12-20 20:11:30", UpdatedAt: "2026-12-20 20:11:45"},
+			}
+			_, p := app.theme(c)
+			app.notifyLogsCard(c, p)
+		})
+		// 重置通知策略与记录列表状态，避免影响后续截图
+		app.notifyPolicyLoaded = false
+		app.notifyPolicyInput = ""
+		app.notifyPolicySaved = ""
+		app.notifyPolicyBad = ""
+		app.notifyPolicyErr = ""
+		app.notifyLogs = nil
+		app.notifyLogsLoaded = false
 
 		// 恢复默认（未安装）服务状态与插件状态，避免影响后续详情页截图
 		setSvc("not_installed", "unknown", 0, false, "")

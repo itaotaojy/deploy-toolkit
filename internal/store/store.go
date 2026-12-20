@@ -198,6 +198,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE deploy_configs ADD COLUMN build_offline INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE deploy_configs ADD COLUMN build_options TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE deploy_configs ADD COLUMN plugin_steps TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE notify_logs ADD COLUMN not_before TEXT NOT NULL DEFAULT ''",
 	}
 	for _, q := range alter {
 		if _, err := s.db.Exec(q); err != nil {

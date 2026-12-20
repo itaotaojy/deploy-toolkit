@@ -199,6 +199,13 @@ type App struct {
 	notifyTesting      map[string]bool       // 渠道 ID -> 测试消息发送中
 	notifyConfirmDel   string                // 待二次确认删除的渠道 ID
 
+	// ---------- 设置页「通知发送策略」状态（T-N-09，仅主线程读写） ----------
+	notifyPolicyLoaded bool   // 是否已从设置 notify_quiet_hours 初始化输入框
+	notifyPolicyInput  string // 静默时段输入框内容（"23:00-07:00" 或空）
+	notifyPolicySaved  string // 上次已保存的规范化值
+	notifyPolicyBad    string // 出错时的输入值（输入改动后清除错误）
+	notifyPolicyErr    string // 校验错误文案
+
 	// ---------- 插件页与插件市场状态（P4，受 a.mu 保护；测试/截图可预置） ----------
 	pluginInstalled       []plugin.InstalledPlugin // 已安装聚合列表
 	pluginInstalledLoaded bool                     // 是否已从存储加载
