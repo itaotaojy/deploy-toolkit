@@ -10,10 +10,10 @@ import (
 )
 
 // notifyModes 结果通知方式（顺序与设置页分段控件一致）。
-var notifyModes = []string{"app", "popup", "off"}
+var notifyModes = []string{"app", "popup", "toast", "off"}
 
 // notifyModeLabels 结果通知方式展示名。
-var notifyModeLabels = []string{"应用内弹窗", "Windows 弹窗", "关闭"}
+var notifyModeLabels = []string{"应用内弹窗", "Windows 弹窗", "系统 Toast", "关闭"}
 
 // notifyRunFinished 在任务结束/失败时按设置弹出结果提示（主线程调用）。
 func (a *App) notifyRunFinished(runID string, ok bool) {
@@ -69,6 +69,10 @@ func (a *App) notifyRunFinished(runID string, ok bool) {
 
 	if mode == "popup" {
 		notify.Show(ok, icon+" "+title, body, notify.WindowsPopup)
+		return
+	}
+	if mode == "toast" {
+		notify.Show(ok, icon+" "+title, body, notify.Toast)
 		return
 	}
 
@@ -180,6 +184,8 @@ func (a *App) notifyCard(c *ui.Context, p appPalette) {
 					a.toast("当前已关闭结果通知，未发送测试弹窗", false)
 				case "popup":
 					notify.Show(true, "✅ 测试弹窗", "这是一条来自 Deploy Toolkit 的测试弹窗。", notify.WindowsPopup)
+				case "toast":
+					notify.Show(true, "✅ 测试弹窗", "这是一条来自 Deploy Toolkit 的测试弹窗。", notify.Toast)
 				default:
 					a.modalOpen = true
 					a.modalOK = true
@@ -217,6 +223,8 @@ func (a *App) notifyCard(c *ui.Context, p appPalette) {
 		switch a.setNotifyMode {
 		case "popup":
 			desc = "Windows 弹窗：调用系统原生 MessageBox，最小化或切换到其他窗口时也能看到，需要点「确定」关闭。"
+		case "toast":
+			desc = "系统 Toast：通过 Windows 通知中心弹出横幅，不抢焦点、不打断操作；系统关闭通知或发送失败时自动回退为 Windows 弹窗。"
 		case "off":
 			desc = "关闭：任务结束或失败时不弹窗，仅在应用内保留底部提示条与部署日志。"
 		}

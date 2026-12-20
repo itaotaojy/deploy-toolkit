@@ -11,6 +11,7 @@ import (
 	"deploy-toolkit-go/internal/backend"
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/pipeline"
 	"deploy-toolkit-go/internal/ssh"
 	"deploy-toolkit-go/internal/store"
@@ -146,6 +147,27 @@ func TestScreens(t *testing.T) {
 		sc.ch.CreatedAt = "2026-12-18 10:0" + string(rune('0'+i)) + ":00"
 		if err := db.SaveNotifyChannel(&sc.ch, sc.url, sc.sec, false); err != nil {
 			t.Fatal(err)
+		}
+	}
+
+	// 通知记录样例：成功 / 失败（不可重试）/ 重试中（可重试后仍失败）
+	logSamples := []struct {
+		channelID, channelName, cfgID, runID, event, title, status string
+		attempts                                                   int
+		lastErr                                                    string
+	}{
+		{"nch-ding", "运维告警群", "cfg-cmdb", "run-demo-0001", notify.EventRunFailed, "【Deploy Toolkit】cmdb 部署失败", "success", 1, ""},
+		{"nch-wecom", "发布通知群", "cfg-cmdb", "run-demo-0002", notify.EventRunSuccess, "【Deploy Toolkit】cmdb 部署成功", "success", 1, ""},
+		{"nch-feishu", "飞书值班群", "cfg-inspect", "run-demo-0003", notify.EventRunFailed, "【Deploy Toolkit】inspect 部署失败", "failed", 3, "业务码 310000: sign not match"},
+		{"nch-webhook", "自建告警网关", "cfg-monitor", "run-demo-0004", notify.EventRunFailed, "【Deploy Toolkit】monitor 部署失败", "retrying", 2, "HTTP 502: bad gateway"},
+	}
+	for _, ls := range logSamples {
+		lg := &model.NotifyLog{ChannelID: ls.channelID, ChannelName: ls.channelName, ConfigID: ls.cfgID, RunID: ls.runID, Event: ls.event, Title: ls.title, Body: ls.title}
+		if err := db.CreateNotifyLog(lg); err != nil {
+			t.Fatal(err)
+		}
+		if ls.attempts > 0 {
+			_ = db.UpdateNotifyLogResult(lg.ID, ls.status, ls.attempts, ls.lastErr)
 		}
 	}
 
@@ -329,7 +351,19 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2000, func() { app.navTab = 2; app.editingHost = false; app.notifyChLoaded = false })
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 2000, func() {
+			app.navTab = 2
+			app.editingHost = false
+			app.notifyChLoaded = false
+			app.notifyLogsLoaded = false
+		})
+		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 2450, func() {
+			app.navTab = 2
+			app.notifyChLoaded = false
+			app.notifyFormOpen = false
+			app.notifyLogsFilter = ""
+			app.notifyLogsLoaded = false
+		})
 		shotSize("settings-notify-empty-"+mode.suffix, mode.dark, 1360, 1500, func() {
 			app.navTab = 2
 			app.notifyChLoaded = true
@@ -406,6 +440,11 @@ func TestScreens(t *testing.T) {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
 			app.detail.tab = 3
+		})
+		shotSize("detail-notify-"+mode.suffix, mode.dark, 1360, 1900, func() {
+			app.navTab = 0
+			app.openDetail(app.configs[0])
+			app.detail.tab = 4
 		})
 		shot("detail-logs-picker-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0

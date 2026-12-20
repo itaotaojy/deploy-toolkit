@@ -479,11 +479,11 @@
 | `settings_notify_empty` | 设置页，未配置通知渠道 | ✅ Iter 1 已实现 |
 | `settings_notify_channels` | 设置页，已配置钉钉/飞书/企微/Webhook 四个渠道（含启用/停用、@所有人） | ✅ Iter 1 已实现 |
 | `settings_notify_form` | 新增渠道内联表单展开、含校验错误 | ✅ Iter 1 已实现 |
-| `settings_notify_records` | 通知记录列表（成功/失败/重试中） | P1 |
+| `settings_notify_records` | 通知记录列表（成功/失败/重试中） | ✅ Iter 2 已实现 |
 | `settings_service_states` | 后台服务卡片四种状态点（未安装/已停止/运行中/异常） | P3 |
 | `settings_toolchains` | 工具链分组（Gradle/Go/Node/Python 检测状态） | P2 |
 | `detail_build_gradle` / `_go` / `_npm` / `_python` | 配置详情构建区四种动态表单 | P2 |
-| `detail_notify_tab` | 配置详情「通知」页签 | P1 |
+| `detail_notify_tab` | 配置详情「通知」页签 | ✅ Iter 2 已实现 |
 | `plugins_page` | 插件页（已安装 + 市场卡片 + 筛选） | P4 |
 | `plugins_empty` | 插件页空状态 / 索引不可用 | P4 |
 | `plugins_detail` | 插件详情抽屉 | P4 |

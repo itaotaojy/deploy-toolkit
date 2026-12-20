@@ -37,19 +37,19 @@ type NotifyRule struct {
 // NotifyLog 渠道发送记录（notify_logs）。
 // Status：pending | retrying | success | failed。
 type NotifyLog struct {
-	ID         string
-	ChannelID  string
-	ChannelNam string
-	ConfigID   string
-	RunID      string
-	Event      string
-	Title      string
-	Body       string
-	Status     string
-	Attempts   int
-	LastError  string
-	CreatedAt  string
-	UpdatedAt  string
+	ID          string
+	ChannelID   string
+	ChannelName string
+	ConfigID    string
+	RunID       string
+	Event       string
+	Title       string
+	Body        string
+	Status      string
+	Attempts    int
+	LastError   string
+	CreatedAt   string
+	UpdatedAt   string
 }
 
 // NotifyKindLabel 渠道类型的中文展示名。

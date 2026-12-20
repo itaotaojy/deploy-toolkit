@@ -3,7 +3,13 @@
 package notify
 
 import (
+	"context"
+	"encoding/base64"
+	"log/slog"
+	"os/exec"
+	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -33,4 +39,53 @@ func showMessageBox(ok bool, title, body string) {
 			uintptr(unsafe.Pointer(titleW)),
 			uintptr(flags))
 	}()
+}
+
+// showToast 通过 PowerShell 调用 WinRT ToastNotificationManager 弹出系统通知中心横幅。
+// 成功返回 true；PowerShell 不可用、超时或被系统策略拒绝时返回 false（由调用方回退为 MessageBox）。
+func showToast(ok bool, title, body string) bool {
+	xml := toastXML(title, body)
+	b64 := base64.StdEncoding.EncodeToString([]byte(xml))
+	script := `$ErrorActionPreference='Stop';` +
+		`[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;` +
+		`[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;` +
+		`$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;` +
+		`$xml.LoadXml([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('` + b64 + `')));` +
+		`$toast = New-Object Windows.UI.Notifications.ToastNotification $xml;` +
+		`[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Deploy Toolkit').Show($toast)`
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		slog.Warn("系统 Toast 发送失败，将回退为弹窗", "err", err, "output", strings.TrimSpace(string(out)))
+		return false
+	}
+	return true
+}
+
+// toastXML 构造 ToastGeneric 通知 XML（转义特殊字符并去掉非法控制字符）。
+func toastXML(title, body string) string {
+	clean := func(s string) string {
+		var b strings.Builder
+		for _, r := range s {
+			switch {
+			case r == '\n' || r == '\t':
+				b.WriteRune(r)
+			case r < 0x20:
+				// 丢弃非法控制字符
+			default:
+				b.WriteRune(r)
+			}
+		}
+		return xmlEscape(b.String())
+	}
+	return `<toast><visual><binding template="ToastGeneric"><text>` + clean(title) + `</text><text>` + clean(body) + `</text></binding></visual></toast>`
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+	return r.Replace(s)
 }

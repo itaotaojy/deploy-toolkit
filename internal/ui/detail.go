@@ -23,11 +23,11 @@ import (
 )
 
 // detailState 部署配置详情页的全部界面状态（仅在主线程读写）。
-// 对应参考截图的布局：顶部信息卡 + 操作栏 + [日志|配置详情|历史|定时任务] 四个页签。
+// 对应参考截图的布局：顶部信息卡 + 操作栏 + [日志|配置详情|历史|定时任务|通知] 五个页签。
 type detailState struct {
 	cfg model.DeployConfig // 当前详情页对应的配置（保存后会同步更新）
 
-	tab  int        // 当前页签：0=日志 1=配置详情 2=历史 3=定时任务
+	tab  int        // 当前页签：0=日志 1=配置详情 2=历史 3=定时任务 4=通知
 	form configForm // “配置详情”页签的可编辑表单
 
 	// 从存储加载的关联数据
@@ -83,6 +83,11 @@ type detailState struct {
 	// ---------- 定时任务页签状态 ----------
 	newCron         string // 新增任务的 cron 表达式
 	newSchedEnabled bool   // 新增任务是否启用
+
+	// ---------- 通知页签状态 ----------
+	notifyRules    map[string]notifyRuleEdit // 事件 -> 可编辑规则（事件列表见 notify.AllEvents）
+	notifyRulesFor string                    // 已加载规则的配置 ID
+	notifyRulesErr string                    // 读取通知规则失败信息
 }
 
 // entryTargetForm 可编辑的目标主机（主机 + 远程目录）。
@@ -338,6 +343,10 @@ func (a *App) refreshDetailData() {
 	} else {
 		slog.Error("加载定时任务失败", "config", id, "err", err)
 	}
+	// 通知规则：仅在切换配置或尚未加载时读取，避免任务结束刷新快照时覆盖用户正在编辑的规则
+	if a.detail.notifyRules == nil || a.detail.notifyRulesFor != id {
+		a.loadDetailNotifyRules(id)
+	}
 
 	// 用最新快照刷新配置本身（名称/目录等可能刚被保存），并给日志配置表单选一个默认主机
 	a.mu.Lock()
@@ -458,6 +467,8 @@ func (a *App) detailPage(c *ui.Context, t *ui.Theme) {
 			a.detailHistoryTab(c, t, p)
 		case 3:
 			a.detailSchedulesTab(c, t, p)
+		case 4:
+			a.detailNotifyTab(c, t, p)
 		default:
 			a.detailLogsTab(c, t)
 		}
@@ -800,10 +811,10 @@ func (a *App) detailRunStatus(cfgID, runID string) string {
 	return ""
 }
 
-// detailTabs 详情页的四个页签：日志 / 配置详情 / 历史 / 定时任务。
+// detailTabs 详情页的五个页签：日志 / 配置详情 / 历史 / 定时任务 / 通知。
 // 采用下划线式页签（选中项加粗 + 底部强调色指示条），与操作按钮明显区分。
 func (a *App) detailTabs(c *ui.Context, t *ui.Theme, p appPalette) {
-	labels := []string{"日志", "配置详情", "历史", "定时任务"}
+	labels := []string{"日志", "配置详情", "历史", "定时任务", "通知"}
 	tabs := ui.TabsBase(c.Key("detail-tabs"), &a.detail.tab, len(labels))
 	tabs.List.Gap(4).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		for i, label := range labels {

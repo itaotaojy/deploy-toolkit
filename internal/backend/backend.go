@@ -21,6 +21,7 @@ import (
 	"deploy-toolkit-go/internal/build"
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/pipeline"
 	"deploy-toolkit-go/internal/scheduler"
 	"deploy-toolkit-go/internal/ssh/sftp"
@@ -49,18 +50,24 @@ func New(deps *pipeline.Deps) *Backend {
 	}
 	b.Tail = tail.NewManager()
 	b.Sched = scheduler.NewManager(deps, b.fireSchedule)
+	// 未显式注入通知分发器时默认创建（使用同一个 Store），保证流水线通知可用
+	if deps.Notify == nil {
+		deps.Notify = notify.NewDispatcher(deps.Store)
+	}
 	return b
 }
 
 // Start 启动调度器与后台循环。
 func (b *Backend) Start() {
 	b.Sched.Start()
+	b.Deps.Notify.Start()
 	go b.loop()
 }
 
 // Stop 停止全部后台任务。
 func (b *Backend) Stop() {
 	b.Sched.Stop()
+	b.Deps.Notify.Stop()
 	b.Tail.StopAll()
 	b.Deps.SSH.DisconnectAll()
 }
@@ -352,15 +359,48 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+err.Error(), events.LevelError)
 			_ = b.Deps.Store.FinishRun(runID, false, "[]")
 			b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + err.Error()}
+			b.notifyBuildResult(config, runID, logPath, false, err.Error())
 		} else {
 			b.writeBuildLine(runID, f, "[BUILD] 构建成功", events.LevelInfo)
 			_ = b.Deps.Store.FinishRun(runID, true, "[]")
 			b.Deps.Evt <- events.Toast{OK: true, Message: "构建成功"}
+			b.notifyBuildResult(config, runID, logPath, true, "构建成功")
 		}
 		b.Deps.Evt <- events.DeployFinished{RunID: runID, OK: true}
 	}()
 	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
 	b.Deps.Evt <- events.Toast{OK: true, Message: "构建已启动 run=" + runID}
+}
+
+// notifyBuildResult 仅打包结束后按通知规则分发（失败时附日志末尾）。
+func (b *Backend) notifyBuildResult(config *model.DeployConfig, runID, logPath string, ok bool, result string) {
+	if b.Deps.Notify == nil {
+		return
+	}
+	evType := notify.EventRunFailed
+	if ok {
+		evType = notify.EventRunSuccess
+	}
+	ev := notify.Event{
+		Type: evType, ConfigID: config.ID, ConfigName: config.Name, Action: "打包",
+		RunID: runID, Trigger: "build", Result: result,
+	}
+	if ok {
+		ev.Status = "成功"
+	} else {
+		ev.Status = "失败"
+		if data, err := os.ReadFile(logPath); err == nil {
+			lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+			for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+				lines = lines[:len(lines)-1]
+			}
+			if len(lines) > 10 {
+				lines = lines[len(lines)-10:]
+			}
+			ev.LogTail = lines
+		}
+	}
+	b.Deps.Notify.Notify(ev)
 }
 
 func (b *Backend) startTail(hostID string, path *string) {

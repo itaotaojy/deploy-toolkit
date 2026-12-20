@@ -2,8 +2,6 @@
 // 对应 Rust 版 src/notify.rs。
 package notify
 
-import "log/slog"
-
 // Mode 系统通知方式（持久化到 SQLite 的 notify_mode）。
 type Mode string
 
@@ -44,16 +42,15 @@ func (m Mode) Label() string {
 }
 
 // Show 按用户设置的模式发送系统通知。
+// Toast 发送失败（系统关闭通知、无桌面会话等）时自动回退为 Windows 弹窗。
 func Show(ok bool, title, body string, mode Mode) {
 	switch mode {
 	case WindowsPopup:
 		showMessageBox(ok, title, body)
 	case Toast:
-		showToast(ok, title, body)
+		if !showToast(ok, title, body) {
+			showMessageBox(ok, title, body)
+		}
 	default:
 	}
-}
-
-func showToast(ok bool, title, body string) {
-	slog.Info("系统通知（未接入系统 Toast 通道）", "title", title, "body", body)
 }

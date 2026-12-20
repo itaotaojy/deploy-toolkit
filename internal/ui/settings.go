@@ -114,6 +114,9 @@ func (a *App) settingsPage(c *ui.Context) {
 			// ========== 通知渠道卡片（钉钉 / 企业微信 / 飞书 / 自定义 Webhook） ==========
 			a.notifyChannelsCard(c, p)
 
+			// ========== 通知记录卡片（最近发送结果与失败重发） ==========
+			a.notifyLogsCard(c, p)
+
 			// ========== 版本更新卡片 ==========
 			a.updateCard(c, p)
 

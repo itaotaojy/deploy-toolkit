@@ -29,6 +29,7 @@ import (
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/hook"
 	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/ssh"
 	"deploy-toolkit-go/internal/ssh/sftp"
 	"deploy-toolkit-go/internal/store"
@@ -43,6 +44,7 @@ type Deps struct {
 	DataDir  string              // 用户数据目录（~/.deploy-toolkit-rs）
 	RunsDir  string              // 部署运行日志目录 logs/runs
 	Insecure atomic.Bool         // 是否跳过主机密钥校验（设置页开关）
+	Notify   *notify.Dispatcher  // 通知分发器（按规则推送到钉钉/企微/飞书/Webhook；nil 时仅走旧版 hook_url）
 
 	// mu 保护 stopMap；stopMap 记录 runID 到取消函数的映射。
 	mu      sync.Mutex
@@ -149,8 +151,9 @@ func prepareRun(deps *Deps, config *model.DeployConfig, trigger string) (string,
 	return runID, rl, ctx, cancel, nil
 }
 
-// finalizeRun 写结果 / Webhook / UI 事件（部署与仅重启共用）。
-func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLog, summaries []HostSummary, resErr error) {
+// finalizeRun 写结果 / 通知 / UI 事件（部署、仅上传与仅重启共用）。
+// action：动作名（部署 / 上传 / 重启）；trigger：触发方式（manual / schedule / ...）。
+func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLog, summaries []HostSummary, resErr error, action, trigger string) {
 	var ok bool
 	var summary, detail string
 	switch {
@@ -180,13 +183,48 @@ func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLo
 	}
 	deps.RemoveStop(runID)
 
-	// Webhook 通知（配置 hook_url 时，任务完成后推送）。
+	// 通知分发（规则 + 模板 + 渠道队列）：同步入队，后台 worker 异步发送与重试。
+	result := strings.TrimSpace(detail)
+	if result == "" {
+		if ok {
+			result = "执行完成"
+		} else {
+			result = "执行失败"
+		}
+	}
+	if deps.Notify != nil {
+		var logTail []string
+		if !ok && rl != nil && rl.f != nil {
+			logTail = tailFileLines(rl.f.Name(), 10)
+		}
+		evType := notify.EventRunFailed
+		if ok {
+			evType = notify.EventRunSuccess
+		}
+		queued := deps.Notify.Notify(notify.Event{
+			Type:       evType,
+			ConfigID:   config.ID,
+			ConfigName: config.Name,
+			Action:     action,
+			RunID:      runID,
+			Trigger:    trigger,
+			Status:     statusText(ok),
+			Result:     result,
+			LogTail:    logTail,
+			Time:       time.Now(),
+		})
+		if queued > 0 && rl != nil {
+			logLine(deps, runID, rl, fmt.Sprintf("[NOTIFY] 已排队通知渠道 %d 个", queued), events.LevelInfo)
+		}
+	}
+
+	// 旧版兼容：配置仍带 hook_url（如从 .deploy.yml 导入）时按旧逻辑直接推送一次。
 	if hookURL := strings.TrimSpace(config.HookURL); hookURL != "" {
-		hookDetail := detail
+		hookDetail := result
 		if hookDetail == "" {
 			hookDetail = "-"
 		}
-		hookText := fmt.Sprintf("【Deploy Toolkit】%s 部署%s：%s", config.Name, statusText(ok), hookDetail)
+		hookText := fmt.Sprintf("【Deploy Toolkit】%s %s%s：%s", config.Name, action, statusText(ok), hookDetail)
 		go func() {
 			if s, err := hook.Send(hookURL, hookText); err != nil {
 				slog.Error("webhook 通知失败", "run", runID, "err", err)
@@ -201,6 +239,22 @@ func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLo
 		_ = rl.f.Close()
 	}
 	deps.Evt <- events.DeployFinished{RunID: runID, OK: ok}
+}
+
+// tailFileLines 读取运行日志文件末尾 n 行（用于失败通知摘要）。
+func tailFileLines(path string, n int) []string {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines
 }
 
 func statusText(ok bool) string {
@@ -236,7 +290,7 @@ func StartDeploy(deps *Deps, config *model.DeployConfig, entries []model.Artifac
 	}
 	go func() {
 		summaries, resErr := execute(deps, config, entries, skipBuild, trigger, runID, rl, ctx)
-		finalizeRun(deps, config, runID, rl, summaries, resErr)
+		finalizeRun(deps, config, runID, rl, summaries, resErr, "部署", trigger)
 		cancel()
 	}()
 	return runID, nil
@@ -482,7 +536,7 @@ func StartUpload(deps *Deps, config *model.DeployConfig, entries []model.Artifac
 	}
 	go func() {
 		summaries, resErr := executeUpload(deps, config, entries, trigger, runID, rl, ctx)
-		finalizeRun(deps, config, runID, rl, summaries, resErr)
+		finalizeRun(deps, config, runID, rl, summaries, resErr, "上传", trigger)
 		cancel()
 	}()
 	return runID, nil
@@ -624,7 +678,7 @@ func StartRestart(deps *Deps, config *model.DeployConfig, entries []model.Artifa
 	}
 	go func() {
 		summaries, resErr := executeRestart(deps, config, entries, trigger, runID, rl, ctx)
-		finalizeRun(deps, config, runID, rl, summaries, resErr)
+		finalizeRun(deps, config, runID, rl, summaries, resErr, "重启", trigger)
 		cancel()
 	}()
 	return runID, nil

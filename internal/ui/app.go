@@ -161,6 +161,14 @@ type App struct {
 	notifyFormErrSig   string                // 出错时的表单签名（字段改动后错误失效）
 	notifyTesting      map[string]bool       // 渠道 ID -> 测试消息发送中
 	notifyConfirmDel   string                // 待二次确认删除的渠道 ID
+
+	// ---------- 设置页“通知记录”状态（仅主线程读写） ----------
+	notifyLogs       []model.NotifyLog // 最近的通知发送记录
+	notifyLogsLoaded bool              // 是否已读取过记录列表
+	notifyLogsSeen   int               // 已读取到的变更计数（与 Stamp 不一致时重读）
+	notifyLogsStamp  int               // 通知分发器变更计数（后台 OnChange 递增）
+	notifyLogsFilter string            // 状态筛选：""=全部 success failed
+	notifyLogsErr    string            // 读取记录失败信息
 }
 
 // hostForm 主机编辑表单的临时字段（保存时再转换回 model.Host）。
@@ -202,6 +210,12 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 		notifyTesting:   map[string]bool{},
 	}
 	a.loadSettingsForm()
+	// 通知分发器入队/发送结果变化时，排队到主线程刷新通知记录并重绘
+	if be != nil && be.Deps != nil && be.Deps.Notify != nil {
+		be.Deps.Notify.SetOnChange(func() {
+			a.post(func() { a.notifyLogsStamp++ })
+		})
+	}
 	go a.pump()
 	return a
 }
@@ -566,7 +580,7 @@ func (a *App) loadSettingsForm() {
 		a.themePref = "system"
 	}
 	a.setNotifyMode = get("notify_mode", "app")
-	if a.setNotifyMode != "app" && a.setNotifyMode != "popup" && a.setNotifyMode != "off" {
+	if a.setNotifyMode != "app" && a.setNotifyMode != "popup" && a.setNotifyMode != "toast" && a.setNotifyMode != "off" {
 		a.setNotifyMode = "app"
 	}
 }

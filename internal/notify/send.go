@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,26 @@ type SendResult struct {
 	BizCode  string
 }
 
+// SendError 发送失败的分类错误：Retryable 表示值得重试（网络错误、HTTP 429 / 5xx）。
+type SendError struct {
+	Status    int
+	BizCode   string
+	Retryable bool
+	Msg       string
+}
+
+func (e *SendError) Error() string { return e.Msg }
+
+// IsRetryable 判断错误是否可重试：仅网络错误与 HTTP 429 / 5xx 可重试；
+// 业务码错误（如签名错误、机器人被移除）与配置错误不重试。
+func IsRetryable(err error) bool {
+	var se *SendError
+	if errors.As(err, &se) {
+		return se.Retryable
+	}
+	return false
+}
+
 // Provider 渠道类型的展示名。
 func (ch Channel) Provider() string {
 	switch ch.Kind {
@@ -66,17 +87,17 @@ func (ch Channel) Provider() string {
 func SendChannel(ctx context.Context, ch Channel, title, text string) (SendResult, error) {
 	res := SendResult{Provider: ch.Provider()}
 	if strings.TrimSpace(ch.URL) == "" {
-		return res, fmt.Errorf("渠道未配置消息地址")
+		return res, &SendError{Msg: "渠道未配置消息地址"}
 	}
 	endpoint, payload, headers, err := buildRequest(ch, title, text, time.Now())
 	if err != nil {
-		return res, err
+		return res, &SendError{Msg: err.Error()}
 	}
 	body, _ := json.Marshal(payload)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return res, fmt.Errorf("构造请求失败: %w", err)
+		return res, &SendError{Msg: "构造请求失败: " + err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	for k, v := range headers {
@@ -86,7 +107,7 @@ func SendChannel(ctx context.Context, ch Channel, title, text string) (SendResul
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return res, fmt.Errorf("网络请求失败: %w", err)
+		return res, &SendError{Retryable: true, Msg: "网络请求失败: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	res.Status = resp.StatusCode
@@ -96,7 +117,11 @@ func SendChannel(ctx context.Context, ch Channel, title, text string) (SendResul
 		if len(snippet) > 120 {
 			snippet = snippet[:120] + "…"
 		}
-		return res, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
+		return res, &SendError{
+			Status:    resp.StatusCode,
+			Retryable: resp.StatusCode == 429 || resp.StatusCode >= 500,
+			Msg:       fmt.Sprintf("HTTP %d: %s", resp.StatusCode, snippet),
+		}
 	}
 
 	// 解析平台业务码：钉钉/企微 errcode，飞书 code 或 StatusCode；通用 Webhook 仅看 HTTP 状态。
@@ -105,10 +130,11 @@ func SendChannel(ctx context.Context, ch Channel, title, text string) (SendResul
 		if err := json.Unmarshal(raw, &m); err == nil {
 			if code, msg, ok := extractBizError(ch.Kind, m); ok {
 				res.BizCode = code
-				if msg != "" {
-					return res, fmt.Errorf("业务码 %s: %s", code, msg)
+				text := fmt.Sprintf("业务码 %s: %s", code, msg)
+				if msg == "" {
+					text = fmt.Sprintf("业务码 %s", code)
 				}
-				return res, fmt.Errorf("业务码 %s", code)
+				return res, &SendError{Status: resp.StatusCode, BizCode: code, Msg: text}
 			}
 		}
 	}
