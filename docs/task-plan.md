@@ -115,13 +115,13 @@
 - [x] **T-C-03** CLI 补齐：`dtk notify channels|rules|logs|test`（`internal/cli/notify.go`，渠道增删改查/启停/测试、规则设置、记录查询、全部或指定渠道测试发送）；`dtk build detect|toolchains`（`internal/cli/build.go`，项目识别输出 JSON 候选，工具链按已保存路径探测输出版本/错误）；`notify_build_test` 覆盖。
 - [x] **T-C-04** 文档与截图：`docs/ui-design.md` 更新入站对外地址、通知回执/按钮、Iter 11 截图用例与 6.8 节；Iter 11 截图（`build/ui-preview/iters/iter11-closure/`）浅/深走查通过；相关包测试与 `go vet` 通过后提交 `dev`。
 
-### Iter 12：远程打包机器人（飞书 / 企业微信 / 钉钉）
+### Iter 12：远程打包机器人（飞书 / 钉钉）+ Git 拉取与切分支
 
-- [ ] **T-R-01**（UI 先行）`docs/remote-build-bot-design.md` 与 `docs/ui-design.md` 第 10 节定稿（设置页机器人卡片、三家动态表单、指令记录、状态与截图用例）。
-- [ ] **T-R-02** 数据层：`im_bots` / `im_bot_configs` / `im_command_logs` / `im_event_dedup` 表 + model + store CRUD/加密/清理 + 单测。
-- [ ] **T-R-03** `internal/remotebot` 核心：Manager、指令解析、权限/限流/去重、Runner 触发、完成后回复、指令记录。
-- [ ] **T-R-04** 飞书适配器：企业自建应用长连接收 `im.message.receive_v1`、回复/卡片发送、测试连接与单测。
-- [ ] **T-R-05** 钉钉适配器：企业内部机器人 Stream 模式收发、sessionWebhook 回复、测试连接与单测。
-- [ ] **T-R-06** 企业微信适配器：自建应用回调验签/加解密、GET 验证与 POST 消息、`message/send`、对外地址提示与单测；入站服务路由扩展。
-- [ ] **T-R-07** UI 接线：`remote_bots_ui.go` / `remote_logs_ui.go`、状态与重载事件、服务模式只读与状态联动。
+- [ ] **T-R-01**（UI 先行）`docs/remote-build-bot-design.md` 与 `docs/ui-design.md` 第 10 节定稿（设置页机器人卡片、飞书/钉钉动态表单、指令记录、状态与截图用例；配置详情「Git 拉取与分支」分组）。
+- [ ] **T-R-02** 数据层：`im_bots` / `im_bot_configs` / `im_command_logs` / `im_event_dedup` 表 + `deploy_configs` Git 字段、`deploy_runs.branch/commit_sha` + model + store 加密/清理 + 单测。
+- [ ] **T-R-03** Git 拉取与切分支：`internal/git` + 流水线前置步骤（fetch、工作区脏检查、快进切换、未分叉保护、HEAD SHA 记录、超时/取消、输出脱敏、项目目录锁）+ 配置详情 Git 分组 UI 接线 + 单测。
+- [ ] **T-R-04** `internal/remotebot` 核心：Manager、指令解析（含分支参数与保留词/分支校验）、权限/限流/去重、Runner 触发（传入 Branch/Trigger）、完成后回复、指令记录。
+- [ ] **T-R-05** 飞书适配器：企业自建应用长连接收 `im.message.receive_v1`、回复/卡片发送、测试连接与单测。
+- [ ] **T-R-06** 钉钉适配器：企业内部机器人 Stream 模式收发、sessionWebhook 回复、测试连接与单测。
+- [ ] **T-R-07** UI 接线：`remote_bots_ui.go` / `remote_logs_ui.go`、状态与重载事件、服务模式只读与状态联动；配置表单/详情 Git 字段校验保存。
 - [ ] **T-R-08** 联调、Iter 12 截图走查、文档更新、测试与 dev 提交；P1：`dtk bot` CLI、指令取消/日志/重新打包。
