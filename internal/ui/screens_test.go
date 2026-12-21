@@ -1097,6 +1097,195 @@ func TestScreens(t *testing.T) {
 			app.modalCfgID = "cfg-cmdb"
 			app.modalRunID = app.detail.runID
 		})
+		// ---------- Iter 12：远程打包机器人 + 远程指令记录 + Git 拉取与分支 ----------
+		remoteCfgIDs := []string{}
+		for _, cfg := range app.configs {
+			remoteCfgIDs = append(remoteCfgIDs, cfg.ID)
+		}
+		seedRemoteBot := func(id, provider, name string, enabled bool) {
+			b := &model.IMBot{ID: id, Provider: provider, Name: name, Enabled: enabled}
+			_ = app.store.SaveIMBot(b, map[string]string{"app_id": "cli_seed", "app_secret": "sec_seed", "client_id": "ding_seed", "client_secret": "sec_seed", "robot_code": "rob_seed"})
+		}
+		seedRemoteBotAuths := func(id string, n int) {
+			rows := []model.IMBotConfig{}
+			for i := 0; i < n && i < len(remoteCfgIDs); i++ {
+				rows = append(rows, model.IMBotConfig{BotID: id, ConfigID: remoteCfgIDs[i], Enabled: true})
+			}
+			_ = app.store.SaveIMBotConfigs(id, rows)
+		}
+		seedRemoteBot("bot-screen-feishu", "feishu", "发布助手", true)
+		seedRemoteBot("bot-screen-dingtalk", "dingtalk", "值班构建", false)
+		seedRemoteBotAuths("bot-screen-feishu", 3)
+		seedRemoteBotAuths("bot-screen-dingtalk", 1)
+
+		shotView("settings-remote-bot-empty-"+mode.suffix, mode.dark, 1120, 360, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBotsErr = ""
+			app.remoteBots = nil
+			app.remoteBotFormOpen = false
+			_, p := app.theme(c)
+			app.remoteBotCard(c, p)
+		})
+		shotView("settings-remote-bot-list-"+mode.suffix, mode.dark, 1120, 460, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBotsErr = ""
+			app.remoteBotFormOpen = false
+			app.remoteBots = []model.IMBot{
+				{ID: "bot-screen-feishu", Provider: "feishu", Name: "发布助手", Enabled: true, Status: "connected",
+					AllowedUsers: []string{"ou_zhangsan", "ou_lisi"}, AllowedChats: []string{"oc_ops"}, LastConnectedAt: "2026-12-21 10:20:05", ConfigMeta: map[string]string{}},
+				{ID: "bot-screen-dingtalk", Provider: "dingtalk", Name: "值班构建", Enabled: false, Status: "error",
+					AllowedUsers: []string{"staff_li"}, LastError: "Client Secret 无效，请检查钉钉应用凭据", ConfigMeta: map[string]string{}},
+			}
+			_, p := app.theme(c)
+			app.remoteBotCard(c, p)
+		})
+		shotView("settings-remote-bot-form-feishu-"+mode.suffix, mode.dark, 1120, 1320, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBotsErr = ""
+			app.newRemoteBotForm("feishu")
+			if len(app.remoteBotForm.ConfigRows) > 3 {
+				app.remoteBotForm.ConfigRows = app.remoteBotForm.ConfigRows[:3]
+			}
+			app.remoteBotForm.Name = "发布助手"
+			app.remoteBotForm.FeishuAppID = "cli_a1b2c3d4e5f6"
+			app.remoteBotForm.FeishuSecret = "demo-app-secret"
+			app.remoteBotForm.AllowText = "ou_zhangsan\nou_lisi\noc_ops_group"
+			for i := range app.remoteBotForm.ConfigRows {
+				row := &app.remoteBotForm.ConfigRows[i]
+				switch i {
+				case 0:
+					row.Selected = true
+					row.Alias = "cmdb"
+					row.GitEnabled = true
+					row.GitAllowBranch = true
+				case 1:
+					row.Selected = true
+					row.Alias = "order"
+					row.GitEnabled = true
+				case 2:
+					row.Selected = true
+					row.Alias = "web"
+					row.GitEnabled = true
+				}
+			}
+			_, p := app.theme(c)
+			app.remoteBotCard(c, p)
+		})
+		shotView("settings-remote-bot-form-dingtalk-"+mode.suffix, mode.dark, 1120, 1300, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBotsErr = ""
+			app.newRemoteBotForm("dingtalk")
+			if len(app.remoteBotForm.ConfigRows) > 3 {
+				app.remoteBotForm.ConfigRows = app.remoteBotForm.ConfigRows[:3]
+			}
+			app.remoteBotForm.Name = "值班构建"
+			app.remoteBotForm.DingClientID = "dingxxxxxxxx"
+			app.remoteBotForm.DingSecret = "demo-client-secret"
+			app.remoteBotForm.DingRobotCode = "dingxxxxxxxx"
+			app.remoteBotForm.AllowText = "staff_li\ncid_group_ops"
+			for i := range app.remoteBotForm.ConfigRows {
+				if i == 0 {
+					app.remoteBotForm.ConfigRows[i].Selected = true
+					app.remoteBotForm.ConfigRows[i].Alias = "cmdb"
+					app.remoteBotForm.ConfigRows[i].GitEnabled = true
+					app.remoteBotForm.ConfigRows[i].GitAllowBranch = true
+				}
+			}
+			_, p := app.theme(c)
+			app.remoteBotCard(c, p)
+		})
+		shotView("settings-remote-bot-error-"+mode.suffix, mode.dark, 1120, 1360, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBotsErr = ""
+			app.newRemoteBotForm("feishu")
+			if len(app.remoteBotForm.ConfigRows) > 3 {
+				app.remoteBotForm.ConfigRows = app.remoteBotForm.ConfigRows[:3]
+			}
+			app.remoteBotForm.Name = "发布助手"
+			app.remoteBotForm.FeishuAppID = "cli_a1b2c3d4e5f6"
+			app.remoteBotForm.FeishuSecret = "demo-app-secret"
+			app.remoteBotForm.AllowText = ""
+			for i := range app.remoteBotForm.ConfigRows {
+				if i == 0 {
+					app.remoteBotForm.ConfigRows[i].Alias = "非法 别名!"
+				}
+			}
+			app.remoteBotFormErrs = map[string]string{
+				"allow":   "请填写允许的用户或群，或开启允许所有人",
+				"configs": "请至少勾选一个可触发配置",
+				"alias:" + app.remoteBotForm.ConfigRows[0].ConfigID: "别名仅可包含字母、数字、_、-",
+			}
+			_, p := app.theme(c)
+			app.remoteBotCard(c, p)
+		})
+		shotView("remote-logs-list-"+mode.suffix, mode.dark, 1120, 430, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteLogsLoaded = true
+			app.remoteLogsErr = ""
+			app.remoteLogsFilter = ""
+			app.remoteLogs = []model.IMCommandLog{
+				{ID: "rlog-1", BotName: "发布助手", Provider: "feishu", ChatID: "生产值班群", ChatType: "group", SenderID: "ou_zs", SenderName: "张三",
+					RawText: "打包 cmdb feature/login", Command: "build", RunID: "r-8f3a2c", Branch: "feature/login", Status: "accepted", CreatedAt: "2026-12-21 10:20:31"},
+				{ID: "rlog-2", BotName: "发布助手", Provider: "feishu", ChatID: "生产值班群", ChatType: "group", SenderID: "ou_ls", SenderName: "李四",
+					RawText: "打包 order-api release/1.2", Command: "build", RunID: "r-7c1b9d", Branch: "release/1.2", Status: "completed_ok", CreatedAt: "2026-12-21 10:18:02"},
+				{ID: "rlog-3", BotName: "值班构建", Provider: "dingtalk", ChatID: "", ChatType: "p2p", SenderID: "staff_li", SenderName: "李四",
+					RawText: "打包 secret-api", Command: "build", Status: "rejected", Error: "配置「secret-api」未授权给本机器人，可发送「列表」查看可触发的配置。", CreatedAt: "2026-12-21 10:15:44"},
+				{ID: "rlog-4", BotName: "发布助手", Provider: "feishu", ChatID: "生产值班群", ChatType: "group", SenderID: "ou_zs", SenderName: "张三",
+					RawText: "打包 web-admin main", Command: "build", RunID: "r-5a2e10", Branch: "main", Status: "completed_fail",
+					Error: "[GIT] 工作区有未提交修改，请先提交或清理后重试（2 个文件）", CreatedAt: "2026-12-21 10:12:09"},
+			}
+			_, p := app.theme(c)
+			app.remoteLogsCard(c, p)
+		})
+		shotView("remote-logs-empty-"+mode.suffix, mode.dark, 1120, 300, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteLogsLoaded = true
+			app.remoteLogsErr = ""
+			app.remoteLogsFilter = ""
+			app.remoteLogs = nil
+			_, p := app.theme(c)
+			app.remoteLogsCard(c, p)
+		})
+		shotView("detail-git-sync-"+mode.suffix, mode.dark, 1120, 330, func(c *ui.Context) {
+			t, p := app.theme(c)
+			app.detail.form = configForm{GitEnabled: true, GitRemote: "origin", GitBranch: "main", GitAllowBranchOverride: true, GitTimeout: "120"}
+			app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout = "", "", ""
+			p.card(ui.Column(c.Key("shot-git-card"))).FillWidth().Padding(18, 20).Children(func() {
+				app.detailGitSection(c, t, p)
+			})
+		})
+		shotView("detail-git-sync-off-"+mode.suffix, mode.dark, 1120, 170, func(c *ui.Context) {
+			t, p := app.theme(c)
+			app.detail.form = configForm{GitEnabled: false, GitRemote: "origin", GitBranch: "main", GitTimeout: "120"}
+			app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout = "", "", ""
+			p.card(ui.Column(c.Key("shot-git-card"))).FillWidth().Padding(18, 20).Children(func() {
+				app.detailGitSection(c, t, p)
+			})
+		})
+		shotView("detail-git-sync-error-"+mode.suffix, mode.dark, 1120, 360, func(c *ui.Context) {
+			t, p := app.theme(c)
+			app.detail.form = configForm{GitEnabled: true, GitRemote: "origin", GitBranch: "bad branch", GitAllowBranchOverride: false, GitTimeout: "0"}
+			app.detail.gitErrRemote = ""
+			app.detail.gitErrBranch = "分支名不合法，请使用如 main、release/1.2 的分支名"
+			app.detail.gitErrTimeout = "超时需为 1–3600 的整数"
+			p.card(ui.Column(c.Key("shot-git-card"))).FillWidth().Padding(18, 20).Children(func() {
+				app.detailGitSection(c, t, p)
+			})
+		})
+		// 重置 Iter 12 状态，避免影响后续截图
+		app.closeRemoteBotForm()
+		app.remoteBots = nil
+		app.remoteBotsLoaded = false
+		app.remoteLogs = nil
+		app.remoteLogsLoaded = false
+		app.remoteLogsFilter = ""
+		app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout = "", "", ""
+
 		app.modalOpen = false
 	}
 }

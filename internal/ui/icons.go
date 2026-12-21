@@ -52,3 +52,6 @@ var (
 	iconWinRestore = mustIcon(`<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>`)
 	iconWinClose   = mustIcon(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`)
 )
+
+// iconRobot 远程打包机器人（Lucide bot 图标路径）。
+var iconRobot = mustIcon(`<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>`)

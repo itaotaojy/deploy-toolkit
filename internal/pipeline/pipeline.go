@@ -27,6 +27,7 @@ import (
 	"deploy-toolkit-go/internal/artifact"
 	"deploy-toolkit-go/internal/build"
 	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/gitsync"
 	"deploy-toolkit-go/internal/hook"
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/notify"
@@ -45,6 +46,9 @@ type Deps struct {
 	RunsDir  string              // 部署运行日志目录 logs/runs
 	Insecure atomic.Bool         // 是否跳过主机密钥校验（设置页开关）
 	Notify   *notify.Dispatcher  // 通知分发器（按规则推送到钉钉/企微/飞书/Webhook；nil 时仅走旧版 hook_url）
+
+	// OnRunFinished 运行结束回调（远程打包机器人据此回复结果）；可选。
+	OnRunFinished func(runID string, ok bool, config *model.DeployConfig, result string)
 
 	// mu 保护 stopMap；stopMap 记录 runID 到取消函数的映射。
 	mu      sync.Mutex
@@ -168,12 +172,21 @@ func (d *Deps) settingString(key, def string) string {
 	return v
 }
 
+// RunOptions 单次运行的可选参数（远程指令指定分支等）。
+type RunOptions struct {
+	Branch string // 仅当配置启用 Git 且允许指定分支时生效（调用方负责校验）
+}
+
 // prepareRun 创建运行记录、日志文件与停止信号。
 func prepareRun(deps *Deps, config *model.DeployConfig, trigger string) (string, *runLog, context.Context, context.CancelFunc, error) {
+	return prepareRunWithBranch(deps, config, trigger, "")
+}
+
+func prepareRunWithBranch(deps *Deps, config *model.DeployConfig, trigger, branch string) (string, *runLog, context.Context, context.CancelFunc, error) {
 	if err := os.MkdirAll(deps.RunsDir, 0o700); err != nil {
 		return "", nil, nil, nil, fmt.Errorf("创建运行日志目录失败: %w", err)
 	}
-	runID, err := deps.Store.CreateRun(config.ID, trigger)
+	runID, err := deps.Store.CreateRunWithBranch(config.ID, trigger, branch)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -231,6 +244,9 @@ func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLo
 		} else {
 			result = "执行失败"
 		}
+	}
+	if deps.OnRunFinished != nil {
+		deps.OnRunFinished(runID, ok, config, result)
 	}
 	if deps.Notify != nil {
 		var logTail []string
@@ -321,15 +337,27 @@ func summarizeJSON(list []HostSummary) string {
 
 // StartDeploy 部署入口：创建 run 记录、准备日志文件与停止信号，后台执行。
 func StartDeploy(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, skipBuild bool, trigger string) (string, error) {
+	return StartDeployWithOptions(deps, config, entries, skipBuild, trigger, RunOptions{})
+}
+
+// StartDeployWithOptions 同 StartDeploy，可指定本次运行参数（如远端指令指定分支）。
+func StartDeployWithOptions(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, skipBuild bool, trigger string, opts RunOptions) (string, error) {
 	if len(entries) == 0 {
 		return "", fmt.Errorf("部署配置「%s」未关联任何主机", config.Name)
 	}
-	runID, rl, ctx, cancel, err := prepareRun(deps, config, trigger)
+	branch := strings.TrimSpace(opts.Branch)
+	if config.GitEnabled && branch == "" {
+		branch = strings.TrimSpace(config.GitBranch)
+	}
+	if !config.GitEnabled {
+		branch = ""
+	}
+	runID, rl, ctx, cancel, err := prepareRunWithBranch(deps, config, trigger, branch)
 	if err != nil {
 		return "", err
 	}
 	go func() {
-		summaries, resErr := execute(deps, config, entries, skipBuild, trigger, runID, rl, ctx)
+		summaries, resErr := execute(deps, config, entries, skipBuild, trigger, runID, rl, ctx, opts)
 		finalizeRun(deps, config, runID, rl, summaries, resErr, "部署", trigger)
 		cancel()
 	}()
@@ -350,10 +378,50 @@ type hostGroup struct {
 }
 
 // execute 实际执行部署流水线。
-func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, skipBuild bool, trigger, runID string, rl *runLog, ctx context.Context) ([]HostSummary, error) {
+func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEntry, skipBuild bool, trigger, runID string, rl *runLog, ctx context.Context, opts RunOptions) ([]HostSummary, error) {
 	t0 := time.Now()
+	defer func() { _ = t0 }()
+	// 同一项目目录的 Git 同步/构建互斥：避免两个配置并发 checkout 互相踩踏。
+	if strings.TrimSpace(config.ProjectDir) != "" {
+		release, ok := gitsync.AcquireRepo(config.ProjectDir)
+		if !ok {
+			return nil, fmt.Errorf("项目目录正在被另一任务使用（%s）", config.ProjectDir)
+		}
+		defer release()
+	}
 	logLine(deps, runID, rl, fmt.Sprintf("=== 部署开始 config=%s trigger=%s 产物品目=%d 构建=%s",
 		config.Name, trigger, len(entries), skipState(skipBuild)), events.LevelInfo)
+
+	// ---- GIT（可选：拉取远端并切到指定分支）----
+	if config.GitEnabled {
+		branch := strings.TrimSpace(opts.Branch)
+		if branch == "" {
+			branch = strings.TrimSpace(config.GitBranch)
+		}
+		remote := strings.TrimSpace(config.GitRemote)
+		if remote == "" {
+			remote = "origin"
+		}
+		timeout := time.Duration(config.GitTimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = 120 * time.Second
+		}
+		logLine(deps, runID, rl, fmt.Sprintf("[GIT] Git 同步开始：remote=%s branch=%s", remote, branch), events.LevelInfo)
+		gres, gerr := gitsync.Sync(ctx, gitsync.Options{ProjectDir: config.ProjectDir, Remote: remote, Branch: branch, Timeout: timeout}, func(line string, errLine bool) {
+			lv := events.LevelInfo
+			if errLine {
+				lv = events.LevelError
+			}
+			logLine(deps, runID, rl, line, lv)
+		})
+		if gerr != nil {
+			return nil, fmt.Errorf("[GIT] %w", gerr)
+		}
+		if err := deps.Store.SetRunGit(runID, gres.Branch, gres.Commit); err != nil {
+			slog.Warn("回填 Git 结果失败", "run", runID, "err", err)
+		}
+		logLine(deps, runID, rl, fmt.Sprintf("[GIT] Git 同步完成：%s/%s @ %s", remote, gres.Branch, gres.Short), events.LevelInfo)
+	}
 
 	// ---- BEFORE（本地前置命令）----
 	if len(config.Before) > 0 {

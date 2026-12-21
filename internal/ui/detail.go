@@ -19,6 +19,7 @@ import (
 
 	"deploy-toolkit-go/internal/build"
 	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/gitsync"
 	"deploy-toolkit-go/internal/model"
 )
 
@@ -96,6 +97,11 @@ type detailState struct {
 	detectPick    string            // 多候选时下拉选中的候选文案
 	detectNote    string            // 识别/应用建议后的附加提示
 	artifactHint  string            // 当前构建类型的默认产物 glob 提示
+
+	// ---------- Git 拉取与分支（Iter 12）表单校验错误 ----------
+	gitErrRemote  string
+	gitErrBranch  string
+	gitErrTimeout string
 }
 
 // entryTargetForm 可编辑的目标主机（主机 + 远程目录）。
@@ -150,6 +156,13 @@ type configForm struct {
 	Before       string           // 多行文本：每行一条命令
 	After        string           // 多行文本：每行一条命令
 	PluginSteps  []pluginStepForm // 构建后执行的插件步骤
+
+	// Git 拉取与分支（Iter 12）：构建前按配置同步远端分支
+	GitEnabled             bool
+	GitRemote              string
+	GitBranch              string
+	GitAllowBranchOverride bool
+	GitTimeout             string // 1..3600 秒
 }
 
 // initBuildOpts 按当前配置的构建类型与 build_options 初始化动态表单态。
@@ -975,6 +988,18 @@ func configToForm(cfg model.DeployConfig) configForm {
 	if parallel <= 0 {
 		parallel = 1
 	}
+	gitRemote := strings.TrimSpace(cfg.GitRemote)
+	if gitRemote == "" {
+		gitRemote = "origin"
+	}
+	gitBranch := strings.TrimSpace(cfg.GitBranch)
+	if gitBranch == "" {
+		gitBranch = "main"
+	}
+	gitTimeout := cfg.GitTimeoutSec
+	if gitTimeout <= 0 {
+		gitTimeout = 120
+	}
 	return configForm{
 		Name:         cfg.Name,
 		ProjectDir:   cfg.ProjectDir,
@@ -997,6 +1022,12 @@ func configToForm(cfg model.DeployConfig) configForm {
 		Before:       strings.Join(cfg.Before, "\n"),
 		After:        strings.Join(cfg.After, "\n"),
 		PluginSteps:  pluginStepsToForm(cfg.PluginSteps),
+
+		GitEnabled:             cfg.GitEnabled,
+		GitRemote:              gitRemote,
+		GitBranch:              gitBranch,
+		GitAllowBranchOverride: cfg.GitAllowBranchOverride,
+		GitTimeout:             fmt.Sprintf("%d", gitTimeout),
 	}
 }
 
@@ -1033,6 +1064,30 @@ func formToConfig(base model.DeployConfig, f configForm) model.DeployConfig {
 	out.Before = splitCommandLines(f.Before)
 	out.After = splitCommandLines(f.After)
 	out.PluginSteps = formPluginStepsJSON(f.PluginSteps)
+	out.GitEnabled = f.GitEnabled
+	if f.GitEnabled {
+		out.GitRemote = strings.TrimSpace(f.GitRemote)
+		out.GitBranch = strings.TrimSpace(f.GitBranch)
+		out.GitAllowBranchOverride = f.GitAllowBranchOverride
+		if sec, err := strconv.ParseInt(strings.TrimSpace(f.GitTimeout), 10, 64); err == nil && sec >= 1 && sec <= 3600 {
+			out.GitTimeoutSec = sec
+		} else if out.GitTimeoutSec <= 0 {
+			out.GitTimeoutSec = 120
+		}
+	} else {
+		// 关闭时保留默认值，便于下次开启
+		if strings.TrimSpace(f.GitRemote) != "" {
+			out.GitRemote = strings.TrimSpace(f.GitRemote)
+		}
+		if strings.TrimSpace(f.GitBranch) != "" {
+			out.GitBranch = strings.TrimSpace(f.GitBranch)
+		}
+		if sec, err := strconv.ParseInt(strings.TrimSpace(f.GitTimeout), 10, 64); err == nil && sec >= 1 && sec <= 3600 {
+			out.GitTimeoutSec = sec
+		} else if out.GitTimeoutSec <= 0 {
+			out.GitTimeoutSec = 120
+		}
+	}
 	out.UpdatedAt = model.Now()
 	return out
 }
@@ -1062,6 +1117,26 @@ func (a *App) saveDetailConfig() {
 	if strings.TrimSpace(f.ProjectDir) == "" {
 		a.toast("项目目录不能为空", false)
 		return
+	}
+	// Git 拉取与分支（Iter 12）：仅启用时校验远端、默认分支与超时
+	a.detail.gitErrRemote, a.detail.gitErrBranch, a.detail.gitErrTimeout = "", "", ""
+	if f.GitEnabled {
+		remote := strings.TrimSpace(f.GitRemote)
+		if !gitRemoteValid(remote) {
+			a.detail.gitErrRemote = "远端名称需以字母或数字开头，仅可包含字母、数字、._/-"
+		}
+		branch := strings.TrimSpace(f.GitBranch)
+		if err := gitsync.ValidateBranch(branch); err != nil {
+			a.detail.gitErrBranch = "分支名不合法，请使用如 main、release/1.2 的分支名"
+		}
+		sec, err := strconv.Atoi(strings.TrimSpace(f.GitTimeout))
+		if err != nil || sec < 1 || sec > 3600 {
+			a.detail.gitErrTimeout = "超时需为 1–3600 的整数"
+		}
+		if a.detail.gitErrRemote != "" || a.detail.gitErrBranch != "" || a.detail.gitErrTimeout != "" {
+			a.invalidate()
+			return
+		}
 	}
 	for i, ef := range a.detail.editEntries {
 		if strings.TrimSpace(ef.Artifact) == "" {
@@ -1155,6 +1230,7 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						}
 					})
 				})
+				a.detailGitSection(c, t, p)
 				a.detailBuildSection(c, t, p)
 			})
 

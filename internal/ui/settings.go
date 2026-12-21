@@ -127,6 +127,12 @@ func (a *App) settingsPage(c *ui.Context) {
 			// ========== 入站回调卡片（IM 卡片回调 / 通用入站通知，T-N-10） ==========
 			a.inboundCard(c, p)
 
+			// ========== 远程打包机器人卡片（飞书 / 钉钉，Iter 12） ==========
+			a.remoteBotCard(c, p)
+
+			// ========== 远程指令记录卡片（Iter 12） ==========
+			a.remoteLogsCard(c, p)
+
 			// ========== 后台服务卡片（Windows 服务安装/启停/卸载） ==========
 			a.serviceCard(c, p)
 

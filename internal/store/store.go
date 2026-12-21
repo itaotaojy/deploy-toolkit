@@ -108,6 +108,11 @@ CREATE TABLE IF NOT EXISTS deploy_configs (
     build_offline INTEGER NOT NULL DEFAULT 0,
     build_options TEXT NOT NULL DEFAULT '',
     plugin_steps TEXT NOT NULL DEFAULT '',
+    git_enabled INTEGER NOT NULL DEFAULT 0,
+    git_remote TEXT NOT NULL DEFAULT 'origin',
+    git_branch TEXT NOT NULL DEFAULT 'main',
+    git_allow_branch_override INTEGER NOT NULL DEFAULT 0,
+    git_timeout_sec INTEGER NOT NULL DEFAULT 120,
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -152,7 +157,9 @@ CREATE TABLE IF NOT EXISTS deploy_runs (
     started_at TEXT NOT NULL DEFAULT '',
     finished_at TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
-    log_path TEXT NOT NULL DEFAULT ''
+    log_path TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    commit_sha TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS schedules (
     id TEXT PRIMARY KEY,
@@ -184,6 +191,9 @@ func (s *Store) migrate() error {
 	if err := s.migratePlugins(); err != nil {
 		return err
 	}
+	if err := s.migrateRemotebot(); err != nil {
+		return err
+	}
 	// 旧库列迁移：已存在时忽略报错。
 	alter := []string{
 		"ALTER TABLE deploy_configs ADD COLUMN artifact_path TEXT NOT NULL DEFAULT ''",
@@ -202,6 +212,13 @@ func (s *Store) migrate() error {
 		"ALTER TABLE notify_logs ADD COLUMN http_status INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE notify_logs ADD COLUMN response_summary TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE notify_logs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE deploy_configs ADD COLUMN git_enabled INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE deploy_configs ADD COLUMN git_remote TEXT NOT NULL DEFAULT 'origin'",
+		"ALTER TABLE deploy_configs ADD COLUMN git_branch TEXT NOT NULL DEFAULT 'main'",
+		"ALTER TABLE deploy_configs ADD COLUMN git_allow_branch_override INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE deploy_configs ADD COLUMN git_timeout_sec INTEGER NOT NULL DEFAULT 120",
+		"ALTER TABLE deploy_runs ADD COLUMN branch TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE deploy_runs ADD COLUMN commit_sha TEXT NOT NULL DEFAULT ''",
 	}
 	for _, q := range alter {
 		if _, err := s.db.Exec(q); err != nil {

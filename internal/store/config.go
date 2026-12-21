@@ -16,7 +16,8 @@ import (
 func (s *Store) ListConfigs() ([]model.DeployConfig, error) {
 	rows, err := s.db.Query(`SELECT id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
-		build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,created_at,updated_at
+		build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
+		git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,created_at,updated_at
 		FROM deploy_configs ORDER BY name`)
 	if err != nil {
 		slog.Error("list_configs 失败", "err", err)
@@ -37,13 +38,26 @@ func (s *Store) ListConfigs() ([]model.DeployConfig, error) {
 func scanConfig(r rowScanner) (model.DeployConfig, error) {
 	var c model.DeployConfig
 	var beforeJSON, afterJSON, artifactPath, hookURL, buildModules, buildType, buildOptions, pluginSteps string
-	var backup, skipTests, buildCache, buildOffline int64
+	var backup, skipTests, buildCache, buildOffline, gitEnabled, gitAllow, gitTimeout int64
 	var buildThreads sql.NullInt64
 	if err := r.Scan(&c.ID, &c.Name, &c.ProjectDir, &c.BuildGoal, &c.PomPath, &c.ArtifactGlob, &artifactPath,
 		&c.RemotePath, &backup, &c.MaxParallel, &beforeJSON, &afterJSON, &c.HealthCmd, &c.LogPath,
-		&hookURL, &skipTests, &buildThreads, &buildModules, &buildType, &buildCache, &buildOffline, &buildOptions, &pluginSteps, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&hookURL, &skipTests, &buildThreads, &buildModules, &buildType, &buildCache, &buildOffline, &buildOptions, &pluginSteps,
+		&gitEnabled, &c.GitRemote, &c.GitBranch, &gitAllow, &gitTimeout, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return c, fmt.Errorf("读取部署配置失败: %w", err)
 	}
+	c.GitEnabled = gitEnabled != 0
+	c.GitAllowBranchOverride = gitAllow != 0
+	if c.GitRemote == "" {
+		c.GitRemote = "origin"
+	}
+	if c.GitBranch == "" {
+		c.GitBranch = "main"
+	}
+	if gitTimeout <= 0 {
+		gitTimeout = 120
+	}
+	c.GitTimeoutSec = gitTimeout
 	c.BuildOptions = buildOptions
 	c.PluginSteps = pluginSteps
 	c.ArtifactPath = artifactPath
@@ -94,8 +108,9 @@ func (s *Store) UpsertConfig(c *model.DeployConfig) error {
 	_, err = tx.Exec(
 		`INSERT INTO deploy_configs (id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		 remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
-		 build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,created_at,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
+		 git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, project_dir=excluded.project_dir,
 		   build_goal=excluded.build_goal, pom_path=excluded.pom_path, artifact_glob=excluded.artifact_glob,
 		   artifact_path=excluded.artifact_path, remote_path=excluded.remote_path, backup=excluded.backup,
@@ -103,11 +118,16 @@ func (s *Store) UpsertConfig(c *model.DeployConfig) error {
 		   health_cmd=excluded.health_cmd, log_path=excluded.log_path, hook_url=excluded.hook_url,
 		   skip_tests=excluded.skip_tests, build_threads=excluded.build_threads, build_modules=excluded.build_modules,
 		   build_type=excluded.build_type, build_cache=excluded.build_cache, build_offline=excluded.build_offline,
-		   build_options=excluded.build_options, plugin_steps=excluded.plugin_steps, updated_at=excluded.updated_at`,
+		   build_options=excluded.build_options, plugin_steps=excluded.plugin_steps,
+		   git_enabled=excluded.git_enabled, git_remote=excluded.git_remote, git_branch=excluded.git_branch,
+		   git_allow_branch_override=excluded.git_allow_branch_override, git_timeout_sec=excluded.git_timeout_sec,
+		   updated_at=excluded.updated_at`,
 		c.ID, c.Name, c.ProjectDir, c.BuildGoal, c.PomPath, c.ArtifactGlob, c.ArtifactPath,
 		c.RemotePath, boolToInt(c.Backup), c.MaxParallel, string(before), string(after),
 		c.HealthCmd, c.LogPath, c.HookURL, boolToInt(c.SkipTests), c.BuildThreads, c.BuildModules,
-		c.BuildType, boolToInt(c.BuildCache), boolToInt(c.BuildOffline), c.BuildOptions, c.PluginSteps, created, now(),
+		c.BuildType, boolToInt(c.BuildCache), boolToInt(c.BuildOffline), c.BuildOptions, c.PluginSteps,
+		boolToInt(c.GitEnabled), defaultStr(c.GitRemote, "origin"), defaultStr(c.GitBranch, "main"),
+		boolToInt(c.GitAllowBranchOverride), normalizeGitTimeout(c.GitTimeoutSec), created, now(),
 	)
 	if err != nil {
 		slog.Error("upsert_config 失败", "name", c.Name, "err", err)
@@ -331,16 +351,30 @@ func (s *Store) DeleteRun(id string) error {
 
 // CreateRun 创建一条 running 记录，返回 run_id。
 func (s *Store) CreateRun(configID, trigger string) (string, error) {
+	return s.CreateRunWithBranch(configID, trigger, "")
+}
+
+// CreateRunWithBranch 创建带分支名的 running 记录（远程指令/手动指定分支）。
+func (s *Store) CreateRunWithBranch(configID, trigger, branch string) (string, error) {
 	id := newID()
 	_, err := s.db.Exec(
-		`INSERT INTO deploy_runs (id, config_id, status, trigger, started_at, log_path) VALUES (?,?,?,?,?,'')`,
-		id, configID, "running", trigger, now(),
+		`INSERT INTO deploy_runs (id, config_id, status, trigger, started_at, log_path, branch) VALUES (?,?,?,?,?,'',?)`,
+		id, configID, "running", trigger, now(), strings.TrimSpace(branch),
 	)
 	if err != nil {
 		slog.Error("create_run 失败", "config", configID, "err", err)
 		return "", fmt.Errorf("创建 deploy_run 失败 config=%s: %w", configID, err)
 	}
 	return id, nil
+}
+
+// SetRunGit 回填 Git 同步结果（分支与提交 SHA）。
+func (s *Store) SetRunGit(runID, branch, commitSHA string) error {
+	if _, err := s.db.Exec("UPDATE deploy_runs SET branch=?, commit_sha=? WHERE id=?", branch, commitSHA, runID); err != nil {
+		slog.Error("set_run_git 失败", "run", runID, "err", err)
+		return fmt.Errorf("回填 Git 结果失败 run=%s: %w", runID, err)
+	}
+	return nil
 }
 
 // SetRunLogPath 回填 run 日志路径。
@@ -372,9 +406,9 @@ func (s *Store) FinishRun(id string, ok bool, summary string) error {
 func (s *Store) GetRun(id string) (*model.DeployRun, error) {
 	var r model.DeployRun
 	err := s.db.QueryRow(
-		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path
+		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path,branch,commit_sha
 		 FROM deploy_runs WHERE id=?`, id).
-		Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath)
+		Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath, &r.Branch, &r.CommitSHA)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -388,7 +422,7 @@ func (s *Store) GetRun(id string) (*model.DeployRun, error) {
 // ListRuns 最近运行记录（按开始时间倒序，limit 条）。
 func (s *Store) ListRuns(limit int64) ([]model.DeployRun, error) {
 	rows, err := s.db.Query(
-		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path
+		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path,branch,commit_sha
 		 FROM deploy_runs ORDER BY started_at DESC LIMIT ?`, limit)
 	if err != nil {
 		slog.Error("list_runs 失败", "err", err)
@@ -398,7 +432,7 @@ func (s *Store) ListRuns(limit int64) ([]model.DeployRun, error) {
 	var out []model.DeployRun
 	for rows.Next() {
 		var r model.DeployRun
-		if err := rows.Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath); err != nil {
+		if err := rows.Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath, &r.Branch, &r.CommitSHA); err != nil {
 			return nil, fmt.Errorf("读取运行记录失败: %w", err)
 		}
 		out = append(out, r)
@@ -410,7 +444,7 @@ func (s *Store) ListRuns(limit int64) ([]model.DeployRun, error) {
 // 详情页按配置加载历史与最近日志，避免全局运行记录被其他配置挤占。
 func (s *Store) ListRunsByConfig(configID string, limit int64) ([]model.DeployRun, error) {
 	rows, err := s.db.Query(
-		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path
+		`SELECT id,config_id,status,trigger,started_at,finished_at,summary,log_path,branch,commit_sha
 		 FROM deploy_runs WHERE config_id = ? ORDER BY started_at DESC LIMIT ?`, configID, limit)
 	if err != nil {
 		slog.Error("list_runs_by_config 失败", "config", configID, "err", err)
@@ -420,7 +454,7 @@ func (s *Store) ListRunsByConfig(configID string, limit int64) ([]model.DeployRu
 	var out []model.DeployRun
 	for rows.Next() {
 		var r model.DeployRun
-		if err := rows.Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath); err != nil {
+		if err := rows.Scan(&r.ID, &r.ConfigID, &r.Status, &r.Trigger, &r.StartedAt, &r.FinishedAt, &r.Summary, &r.LogPath, &r.Branch, &r.CommitSHA); err != nil {
 			return nil, fmt.Errorf("读取运行记录失败: %w", err)
 		}
 		out = append(out, r)

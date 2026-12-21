@@ -220,6 +220,25 @@ type App struct {
 	inboundStatusAddr   string // 后台回传：实际监听地址
 	inboundStatusErr    string // 后台回传：监听失败原因
 
+	// ---------- 设置页「远程打包机器人」与「远程指令记录」状态（Iter 12，仅主线程读写） ----------
+	remoteBots            []model.IMBot // 机器人列表（脱敏视图，不含明文凭据）
+	remoteBotsLoaded      bool          // 是否已从存储加载
+	remoteBotsErr         string        // 加载失败信息
+	remoteBotFormOpen     bool          // 新增/编辑内联表单是否展开
+	remoteBotForm         remoteBotForm // 表单字段
+	remoteBotFormErrs     map[string]string
+	remoteBotFormErr      string // 表单顶部错误块（连接错误等）
+	remoteBotTesting      map[string]bool
+	remoteBotConfirmDel   string    // 待二次确认删除的机器人 ID
+	remoteBotDelAt        time.Time // 首次点击删除的时间（8 秒复位）
+	remoteBotAllowConfirm bool      // 「允许所有人」保存二次确认
+	remoteBotErrAt        time.Time // 测试/连接错误块出现时间
+	remoteBotCfgList      []model.DeployConfig
+	remoteLogs            []model.IMCommandLog // 远程指令记录
+	remoteLogsLoaded      bool
+	remoteLogsErr         string
+	remoteLogsFilter      string // ""=全部 ok rejected fail
+
 	// ---------- 插件页与插件市场状态（P4，受 a.mu 保护；测试/截图可预置） ----------
 	pluginInstalled       []plugin.InstalledPlugin // 已安装聚合列表
 	pluginInstalledLoaded bool                     // 是否已从存储加载
@@ -250,6 +269,35 @@ type App struct {
 	notifyLogsStamp  int               // 通知分发器变更计数（后台 OnChange 递增）
 	notifyLogsFilter string            // 状态筛选：""=全部 success failed
 	notifyLogsErr    string            // 读取记录失败信息
+}
+
+// remoteBotForm 新增/编辑远程机器人内联表单字段。
+type remoteBotForm struct {
+	EditID           string
+	Name             string
+	Provider         string // feishu | dingtalk
+	FeishuAppID      string
+	FeishuSecret     string
+	DingClientID     string
+	DingSecret       string
+	DingRobotCode    string
+	AllowText        string
+	AllowAll         bool
+	Enabled          bool
+	ShowSecret       bool              // 是否明文显示当前输入的 Secret
+	ConfigRows       []remoteBotCfgRow // 可触发配置勾选与别名（随表单持久引用，供输入框绑定）
+	OriginalProvider string            // 编辑时原平台（用于判断切换平台后凭据需重填）
+	HasSavedSecret   bool              // 编辑时原平台已配置密钥（Secret 留空表示不变）
+}
+
+// remoteBotCfgRow 表单里一行可触发配置的勾选/别名状态。
+type remoteBotCfgRow struct {
+	ConfigID       string
+	Name           string
+	GitEnabled     bool
+	GitAllowBranch bool
+	Selected       bool
+	Alias          string
 }
 
 // hostForm 主机编辑表单的临时字段（保存时再转换回 model.Host）。
@@ -712,6 +760,54 @@ func (a *App) apply(evt events.UiEvent) {
 		// IM 回调 view_log：主线程打开对应配置详情日志页签
 		cfgID, runID := e.ConfigID, e.RunID
 		a.queue = append(a.queue, func() { a.openRunLogMain(cfgID, runID) })
+
+	case events.RemoteBotStatus:
+		// 远程机器人连接状态变化：更新设置页列表行状态与错误摘要
+		for i := range a.remoteBots {
+			if a.remoteBots[i].ID != e.BotID {
+				continue
+			}
+			a.remoteBots[i].Status = e.Status
+			if e.Status == "connected" {
+				a.remoteBots[i].LastError = ""
+				if e.LastConnectedAt != "" {
+					a.remoteBots[i].LastConnectedAt = e.LastConnectedAt
+				}
+			} else if e.LastError != "" {
+				a.remoteBots[i].LastError = e.LastError
+			}
+			break
+		}
+		if e.Status == "error" && e.LastError != "" {
+			a.remoteBotFormErr = e.LastError
+			a.remoteBotErrAt = time.Now()
+		}
+
+	case events.RemoteBotTestResult:
+		// 测试连接结果：更新行状态、按钮状态并 toast 提示
+		delete(a.remoteBotTesting, e.BotID)
+		for i := range a.remoteBots {
+			if a.remoteBots[i].ID != e.BotID {
+				continue
+			}
+			if e.OK {
+				a.remoteBots[i].Status = "connected"
+				a.remoteBots[i].LastError = ""
+				a.remoteBots[i].LastConnectedAt = model.Now()
+			} else {
+				a.remoteBots[i].Status = "error"
+				a.remoteBots[i].LastError = e.Err
+			}
+			break
+		}
+		if e.OK {
+			a.remoteBotFormErr = ""
+			a.setToastLocked("连接成功，机器人已就绪", true)
+		} else {
+			a.remoteBotFormErr = e.Err
+			a.remoteBotErrAt = time.Now()
+			a.setToastLocked("连接失败："+e.Err, false)
+		}
 
 	default:
 		slog.Debug("未处理的后台事件", "kind", evt)

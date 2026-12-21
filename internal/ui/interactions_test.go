@@ -472,7 +472,7 @@ func TestDetailEntryAndTargetDeletes(t *testing.T) {
 		Targets: []entryTargetForm{{HostID: "h1", RemoteDir: "/opt/a"}, {HostID: "h2", RemoteDir: "/opt/b"}},
 	}}
 
-	tt := ui.NewTester(app.view, 1360, 860)
+	tt := ui.NewTester(app.view, 1360, 960)
 	tt.SetDark(true)
 	tt.Frame()
 

@@ -115,13 +115,16 @@
 - [x] **T-C-03** CLI 补齐：`dtk notify channels|rules|logs|test`（`internal/cli/notify.go`，渠道增删改查/启停/测试、规则设置、记录查询、全部或指定渠道测试发送）；`dtk build detect|toolchains`（`internal/cli/build.go`，项目识别输出 JSON 候选，工具链按已保存路径探测输出版本/错误）；`notify_build_test` 覆盖。
 - [x] **T-C-04** 文档与截图：`docs/ui-design.md` 更新入站对外地址、通知回执/按钮、Iter 11 截图用例与 6.8 节；Iter 11 截图（`build/ui-preview/iters/iter11-closure/`）浅/深走查通过；相关包测试与 `go vet` 通过后提交 `dev`。
 
-### Iter 12：远程打包机器人（飞书 / 钉钉）+ Git 拉取与切分支
+### Iter 12：远程打包机器人（飞书 / 钉钉）+ Git 拉取与切分支（已完成）
 
-- [ ] **T-R-01**（UI 先行）`docs/remote-build-bot-design.md` 与 `docs/ui-design.md` 第 10 节定稿（设置页机器人卡片、飞书/钉钉动态表单、指令记录、状态与截图用例；配置详情「Git 拉取与分支」分组）。
-- [ ] **T-R-02** 数据层：`im_bots` / `im_bot_configs` / `im_command_logs` / `im_event_dedup` 表 + `deploy_configs` Git 字段、`deploy_runs.branch/commit_sha` + model + store 加密/清理 + 单测。
-- [ ] **T-R-03** Git 拉取与切分支：`internal/git` + 流水线前置步骤（fetch、工作区脏检查、快进切换、未分叉保护、HEAD SHA 记录、超时/取消、输出脱敏、项目目录锁）+ 配置详情 Git 分组 UI 接线 + 单测。
-- [ ] **T-R-04** `internal/remotebot` 核心：Manager、指令解析（含分支参数与保留词/分支校验）、权限/限流/去重、Runner 触发（传入 Branch/Trigger）、完成后回复、指令记录。
-- [ ] **T-R-05** 飞书适配器：企业自建应用长连接收 `im.message.receive_v1`、回复/卡片发送、测试连接与单测。
-- [ ] **T-R-06** 钉钉适配器：企业内部机器人 Stream 模式收发、sessionWebhook 回复、测试连接与单测。
-- [ ] **T-R-07** UI 接线：`remote_bots_ui.go` / `remote_logs_ui.go`、状态与重载事件、服务模式只读与状态联动；配置表单/详情 Git 字段校验保存。
-- [ ] **T-R-08** 联调、Iter 12 截图走查、文档更新、测试与 dev 提交；P1：`dtk bot` CLI、指令取消/日志/重新打包。
+- [x] **T-R-01**（UI 先行）`docs/remote-build-bot-design.md` 与 `docs/ui-design.md` 第 10 节定稿（设置页机器人卡片、飞书/钉钉动态表单、指令记录、状态与截图用例；配置详情「Git 拉取与分支」分组）。
+- [x] **T-R-02** 数据层：`im_bots` / `im_bot_configs` / `im_command_logs` / `im_event_dedup` 表 + `deploy_configs` Git 字段、`deploy_runs.branch/commit_sha` + model + store 加密/清理 + 单测。
+- [x] **T-R-03** Git 拉取与切分支：`internal/gitsync`（fetch、工作区脏检查、未分叉保护、HEAD SHA、超时、脱敏、项目目录锁）+ 标准部署流水线前置步骤（`StartDeployWithOptions`）+ 配置详情 Git 分组 UI 与校验 + 单测。
+- [x] **T-R-04** `internal/remotebot` 核心：Manager、指令解析（含分支参数与保留词/分支校验）、权限/限流/去重、触发（传入 Branch/Trigger）、完成后回复、指令记录。
+- [x] **T-R-05** 飞书适配器：企业自建应用长连接收 `im.message.receive_v1`、回复卡片发送、测试连接与单测。
+- [x] **T-R-06** 钉钉适配器：企业内部机器人 Stream 模式收发、sessionWebhook 回复（失败降级开放平台）、测试连接与单测。
+- [x] **T-R-07** UI 接线：`internal/ui/remotebot_ui.go`（机器人列表/表单 + 指令记录）、`internal/ui/detail_git_ui.go`、状态与重载事件、服务模式只读与状态联动；配置表单/详情 Git 字段校验保存。
+- [x] **T-R-08** Iter 12 截图走查（`build/ui-preview/iters/iter12-remotebot/`，10 组浅/深共 20 张）、`remotebot_ui_test` 补齐、文档更新（`ui-design.md` 10.8 实现说明、`remote-build-bot-design.md` 状态）、测试与 dev 提交。
+
+> Iter 12 实现记录（2026-12-21）：依赖加入 `larksuite/oapi-sdk-go/v3 v3.14.0` 与 `open-dingtalk/dingtalk-stream-sdk-go v0.9.1`；飞书/钉钉真实凭据联调属手工验收项（自动化测试均为 mock/httptest）。
+> 遗留（P1，未纳入本次）：`dtk bot` CLI；远程指令「取消 / 日志 / 重新打包」；`buildOnly` 快捷打包路径接入 Git 同步；运行记录/日志页展示分支与短 SHA 行。

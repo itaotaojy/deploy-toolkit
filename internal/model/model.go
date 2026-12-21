@@ -56,8 +56,14 @@ type DeployConfig struct {
 	BuildOptions string `json:"build_options"`
 	// PluginSteps 插件步骤 JSON 数组（[]PluginStep），在 BUILD 成功后依次执行。
 	PluginSteps string `json:"plugin_steps"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	// Git 拉取与切分支（构建前可选步骤）。
+	GitEnabled             bool   `json:"git_enabled"`
+	GitRemote              string `json:"git_remote"`
+	GitBranch              string `json:"git_branch"`
+	GitAllowBranchOverride bool   `json:"git_allow_branch_override"`
+	GitTimeoutSec          int64  `json:"git_timeout_sec"`
+	CreatedAt              string `json:"created_at"`
+	UpdatedAt              string `json:"updated_at"`
 }
 
 // DeployRun 一次部署运行记录。
@@ -65,11 +71,13 @@ type DeployRun struct {
 	ID         string
 	ConfigID   string
 	Status     string // running | success | fail
-	Trigger    string // manual | schedule | build | restart
+	Trigger    string // manual | schedule | build | restart | feishu_bot | dingtalk_bot | ...
 	StartedAt  string
 	FinishedAt string
 	Summary    string
 	LogPath    string
+	Branch     string // Git 同步使用的分支（未启用为空）
+	CommitSHA  string // Git 同步后的 HEAD 完整 SHA（未启用为空）
 }
 
 // Schedule 定时任务。

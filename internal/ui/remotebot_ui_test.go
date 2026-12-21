@@ -1,0 +1,262 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/model"
+)
+
+func TestSplitAllowEntries(t *testing.T) {
+	users, chats := splitAllowEntries("feishu", "ou_a\nou_b, oc_group\nou_a")
+	if len(users) != 2 || users[0] != "ou_a" || users[1] != "ou_b" {
+		t.Errorf("feishu users=%v", users)
+	}
+	if len(chats) != 1 || chats[0] != "oc_group" {
+		t.Errorf("feishu chats=%v", chats)
+	}
+	users, chats = splitAllowEntries("dingtalk", "staff_1，cid_abc；staff_2")
+	if len(users) != 2 || len(chats) != 1 || chats[0] != "cid_abc" {
+		t.Errorf("dingtalk users=%v chats=%v", users, chats)
+	}
+}
+
+func TestSaveRemoteBotFormValidationAndPersist(t *testing.T) {
+	app := newInteractionApp(t)
+	app.remoteBotsLoaded = true
+	app.remoteBots = nil
+	app.newRemoteBotForm("feishu")
+	if len(app.remoteBotForm.ConfigRows) == 0 {
+		t.Skip("测试库没有配置，跳过表单保存测试")
+	}
+	first := app.remoteBotForm.ConfigRows[0].ConfigID
+
+	// 必填缺失 + 白名单为空 + 未选配置
+	app.remoteBotForm.Name = ""
+	app.saveRemoteBotForm(false)
+	for _, key := range []string{"name", "app_id", "secret", "allow", "configs"} {
+		if app.remoteBotFormErrs[key] == "" {
+			t.Errorf("期望字段错误 %s，实际 errors=%v", key, app.remoteBotFormErrs)
+		}
+	}
+	if app.remoteBotFormOpen == false {
+		t.Error("校验失败不应关闭表单")
+	}
+
+	// App ID 格式 & 非法别名 & 保留词
+	app.remoteBotForm.Name = "发布助手"
+	app.remoteBotForm.FeishuAppID = "bad-id"
+	app.remoteBotForm.FeishuSecret = "sec"
+	app.remoteBotForm.AllowText = "ou_1"
+	app.remoteBotForm.ConfigRows[0].Selected = true
+	app.remoteBotForm.ConfigRows[0].Alias = "帮助"
+	app.saveRemoteBotForm(false)
+	if !strings.Contains(app.remoteBotFormErrs["app_id"], "cli_") {
+		t.Errorf("App ID 错误 = %q", app.remoteBotFormErrs["app_id"])
+	}
+	if !strings.Contains(app.remoteBotFormErrs["alias:"+first], "内置指令词") {
+		t.Errorf("保留词错误 = %q", app.remoteBotFormErrs["alias:"+first])
+	}
+	app.remoteBotForm.FeishuAppID = "cli_abc"
+	app.remoteBotForm.ConfigRows[0].Alias = "bad alias!"
+	app.saveRemoteBotForm(false)
+	if !strings.Contains(app.remoteBotFormErrs["alias:"+first], "字母、数字") {
+		t.Errorf("非法字符错误 = %q", app.remoteBotFormErrs["alias:"+first])
+	}
+
+	// 合法保存（启用）
+	app.remoteBotForm.FeishuAppID = "cli_abc"
+	app.remoteBotForm.ConfigRows[0].Alias = "cmdb"
+	app.remoteBotForm.AllowText = "ou_1\noc_group"
+	app.remoteBotForm.Enabled = true
+	app.saveRemoteBotForm(false)
+	if len(app.remoteBotFormErrs) != 0 {
+		t.Fatalf("合法表单不应有错误: %v", app.remoteBotFormErrs)
+	}
+	if app.remoteBotFormOpen {
+		t.Error("保存成功后应关闭表单")
+	}
+	if app.toastText != "远程打包机器人已保存" || !app.toastOK {
+		t.Errorf("toast = %q ok=%v", app.toastText, app.toastOK)
+	}
+	bots, err := app.store.ListIMBots()
+	if err != nil || len(bots) != 1 {
+		t.Fatalf("bots=%v err=%v", bots, err)
+	}
+	b := bots[0]
+	if b.Name != "发布助手" || b.Provider != "feishu" || !b.Enabled || b.Status != "connecting" {
+		t.Errorf("bot = %+v", b)
+	}
+	if len(b.AllowedUsers) != 1 || b.AllowedUsers[0] != "ou_1" || len(b.AllowedChats) != 1 || b.AllowedChats[0] != "oc_group" {
+		t.Errorf("allowed users=%v chats=%v", b.AllowedUsers, b.AllowedChats)
+	}
+	if !b.HasSecret() {
+		t.Error("加密凭据未保存")
+	}
+	sec, _ := app.store.GetIMBotSecrets(b.ID)
+	if sec["app_id"] != "cli_abc" || sec["app_secret"] != "sec" {
+		t.Errorf("secrets = %v", sec)
+	}
+	auths, _ := app.store.ListIMBotConfigs(b.ID)
+	if len(auths) != 1 || auths[0].ConfigID != first || auths[0].Alias != "cmdb" {
+		t.Errorf("auths = %+v", auths)
+	}
+	// 编辑时 Secret 留空保留旧密钥，且不重复凭据
+	app.openEditRemoteBot(b)
+	if app.remoteBotForm.FeishuSecret != "" || !app.remoteBotForm.HasSavedSecret {
+		t.Errorf("编辑表单不应回显密钥: secret=%q hasSaved=%v", app.remoteBotForm.FeishuSecret, app.remoteBotForm.HasSavedSecret)
+	}
+	if app.remoteBotForm.FeishuAppID != "cli_abc" {
+		t.Errorf("编辑表单 App ID = %q", app.remoteBotForm.FeishuAppID)
+	}
+	app.remoteBotForm.FeishuSecret = ""
+	app.saveRemoteBotForm(false)
+	sec2, _ := app.store.GetIMBotSecrets(b.ID)
+	if sec2["app_secret"] != "sec" {
+		t.Errorf("留空 Secret 应保持旧密钥，实际 %v", sec2)
+	}
+	// 找到发出的 ReloadRemoteBotsCmd
+	found := false
+	for {
+		select {
+		case cmd := <-app.be.Cmd:
+			if _, ok := cmd.(*events.ReloadRemoteBotsCmd); ok {
+				found = true
+			}
+			continue
+		default:
+		}
+		break
+	}
+	if !found {
+		t.Error("保存后应发送 ReloadRemoteBotsCmd")
+	}
+}
+
+func TestRemoteBotAllowAllNeedsSecondConfirm(t *testing.T) {
+	app := newInteractionApp(t)
+	app.remoteBotsLoaded = true
+	app.remoteBots = nil
+	app.newRemoteBotForm("feishu")
+	if len(app.remoteBotForm.ConfigRows) == 0 {
+		t.Skip("测试库没有配置")
+	}
+	f := &app.remoteBotForm
+	f.Name = "全员机器人"
+	f.FeishuAppID = "cli_x"
+	f.FeishuSecret = "sec"
+	f.AllowAll = true
+	f.AllowText = ""
+	f.ConfigRows[0].Selected = true
+	app.saveRemoteBotForm(false)
+	if !app.remoteBotAllowConfirm {
+		t.Fatal("开启允许所有人后首次保存应进入二次确认")
+	}
+	if bots, _ := app.store.ListIMBots(); len(bots) != 0 {
+		t.Fatalf("首次点击不应落库: %+v", bots)
+	}
+	if !strings.Contains(app.toastText, "再次点击") {
+		t.Errorf("toast = %q", app.toastText)
+	}
+	app.saveRemoteBotForm(false)
+	if app.remoteBotFormOpen {
+		t.Errorf("二次确认后应保存成功，errors=%v", app.remoteBotFormErrs)
+	}
+	bots, _ := app.store.ListIMBots()
+	if len(bots) != 1 || !bots[0].AllowAll {
+		t.Fatalf("bots = %+v", bots)
+	}
+}
+
+func TestDetailGitFormValidationAndPersist(t *testing.T) {
+	app := newInteractionApp(t)
+	var cfg model.DeployConfig
+	for _, c := range app.configs {
+		if c.ID == "cfg-beta" {
+			cfg = c
+		}
+	}
+	app.openDetail(cfg)
+	app.detail.tab = 1
+	app.detail.editEntries = nil
+	f := &app.detail.form
+	f.GitEnabled = true
+	f.GitRemote = "-bad"
+	f.GitBranch = "bad branch"
+	f.GitTimeout = "0"
+	app.saveDetailConfig()
+	if app.detail.gitErrRemote == "" || !strings.Contains(app.detail.gitErrBranch, "分支名不合法") || app.detail.gitErrTimeout == "" {
+		t.Fatalf("git errors remote=%q branch=%q timeout=%q", app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout)
+	}
+	// 非法值不得落库
+	for _, c := range mustConfigs(t, app) {
+		if c.ID == "cfg-beta" && c.GitEnabled {
+			t.Fatal("非法 Git 配置不应保存")
+		}
+	}
+	// 修正后保存成功
+	f.GitRemote = "origin"
+	f.GitBranch = "release/1.2"
+	f.GitAllowBranchOverride = true
+	f.GitTimeout = "300"
+	app.saveDetailConfig()
+	if app.detail.gitErrRemote != "" || app.detail.gitErrBranch != "" || app.detail.gitErrTimeout != "" {
+		t.Fatalf("修正后仍有错误: %q %q %q", app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout)
+	}
+	var saved *model.DeployConfig
+	for _, c := range mustConfigs(t, app) {
+		if c.ID == "cfg-beta" {
+			cc := c
+			saved = &cc
+		}
+	}
+	if saved == nil || !saved.GitEnabled || saved.GitRemote != "origin" || saved.GitBranch != "release/1.2" || !saved.GitAllowBranchOverride || saved.GitTimeoutSec != 300 {
+		t.Fatalf("saved git config = %+v", saved)
+	}
+	// 关闭后不校验
+	f.GitEnabled = false
+	f.GitRemote = "-bad"
+	f.GitBranch = "bad branch"
+	f.GitTimeout = "0"
+	app.saveDetailConfig()
+	if app.detail.gitErrRemote != "" || app.detail.gitErrBranch != "" || app.detail.gitErrTimeout != "" {
+		t.Fatalf("关闭 Git 时不应校验: %q %q %q", app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout)
+	}
+}
+
+func mustConfigs(t *testing.T, app *App) []model.DeployConfig {
+	t.Helper()
+	list, err := app.store.ListConfigs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func TestRemoteBotEventsApply(t *testing.T) {
+	app := newInteractionApp(t)
+	app.remoteBots = []model.IMBot{{ID: "b1", Provider: "feishu", Name: "机器人", Enabled: true, Status: "connecting"}}
+	app.remoteBotTesting = map[string]bool{"b1": true}
+	app.apply(events.RemoteBotStatus{BotID: "b1", Status: "connected", LastConnectedAt: "2026-12-21 10:20:00"})
+	if app.remoteBots[0].Status != "connected" || app.remoteBots[0].LastConnectedAt != "2026-12-21 10:20:00" {
+		t.Errorf("status apply = %+v", app.remoteBots[0])
+	}
+	app.apply(events.RemoteBotTestResult{BotID: "b1", OK: false, Err: "Client Secret 无效"})
+	if app.remoteBots[0].Status != "error" || app.remoteBots[0].LastError != "Client Secret 无效" {
+		t.Errorf("test fail = %+v", app.remoteBots[0])
+	}
+	if app.remoteBotTesting["b1"] {
+		t.Error("测试结束后应清除 testing 标记")
+	}
+	if !strings.Contains(app.toastText, "连接失败：Client Secret 无效") {
+		t.Errorf("toast = %q", app.toastText)
+	}
+	app.apply(events.RemoteBotTestResult{BotID: "b1", OK: true})
+	if app.remoteBots[0].Status != "connected" || app.remoteBots[0].LastError != "" {
+		t.Errorf("test ok = %+v", app.remoteBots[0])
+	}
+	if app.toastText != "连接成功，机器人已就绪" || !app.toastOK {
+		t.Errorf("toast = %q ok=%v", app.toastText, app.toastOK)
+	}
+}

@@ -459,3 +459,33 @@ type OpenRunLog struct {
 }
 
 func (OpenRunLog) eventKind() string { return "OpenRunLog" }
+
+// ---------- 远程打包机器人（Iter 12）命令 / 事件 ----------
+
+// ReloadRemoteBotsCmd 远程机器人设置变更后，按最新配置启停/重连全部机器人；
+// Test=true 时在重载后对 BotID 做一次凭据/连通性测试。
+type ReloadRemoteBotsCmd struct {
+	BotID string
+	Test  bool
+}
+
+func (*ReloadRemoteBotsCmd) commandKind() string { return "ReloadRemoteBots" }
+
+// RemoteBotStatus 单个机器人的连接状态回传（设置页卡片据此更新状态 chip）。
+type RemoteBotStatus struct {
+	BotID           string
+	Status          string // disabled | connecting | connected | error
+	LastError       string
+	LastConnectedAt string
+}
+
+func (RemoteBotStatus) eventKind() string { return "RemoteBotStatus" }
+
+// RemoteBotTestResult 「保存并测试连接」/「重试」的测试结果。
+type RemoteBotTestResult struct {
+	BotID string
+	OK    bool
+	Err   string
+}
+
+func (RemoteBotTestResult) eventKind() string { return "RemoteBotTestResult" }

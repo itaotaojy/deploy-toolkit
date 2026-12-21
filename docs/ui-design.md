@@ -957,3 +957,17 @@
 | `detail-git-sync` | 配置详情「Git 拉取与分支」分组：已启用，远端 origin、默认分支 main、允许指令指定分支开启、超时 120 |
 | `detail-git-sync-off` | 配置详情 Git 分组：未启用（仅开关 + 说明行） |
 | `detail-git-sync-error` | 配置详情 Git 分组校验错误：默认分支非法 + 超时 0 |
+
+### 10.8 实现说明（Iter 12 落地偏差，2026-12-21）
+
+截图用例已落地至 `build/ui-preview/iters/iter12-remotebot/`（10 组浅/深共 20 张）。与上文设计稿的差异如下，后续迭代如补齐需同步更新本节：
+
+- 代码文件：远程机器人卡片/表单与指令记录合并落在 `internal/ui/remotebot_ui.go`（未拆 `remote_bots_ui.go` / `remote_logs_ui.go`）；Git 分组单独落在 `internal/ui/detail_git_ui.go`。
+- 表单 Secret 字段当前为明文 `TextInput`，未做设计稿中的 `[显示]` 切换按钮；编辑且已保存密钥时留空即保持旧密钥。
+- 「保存并测试连接」保存后表单立即收起，按钮「连接中…」态不留在表单内；列表行状态显示「连接中…/已连接/连接错误」。
+- 校验顺序：别名为内置指令词（如 `帮助`）优先提示「别名不能使用内置指令词」，其次才提示字符集限制。
+- 列表行在名称行展示「平台 chip + 接入方式 chip + 状态 chip + 开关」，操作按钮（测试/编辑/删除）在右侧下一行展示；长错误摘要显示在副标题后。
+- 远程指令记录空状态使用 `iconRobot`；筛选 pill 的 key 为 `rlog-filter-all|ok|rejected|fail`。
+- 运行详情/日志页暂未显式渲染 `分支：<branch> · 提交：<短SHA>` 摘要行（`detail_git_ui.go` 已预留 `gitSummaryLine`）；Git 同步输出在流水线日志中以 `[GIT]` 前缀呈现。
+- 仅标准部署流水线（`StartDeployWithOptions`）接入了 Git 同步与项目目录锁；`pipeline` 的纯打包快捷路径（`buildOnly`）暂未接入。
+- 飞书/钉钉的真实凭据与真实网络连接未在自动化测试中验证（单测均使用 mock/httptest）；接入真实应用属手工验收项。

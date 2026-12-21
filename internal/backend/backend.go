@@ -24,6 +24,7 @@ import (
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/pipeline"
+	"deploy-toolkit-go/internal/remotebot"
 	"deploy-toolkit-go/internal/scheduler"
 	"deploy-toolkit-go/internal/ssh/sftp"
 	"deploy-toolkit-go/internal/tail"
@@ -32,11 +33,12 @@ import (
 
 // Backend 后台调度入口。它持有共享依赖、tail 管理器、定时调度器和命令通道。
 type Backend struct {
-	Deps    *pipeline.Deps      // 共享依赖：存储、SSH 池、事件通道、日志目录、停止信号
-	Tail    *tail.Manager       // 远程日志 tail 流管理器
-	Sched   *scheduler.Manager  // cron 调度器
-	Inbound *inbound.Server     // 入站回调 HTTP 服务（IM 卡片回调 + 通用入站通知）
-	Cmd     chan events.Command // UI 投递命令的入站通道（有缓冲，避免阻塞界面线程）
+	Deps       *pipeline.Deps      // 共享依赖：存储、SSH 池、事件通道、日志目录、停止信号
+	Tail       *tail.Manager       // 远程日志 tail 流管理器
+	Sched      *scheduler.Manager  // cron 调度器
+	Inbound    *inbound.Server     // 入站回调 HTTP 服务（IM 卡片回调 + 通用入站通知）
+	RemoteBots *remotebot.Manager  // 远程打包机器人（飞书/钉钉长连接）
+	Cmd        chan events.Command // UI 投递命令的入站通道（有缓冲，避免阻塞界面线程）
 
 	// mu 保护 buildLog；Java 中可理解为守护这段 map 的锁。
 	mu       sync.Mutex
@@ -68,7 +70,42 @@ func New(deps *pipeline.Deps) *Backend {
 			}
 		},
 	})
+	b.RemoteBots = remotebot.NewManager(deps.Store, b.startRemoteBotDeploy)
+	b.RemoteBots.Emit = func(e events.UiEvent) {
+		if deps.Evt != nil {
+			deps.Evt <- e
+		}
+	}
+	deps.OnRunFinished = func(runID string, ok bool, config *model.DeployConfig, result string) {
+		if b.RemoteBots != nil {
+			b.RemoteBots.OnRunFinished(runID, ok, config, result)
+		}
+	}
 	return b
+}
+
+// startRemoteBotDeploy 由远程机器人指令触发：按配置全部条目发起部署（可带指令指定分支）。
+func (b *Backend) startRemoteBotDeploy(configID, branch, trigger string) (string, error) {
+	config, err := b.configByID(configID)
+	if err != nil {
+		return "", err
+	}
+	entries, err := b.selectEntries(configID, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	return pipeline.StartDeployWithOptions(b.Deps, config, entries, false, trigger, pipeline.RunOptions{Branch: branch})
+}
+
+// reloadRemoteBots 按最新配置重连全部机器人；需要时再测试指定机器人连通性。
+func (b *Backend) reloadRemoteBots(botID string, test bool) {
+	if b.RemoteBots == nil {
+		return
+	}
+	b.RemoteBots.Reload()
+	if test && botID != "" {
+		b.RemoteBots.TestBot(botID)
+	}
 }
 
 // redeployFromCallback 供入站 IM 回调 redeploy 动作调用：按原运行的配置重新发起一次部署。
@@ -109,11 +146,17 @@ func (b *Backend) Start() {
 			slog.Warn("入站回调启动监听失败", "err", err)
 		}
 	}
+	if b.RemoteBots != nil {
+		b.RemoteBots.Start()
+	}
 	go b.loop()
 }
 
 // Stop 停止全部后台任务。
 func (b *Backend) Stop() {
+	if b.RemoteBots != nil {
+		b.RemoteBots.Stop()
+	}
 	if b.Inbound != nil {
 		b.Inbound.Stop()
 	}
@@ -164,6 +207,8 @@ func (b *Backend) dispatch(cmd events.Command) {
 		slog.Info("定时任务全局暂停状态已更新", "paused", c.Paused)
 	case *events.ReloadInboundCmd:
 		go b.reloadInbound()
+	case *events.ReloadRemoteBotsCmd:
+		go b.reloadRemoteBots(c.BotID, c.Test)
 	case *events.CheckUpdatesCmd:
 		go b.checkUpdates()
 	case *events.DownloadUpdateCmd:

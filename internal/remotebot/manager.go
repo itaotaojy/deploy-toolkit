@@ -1,0 +1,891 @@
+package remotebot
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/gitsync"
+	"deploy-toolkit-go/internal/model"
+	"deploy-toolkit-go/internal/store"
+)
+
+const (
+	defaultUserInterval = 10 * time.Second
+	defaultBotPerMinute = 60
+)
+
+type botRuntime struct {
+	bot      model.IMBot
+	provider Provider
+	cancel   context.CancelFunc
+}
+
+type pendingRun struct {
+	botID string
+	logID string
+	msg   IncomingMessage
+}
+
+// Manager 管理所有远程打包机器人：连接生命周期、指令解析校验、触发流水线与结果回复。
+type Manager struct {
+	Store   *store.Store
+	Trigger func(configID, branch, trigger string) (runID string, err error)
+	Emit    func(events.UiEvent)
+
+	HTTPClient         *http.Client
+	FeishuBaseURL      string
+	DingTalkAPIBaseURL string
+	Factories          map[string]Factory
+	Now                func() time.Time
+	UserInterval       time.Duration
+	BotPerMinute       int
+
+	reloadMu sync.Mutex
+	mu       sync.Mutex
+	running  map[string]*botRuntime
+	pending  map[string]pendingRun
+	rateUser map[string]time.Time
+	rateBot  map[string][]time.Time
+}
+
+// NewManager 创建远程机器人管理器。
+func NewManager(s *store.Store, trigger func(configID, branch, trigger string) (string, error)) *Manager {
+	return &Manager{
+		Store:      s,
+		Trigger:    trigger,
+		running:    map[string]*botRuntime{},
+		pending:    map[string]pendingRun{},
+		rateUser:   map[string]time.Time{},
+		rateBot:    map[string][]time.Time{},
+		Now:        time.Now,
+		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) options() ProviderOptions {
+	hc := m.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	return ProviderOptions{HTTPClient: hc, FeishuBaseURL: m.FeishuBaseURL, DingTalkAPIBaseURL: m.DingTalkAPIBaseURL}
+}
+
+func (m *Manager) emit(e events.UiEvent) {
+	if m.Emit != nil && e != nil {
+		m.Emit(e)
+	}
+}
+
+// Start 启动所有已启用的机器人，并清理过期的去重/日志数据。
+func (m *Manager) Start() {
+	if m.Store == nil {
+		return
+	}
+	go m.Store.CleanupIMData()
+	m.Reload()
+}
+
+// Reload 按最新配置重启全部机器人（停掉旧的，再启动已启用的）。
+func (m *Manager) Reload() {
+	if m.Store == nil {
+		return
+	}
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	m.stopAll()
+	bots, err := m.Store.ListIMBots()
+	if err != nil {
+		slog.Error("读取远程机器人列表失败", "err", err)
+		return
+	}
+	for _, b := range bots {
+		if !b.Enabled {
+			continue
+		}
+		m.startBot(b)
+	}
+}
+
+// Stop 停止所有机器人连接（保留启用状态，下次启动自动重连）。
+func (m *Manager) Stop() {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	m.stopAll()
+}
+
+func (m *Manager) stopAll() {
+	m.mu.Lock()
+	rts := make([]*botRuntime, 0, len(m.running))
+	for id, rt := range m.running {
+		rts = append(rts, rt)
+		delete(m.running, id)
+	}
+	m.mu.Unlock()
+	for _, rt := range rts {
+		if rt.cancel != nil {
+			rt.cancel()
+		}
+		rt.provider.Stop()
+		if m.Store != nil {
+			_ = m.Store.UpdateIMBotStatus(rt.bot.ID, "disabled", "", "")
+			m.emit(events.RemoteBotStatus{BotID: rt.bot.ID, Status: "disabled"})
+		}
+	}
+}
+
+func (m *Manager) factoryFor(provider string) Factory {
+	if m.Factories != nil {
+		if f, ok := m.Factories[provider]; ok && f != nil {
+			return f
+		}
+	}
+	switch provider {
+	case "feishu":
+		return NewFeishuProvider
+	case "dingtalk":
+		return NewDingTalkProvider
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) startBot(bot model.IMBot) {
+	setErr := func(msg string) {
+		_ = m.Store.UpdateIMBotStatus(bot.ID, "error", msg, "")
+		m.emit(events.RemoteBotStatus{BotID: bot.ID, Status: "error", LastError: msg})
+	}
+	factory := m.factoryFor(bot.Provider)
+	if factory == nil {
+		setErr("不支持的机器人平台：" + bot.Provider)
+		return
+	}
+	secrets, err := m.Store.GetIMBotSecrets(bot.ID)
+	if err != nil {
+		setErr("读取机器人凭据失败: " + err.Error())
+		return
+	}
+	if verr := validateBotConfig(bot, secrets); verr != nil {
+		setErr(verr.Error())
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	rt := &botRuntime{bot: bot, cancel: cancel}
+	onStatus := func(status, errMsg string) {
+		m.mu.Lock()
+		cur := m.running[bot.ID]
+		m.mu.Unlock()
+		if cur != rt {
+			return
+		}
+		connectedAt := ""
+		if status == "connected" {
+			connectedAt = model.Now()
+		}
+		if err := m.Store.UpdateIMBotStatus(bot.ID, status, errMsg, connectedAt); err != nil {
+			slog.Warn("更新机器人在线状态失败", "bot", bot.ID, "err", err)
+		}
+		m.emit(events.RemoteBotStatus{BotID: bot.ID, Status: status, LastError: errMsg, LastConnectedAt: connectedAt})
+	}
+	rt.provider = factory(bot, secrets, m.options())
+	m.mu.Lock()
+	m.running[bot.ID] = rt
+	m.mu.Unlock()
+	_ = m.Store.UpdateIMBotStatus(bot.ID, "connecting", "", "")
+	m.emit(events.RemoteBotStatus{BotID: bot.ID, Status: "connecting"})
+	onMessage := func(msg IncomingMessage) {
+		if msg.Provider == "" {
+			msg.Provider = bot.Provider
+		}
+		m.handleIncoming(ctx, rt, msg)
+	}
+	if err := rt.provider.Start(ctx, onMessage, onStatus); err != nil {
+		cancel()
+		m.mu.Lock()
+		delete(m.running, bot.ID)
+		m.mu.Unlock()
+		setErr("连接失败: " + err.Error())
+	}
+}
+
+func validateBotConfig(bot model.IMBot, secrets map[string]string) error {
+	switch bot.Provider {
+	case "feishu":
+		if strings.TrimSpace(secrets["app_id"]) == "" || strings.TrimSpace(secrets["app_secret"]) == "" {
+			return fmt.Errorf("请填写 App ID 和 App Secret")
+		}
+	case "dingtalk":
+		if strings.TrimSpace(secrets["client_id"]) == "" || strings.TrimSpace(secrets["client_secret"]) == "" {
+			return fmt.Errorf("请填写 Client ID 和 Client Secret")
+		}
+		if strings.TrimSpace(secrets["robot_code"]) == "" {
+			return fmt.Errorf("请填写 RobotCode")
+		}
+	default:
+		return fmt.Errorf("不支持的机器人平台：%s", bot.Provider)
+	}
+	return nil
+}
+
+// TestBot 校验凭据并测试平台连通性，结果通过 RemoteBotTestResult 事件回传。
+func (m *Manager) TestBot(botID string) {
+	bot, err := m.Store.GetIMBot(botID)
+	if err != nil {
+		m.emit(events.RemoteBotTestResult{BotID: botID, OK: false, Err: "读取机器人失败: " + err.Error()})
+		return
+	}
+	fail := func(msg string) {
+		m.emit(events.RemoteBotTestResult{BotID: botID, OK: false, Err: msg})
+	}
+	factory := m.factoryFor(bot.Provider)
+	if factory == nil {
+		fail("不支持的机器人平台：" + bot.Provider)
+		return
+	}
+	secrets, err := m.Store.GetIMBotSecrets(botID)
+	if err != nil {
+		fail("读取机器人凭据失败: " + err.Error())
+		return
+	}
+	if err := validateBotConfig(*bot, secrets); err != nil {
+		fail(err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	p := factory(*bot, secrets, m.options())
+	// 临时实例不建立长连接，仅校验凭据。
+	if err := p.TestConnection(ctx); err != nil {
+		fail(err.Error())
+		return
+	}
+	m.emit(events.RemoteBotTestResult{BotID: botID, OK: true})
+}
+
+func (m *Manager) runtimeFor(botID string) *botRuntime {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running[botID]
+}
+
+// handleIncoming 异步处理单条消息，避免阻塞平台事件回调线程（3 秒响应窗口）。
+func (m *Manager) handleIncoming(parent context.Context, rt *botRuntime, msg IncomingMessage) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("处理远程指令 panic", "bot", rt.bot.ID, "panic", r)
+			}
+		}()
+		if parent.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		m.handleMessage(ctx, rt, msg)
+	}()
+}
+
+func logBase(bot model.IMBot, msg IncomingMessage) *model.IMCommandLog {
+	raw := strings.TrimSpace(msg.Text)
+	return &model.IMCommandLog{
+		BotID:      bot.ID,
+		BotName:    bot.Name,
+		Provider:   bot.Provider,
+		ChatID:     msg.ChatID,
+		ChatType:   msg.ChatType,
+		SenderID:   msg.SenderID,
+		SenderName: msg.SenderName,
+		MessageID:  msg.MessageID,
+		EventID:    msg.EventID,
+		RawText:    raw,
+	}
+}
+
+func (m *Manager) sendReply(ctx context.Context, rt *botRuntime, to IncomingMessage, reply ReplyMessage) {
+	if err := rt.provider.SendReply(ctx, to, reply); err != nil {
+		slog.Warn("远程机器人回复失败", "bot", rt.bot.ID, "err", err)
+	}
+}
+
+// replyRejected 记录并回复一条拒绝/错误指令。
+func (m *Manager) replyRejected(ctx context.Context, rt *botRuntime, msg IncomingMessage, cmd Command, logID, configID, errMsg string) {
+	reply := ReplyMessage{Title: "无法执行", Text: errMsg, Tone: "error"}
+	if logID == "" {
+		l := logBase(rt.bot, msg)
+		l.Command = cmd.Name
+		l.Args = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msg.Text), cmd.Name))
+		l.ConfigID = configID
+		l.Status = "rejected"
+		l.Error = errMsg
+		l.Reply = errMsg
+		l.FinishedAt = model.Now()
+		if err := m.Store.InsertIMCommandLog(l); err != nil {
+			slog.Warn("写入远程指令记录失败", "err", err)
+		}
+	} else {
+		_ = m.Store.UpdateIMCommandLog(logID, "rejected", "", errMsg, errMsg, model.Now())
+	}
+	m.sendReply(ctx, rt, msg, reply)
+}
+
+func (m *Manager) handleMessage(ctx context.Context, rt *botRuntime, msg IncomingMessage) {
+	bot := rt.bot
+	if msg.ChatType == "group" && !msg.Addressed {
+		return
+	}
+	raw := strings.TrimSpace(msg.Text)
+	if raw == "" {
+		return
+	}
+	dedupKey := msg.EventID
+	if dedupKey == "" {
+		dedupKey = msg.MessageID
+	}
+	if dedupKey != "" {
+		ok, err := m.Store.ClaimIMEvent(bot.Provider, dedupKey)
+		if err != nil {
+			slog.Warn("事件去重写入失败", "err", err)
+		} else if !ok {
+			l := logBase(bot, msg)
+			l.Status = "duplicate"
+			l.Command = "duplicate"
+			l.FinishedAt = model.Now()
+			_ = m.Store.InsertIMCommandLog(l)
+			return
+		}
+	}
+	cmd, perr := ParseCommand(raw)
+	if perr != nil {
+		name := cmd.Name
+		if name == "" {
+			name = "unknown"
+		}
+		m.replyRejected(ctx, rt, msg, Command{Name: name}, "", "", perr.Error())
+		return
+	}
+	switch cmd.Name {
+	case "help":
+		m.sendReply(ctx, rt, msg, helpReply())
+	case "list":
+		m.sendReply(ctx, rt, msg, m.listReply(bot))
+	case "status":
+		reply := m.statusReply(ctx, rt, msg, cmd)
+		m.sendReply(ctx, rt, msg, reply)
+	case "build":
+		m.handleBuild(ctx, rt, msg, raw, cmd)
+	}
+}
+
+func helpReply() ReplyMessage {
+	text := strings.Join([]string{
+		"发送以下指令控制打包：",
+		"- `打包 <配置或别名> [分支]`：触发打包；分支可省略，或用 `分支=release/1.2` 指定",
+		"- `列表`：查看可触发的配置与默认分支",
+		"- `状态 [配置或别名]`：查看最近一次或指定配置的运行状态",
+		"- `帮助`：查看本说明",
+		"示例：`打包 demo`、`打包 demo release/1.2`、`打包 demo 分支=feature/login`",
+	}, "\n")
+	return ReplyMessage{Title: "远程打包帮助", Text: text, Tone: "info"}
+}
+
+func (m *Manager) authorizedConfigs(bot model.IMBot) ([]model.IMBotConfig, map[string]model.DeployConfig) {
+	all, err := m.Store.ListConfigs()
+	if err != nil {
+		slog.Warn("读取部署配置失败", "err", err)
+		return nil, map[string]model.DeployConfig{}
+	}
+	byID := make(map[string]model.DeployConfig, len(all))
+	for _, c := range all {
+		byID[c.ID] = c
+	}
+	list, err := m.Store.ListIMBotConfigs(bot.ID)
+	if err != nil {
+		slog.Warn("读取机器人授权配置失败", "err", err)
+		return nil, byID
+	}
+	out := make([]model.IMBotConfig, 0, len(list))
+	for _, ac := range list {
+		if !ac.Enabled {
+			continue
+		}
+		if _, ok := byID[ac.ConfigID]; !ok {
+			continue
+		}
+		out = append(out, ac)
+	}
+	return out, byID
+}
+
+func (m *Manager) listReply(bot model.IMBot) ReplyMessage {
+	auths, _ := m.authorizedConfigs(bot)
+	if len(auths) == 0 {
+		return ReplyMessage{Title: "可触发的配置", Text: "当前机器人未授权任何配置，请联系管理员在设置页添加。", Tone: "info"}
+	}
+	lines := []string{"当前机器人可触发的配置："}
+	for _, ac := range auths {
+		label := ac.ConfigName
+		if ac.Alias != "" {
+			label = ac.Alias + "（配置：" + ac.ConfigName + "）"
+		}
+		line := "- " + label
+		if ac.GitEnabled {
+			br := ac.GitBranch
+			if br == "" {
+				br = "main"
+			}
+			line += " · 默认分支：" + br
+			if ac.GitAllowBranch {
+				line += " · 可指定分支"
+			}
+		} else {
+			line += " · Git 同步未启用"
+		}
+		lines = append(lines, line)
+	}
+	lines = append(lines, "发送：打包 <配置或别名> [分支]")
+	return ReplyMessage{Title: "可触发的配置", Text: strings.Join(lines, "\n"), Tone: "info"}
+}
+
+func (m *Manager) resolveConfig(bot model.IMBot, arg string) (model.IMBotConfig, model.DeployConfig, string) {
+	arg = strings.TrimSpace(arg)
+	auths, byID := m.authorizedConfigs(bot)
+	for _, ac := range auths {
+		if strings.EqualFold(strings.TrimSpace(ac.Alias), arg) && strings.TrimSpace(ac.Alias) != "" {
+			return ac, byID[ac.ConfigID], ""
+		}
+	}
+	for _, ac := range auths {
+		c := byID[ac.ConfigID]
+		if strings.EqualFold(strings.TrimSpace(ac.ConfigName), arg) || strings.EqualFold(strings.TrimSpace(c.Name), arg) {
+			return ac, c, ""
+		}
+	}
+	for _, c := range byID {
+		if strings.EqualFold(strings.TrimSpace(c.Name), arg) {
+			return model.IMBotConfig{}, model.DeployConfig{}, fmt.Sprintf("配置「%s」未授权给本机器人，可发送「列表」查看可触发的配置。", arg)
+		}
+	}
+	return model.IMBotConfig{}, model.DeployConfig{}, fmt.Sprintf("未找到配置「%s」，发送「列表」查看可触发的配置。", arg)
+}
+
+func (m *Manager) statusReply(ctx context.Context, rt *botRuntime, msg IncomingMessage, cmd Command) ReplyMessage {
+	_ = ctx
+	bot := rt.bot
+	if cmd.ConfigArg != "" {
+		_, cfg, errMsg := m.resolveConfig(bot, cmd.ConfigArg)
+		if errMsg != "" {
+			return ReplyMessage{Title: "配置状态", Text: errMsg, Tone: "error"}
+		}
+		runs, _ := m.Store.ListRunsByConfig(cfg.ID, 1)
+		if len(runs) == 0 {
+			return ReplyMessage{Title: "配置状态", Text: fmt.Sprintf("配置「%s」暂无运行记录。", cfg.Name), Tone: "info"}
+		}
+		return ReplyMessage{Title: "配置状态", Text: formatRunStatus(cfg.Name, runs[0]), Tone: runTone(runs[0].Status)}
+	}
+	auths, _ := m.authorizedConfigs(bot)
+	if len(auths) == 0 {
+		return ReplyMessage{Title: "运行状态", Text: "当前机器人未授权任何配置。", Tone: "info"}
+	}
+	lines := []string{}
+	for _, ac := range auths {
+		runs, _ := m.Store.ListRunsByConfig(ac.ConfigID, 1)
+		name := ac.ConfigName
+		if ac.Alias != "" {
+			name = ac.Alias
+		}
+		if len(runs) == 0 {
+			lines = append(lines, fmt.Sprintf("- %s：暂无运行记录", name))
+			continue
+		}
+		r := runs[0]
+		lines = append(lines, fmt.Sprintf("- %s：%s · 运行 ID：%s · %s", name, statusLabel(r.Status), r.ID, r.StartedAt))
+	}
+	return ReplyMessage{Title: "运行状态", Text: strings.Join(lines, "\n"), Tone: "info"}
+}
+
+func statusLabel(status string) string {
+	switch status {
+	case "running":
+		return "运行中"
+	case "success":
+		return "成功"
+	case "fail":
+		return "失败"
+	case "cancelled":
+		return "已取消"
+	default:
+		return status
+	}
+}
+
+func runTone(status string) string {
+	switch status {
+	case "running":
+		return "info"
+	case "success":
+		return "success"
+	default:
+		return "error"
+	}
+}
+
+func formatRunStatus(name string, r model.DeployRun) string {
+	lines := []string{
+		fmt.Sprintf("配置：%s", name),
+		"状态：" + statusLabel(r.Status),
+	}
+	if r.Branch != "" {
+		lines = append(lines, "分支："+r.Branch)
+	}
+	if r.CommitSHA != "" {
+		lines = append(lines, "提交："+shortSHA(r.CommitSHA))
+	}
+	lines = append(lines, "运行 ID："+r.ID, "开始："+r.StartedAt)
+	if r.FinishedAt != "" {
+		lines = append(lines, "结束："+r.FinishedAt)
+	}
+	if r.Summary != "" {
+		lines = append(lines, "摘要："+truncate(strings.TrimSpace(r.Summary), 500))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m *Manager) allowRate(botID, senderID string) bool {
+	now := m.now()
+	userInterval := m.UserInterval
+	if userInterval <= 0 {
+		userInterval = defaultUserInterval
+	}
+	limit := m.BotPerMinute
+	if limit <= 0 {
+		limit = defaultBotPerMinute
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := botID + "|" + senderID
+	if last, ok := m.rateUser[key]; ok && now.Sub(last) < userInterval {
+		return false
+	}
+	windowStart := now.Add(-time.Minute)
+	arr := m.rateBot[botID]
+	kept := arr[:0]
+	for _, t := range arr {
+		if t.After(windowStart) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= limit {
+		m.rateBot[botID] = kept
+		return false
+	}
+	m.rateUser[key] = now
+	m.rateBot[botID] = append(kept, now)
+	return true
+}
+
+func containsFold(list []string, v string) bool {
+	v = strings.TrimSpace(v)
+	for _, s := range list {
+		if strings.TrimSpace(s) == v && v != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+	bot := rt.bot
+	if msg.ChatType == "group" {
+		if !bot.AllowAll && !containsFold(bot.AllowedChats, msg.ChatID) {
+			m.replyRejected(ctx, rt, msg, cmd, "", "", "当前群未授权触发打包，请联系管理员添加。")
+			return
+		}
+	} else if !bot.AllowAll && !containsFold(bot.AllowedUsers, msg.SenderID) {
+		m.replyRejected(ctx, rt, msg, cmd, "", "", "你还没有权限触发打包，请联系管理员把你的账号加入该机器人的允许名单。")
+		return
+	}
+	if !m.allowRate(bot.ID, msg.SenderID) {
+		m.replyRejected(ctx, rt, msg, cmd, "", "", "指令过于频繁，请 10 秒后再试。")
+		return
+	}
+	ac, cfg, errMsg := m.resolveConfig(bot, cmd.ConfigArg)
+	if errMsg != "" {
+		m.replyRejected(ctx, rt, msg, cmd, "", "", errMsg)
+		return
+	}
+	branch := ""
+	if cmd.BranchSpecified {
+		if err := gitsync.ValidateBranch(cmd.Branch); err != nil {
+			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, "分支名不合法，请使用如 main、release/1.2 的分支名。")
+			return
+		}
+		if !cfg.GitEnabled {
+			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」未启用 Git 同步，不支持指定分支。", cmd.ConfigArg))
+			return
+		}
+		if !cfg.GitAllowBranchOverride {
+			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」不允许通过指令指定分支，请直接发送「打包 配置名」使用默认分支。", cmd.ConfigArg))
+			return
+		}
+		branch = cmd.Branch
+	}
+	// 同一配置仅允许一个运行中的任务。
+	if runs, err := m.Store.ListRunsByConfig(cfg.ID, 30); err == nil {
+		for _, r := range runs {
+			if r.Status == "running" {
+				m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」正在运行（运行 ID：%s），请等待完成后再试。", cmd.ConfigArg, r.ID))
+				return
+			}
+		}
+	}
+	// 先写入 accepted 记录；触发流水线后补齐 run_id。
+	l := logBase(bot, msg)
+	l.Command = "build"
+	l.Args = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msg.Text), strings.Fields(strings.TrimSpace(msg.Text))[0]))
+	l.ConfigID = cfg.ID
+	l.Branch = branch
+	if l.Branch == "" {
+		l.Branch = cfg.GitBranch
+	}
+	l.Status = "accepted"
+	if err := m.Store.InsertIMCommandLog(l); err != nil {
+		slog.Warn("写入远程指令记录失败", "err", err)
+	}
+	if m.Trigger == nil {
+		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, "机器人暂时不可用，请稍后重试或查看应用日志。")
+		return
+	}
+	runID, err := m.Trigger(cfg.ID, branch, bot.Provider+"_bot")
+	if err != nil {
+		msgErr := "触发打包失败：" + err.Error()
+		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, msgErr)
+		return
+	}
+	if runID == "" {
+		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, "机器人暂时不可用，请稍后重试或查看应用日志。")
+		return
+	}
+	// 先登记 pending，防止极快完成的运行在记录补齐 run_id 前触发 OnRunFinished。
+	m.mu.Lock()
+	m.pending[runID] = pendingRun{botID: bot.ID, logID: l.ID, msg: msg}
+	m.mu.Unlock()
+	display := cmd.ConfigArg
+	if ac.Alias != "" {
+		display = ac.Alias
+	}
+	branchLine := ""
+	if cmd.BranchSpecified {
+		branchLine = fmt.Sprintf("分支：%s（指令指定）", branch)
+	} else if cfg.GitEnabled {
+		def := cfg.GitBranch
+		if def == "" {
+			def = "main"
+		}
+		branchLine = fmt.Sprintf("分支：%s（配置默认）", def)
+	} else {
+		branchLine = "Git 同步：未启用（使用本地工作区）"
+	}
+	ack := fmt.Sprintf("⏳ 已受理打包：%s（配置：%s）\n%s\n运行 ID：%s\n任务已开始，完成后会在本会话回复结果。", display, cfg.Name, branchLine, runID)
+	_ = m.Store.UpdateIMCommandLog(l.ID, "accepted", runID, "", ack, "")
+	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已受理打包", Text: ack, Tone: "info"})
+	m.emit(events.DeployStarted{RunID: runID, ConfigID: cfg.ID})
+}
+
+// OnRunFinished 流水线完成回调：回复来源会话并更新指令记录。
+func (m *Manager) OnRunFinished(runID string, ok bool, config *model.DeployConfig, result string) {
+	if m.Store == nil || m.Trigger == nil {
+		return
+	}
+	if run, err := m.Store.GetRun(runID); err != nil || run == nil || !strings.HasSuffix(run.Trigger, "_bot") {
+		return
+	}
+	var pend pendingRun
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		p, found := m.pending[runID]
+		m.mu.Unlock()
+		if found {
+			pend = p
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pend.botID == "" {
+		// 桌面/服务重启后内存映射丢失：仅更新记录状态，不再回复。
+		if l, err := m.Store.FindIMCommandLogByRun(runID); err == nil && l != nil {
+			status := "completed_fail"
+			if ok {
+				status = "completed_ok"
+			}
+			_ = m.Store.UpdateIMCommandLog(l.ID, status, runID, summarizeErr(ok, result), "", model.Now())
+		}
+		return
+	}
+	m.mu.Lock()
+	delete(m.pending, runID)
+	rt := m.running[pend.botID]
+	m.mu.Unlock()
+
+	status := "completed_fail"
+	if ok {
+		status = "completed_ok"
+	}
+	if isCancelledResult(result) {
+		status = "cancelled"
+	}
+	run, _ := m.Store.GetRun(runID)
+	branch := ""
+	commit := ""
+	duration := ""
+	if run != nil {
+		branch = run.Branch
+		commit = run.CommitSHA
+		duration = formatDuration(run.StartedAt, run.FinishedAt, m.now())
+	}
+	if branch != "" {
+		_ = m.Store.UpdateIMCommandLogBranch(pend.logID, branch)
+	}
+	configName := ""
+	if config != nil {
+		configName = config.Name
+	}
+	alias := m.aliasOf(pend.botID, configName)
+	display := configName
+	if alias != "" {
+		display = alias
+	}
+	var reply ReplyMessage
+	switch status {
+	case "completed_ok":
+		title := fmt.Sprintf("✅ 打包成功：%s（配置：%s）", display, configName)
+		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "success"}
+	case "cancelled":
+		title := fmt.Sprintf("⏹ 已取消：%s（配置：%s）", display, configName)
+		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "error"}
+	default:
+		title := fmt.Sprintf("❌ 打包失败：%s（配置：%s）", display, configName)
+		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "error"}
+	}
+	errMsg := ""
+	if status != "completed_ok" {
+		errMsg = truncate(strings.TrimSpace(result), 500)
+	}
+	_ = m.Store.UpdateIMCommandLog(pend.logID, status, runID, errMsg, reply.Text, model.Now())
+	if rt != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		m.sendReply(ctx, rt, pend.msg, reply)
+	}
+}
+
+func (m *Manager) aliasOf(botID, configName string) string {
+	list, err := m.Store.ListIMBotConfigs(botID)
+	if err != nil {
+		return ""
+	}
+	for _, ac := range list {
+		if strings.EqualFold(ac.ConfigName, configName) || (ac.Alias != "" && strings.EqualFold(ac.Alias, configName)) {
+			if ac.Alias != "" && strings.EqualFold(ac.ConfigName, configName) {
+				return ac.Alias
+			}
+		}
+	}
+	return ""
+}
+
+func summarizeErr(ok bool, result string) string {
+	if ok {
+		return ""
+	}
+	return truncate(strings.TrimSpace(result), 500)
+}
+
+func isCancelledResult(result string) bool {
+	r := strings.TrimSpace(result)
+	return strings.Contains(r, "已取消") || strings.Contains(r, "已中止") || strings.Contains(r, "被用户中止")
+}
+
+func resultDetail(branch, commit, runID, duration, result string) string {
+	lines := []string{}
+	if branch != "" {
+		lines = append(lines, "分支："+branch)
+	}
+	if commit != "" {
+		if len(lines) > 0 {
+			lines[len(lines)-1] += " · 提交：" + shortSHA(commit)
+		} else {
+			lines = append(lines, "提交："+shortSHA(commit))
+		}
+	}
+	lines = append(lines, "运行 ID："+runID)
+	if duration != "" {
+		lines = append(lines, "耗时："+duration)
+	}
+	summary := strings.TrimSpace(result)
+	if summary != "" {
+		lines = append(lines, "摘要："+truncate(summary, 1000))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func shortSHA(s string) string {
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func formatDuration(startedAt, finishedAt string, now time.Time) string {
+	const layout = "2006-01-02 15:04:05"
+	start, err := time.ParseInLocation(layout, startedAt, time.Local)
+	if err != nil {
+		return ""
+	}
+	end := now
+	if finishedAt != "" {
+		if t, err := time.ParseInLocation(layout, finishedAt, time.Local); err == nil {
+			end = t
+		}
+	}
+	d := end.Sub(start)
+	if d < 0 {
+		d = 0
+	}
+	sec := int(d.Seconds())
+	if sec < 60 {
+		return fmt.Sprintf("%d 秒", sec)
+	}
+	return fmt.Sprintf("%d 分 %d 秒", sec/60, sec%60)
+}
+
+// OnConnectivityLost 供适配器在连接异常时由 onStatus 更新；保留占位保证接口清晰。
+func (m *Manager) OnConnectivityLost(botID, errMsg string) {
+	if m.Store != nil {
+		_ = m.Store.UpdateIMBotStatus(botID, "error", errMsg, "")
+	}
+	m.emit(events.RemoteBotStatus{BotID: botID, Status: "error", LastError: errMsg})
+}
