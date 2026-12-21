@@ -156,3 +156,5 @@
 > Iter 13.1 修复（2026-12-21）：「安装后台服务」失败提示「未找到 dtk.exe」——`internal/backend/service.go` 的 `findDtkExe` 改为 `findServiceExe`，直接提权当前 GUI 可执行文件执行 `service <action>`（`cmd/toolkit` 已内置 service/run 路由），不再依赖同目录 `dtk.exe`；`package.ps1` 同步构建并收集 `dtk.exe` 与 `deploy-toolkit-go.exe` 两个产物到发布目录与 zip；新增 `internal/backend/service_test.go`，重新打包 `dist/deploy-toolkit-go-v0.1.0-windows-x64.zip`。
 
 > Iter 13.2 布局微调（2026-12-21）：`docs/ui-design.md` 11.5；「基础设置」只保留执行超时 / 日志保留 / 远程执行选项；Maven 路径、JAVA_HOME、守护进程堆上限、构建后停守护进程迁入「工具链」卡片；`toolchain_ui.go` 增加 Maven/JAVA_HOME 行与检测按钮（保留 `in-maven` / `in-java` / `in-heap` / `cb-stop-daemon` 键）；`internal/build/toolchain.go` 新增 `ResolveJava` 与 `ProbeToolchain("java")`；截图 `build/ui-preview/iters/iter13.2-settings/` 走查通过。
+
+> Iter 13.3 设置页「外网回调（高级）」（2026-12-21）：`docs/ui-design.md` 11.6；原「入站回调」卡片改名「外网回调（高级）」，头部新增「显示配置」开关（`inbound-visible-sw`），默认收起，设置键 `inbound_ui_show` 持久化；未设置时若已启用监听或已配置密钥则自动展开兼容既有用户；开关仅控制 UI 展示，不改变监听配置与后台状态；收起且监听中时头部显示「监听中」chip。新增 `TestInboundVisibilityDefaultAndPersist`，截图新增 `settings-tab-integrations-inbound-open`（浅/深），既有入站回调截图强制展开；截图目录 `build/ui-preview/iters/iter13.3-settings/` 走查通过。

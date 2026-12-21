@@ -153,6 +153,41 @@ func TestInboundStatusLabel(t *testing.T) {
 	}
 }
 
+// TestInboundVisibilityDefaultAndPersist 外网回调默认收起；既有启用/密钥配置自动展开；显式设置优先。
+func TestInboundVisibilityDefaultAndPersist(t *testing.T) {
+	app := newInteractionApp(t)
+	app.inboundLoaded = false
+	app.loadInboundForm()
+	if app.inboundVisible {
+		t.Fatal("新用户默认应收起外网回调配置")
+	}
+
+	// 已启用监听但未设置展示开关：兼容既有用户，自动展开
+	_ = app.store.SetSetting(inbound.SettingEnabled, "1")
+	app.inboundLoaded = false
+	app.loadInboundForm()
+	if !app.inboundVisible {
+		t.Fatal("已启用监听时默认应展开")
+	}
+
+	// 显式收起优先于已启用
+	_ = app.store.SetSetting(inboundUIShowKey, "0")
+	app.inboundLoaded = false
+	app.loadInboundForm()
+	if app.inboundVisible {
+		t.Fatal("显式 inbound_ui_show=0 时应保持收起")
+	}
+
+	// 显式展开且未启用监听时仍展开
+	_ = app.store.SetSetting(inbound.SettingEnabled, "0")
+	_ = app.store.SetSetting(inboundUIShowKey, "1")
+	app.inboundLoaded = false
+	app.loadInboundForm()
+	if !app.inboundVisible {
+		t.Fatal("显式 inbound_ui_show=1 时应展开")
+	}
+}
+
 // TestInboundEventsApply 事件接线：InboundStatus 回填状态；InboundNotify 弹应用内提示；OpenRunLog 打开详情日志页签。
 func TestInboundEventsApply(t *testing.T) {
 	app := newInteractionApp(t)

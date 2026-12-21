@@ -813,6 +813,7 @@ func TestScreens(t *testing.T) {
 		shotView("settings-inbound-card-"+mode.suffix, mode.dark, 1120, 500, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
+			app.inboundVisible = true
 			app.inboundEnabled = true
 			app.inboundPort = "8787"
 			app.inboundPublicURL = "https://dtk.example.com"
@@ -830,6 +831,7 @@ func TestScreens(t *testing.T) {
 		shotView("settings-inbound-error-"+mode.suffix, mode.dark, 1120, 520, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
+			app.inboundVisible = true
 			app.inboundEnabled = true
 			app.inboundPort = "99999"
 			app.inboundPublicURL = ""
@@ -847,6 +849,7 @@ func TestScreens(t *testing.T) {
 		shotView("settings-inbound-disabled-"+mode.suffix, mode.dark, 1120, 460, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
+			app.inboundVisible = true
 			app.inboundEnabled = false
 			app.inboundPort = "8787"
 			app.inboundPublicURL = ""
@@ -884,6 +887,7 @@ func TestScreens(t *testing.T) {
 		})
 		// 重置入站回调与通知记录状态，避免影响后续截图
 		app.inboundLoaded = false
+		app.inboundVisible = false
 		app.inboundEnabled = false
 		app.inboundPort = ""
 		app.inboundPublicURL = ""
@@ -1329,10 +1333,70 @@ func TestScreens(t *testing.T) {
 			app.settingsTab = 2
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
+			app.inboundLoaded = false // 默认收起「外网回调（高级）」
+			app.inboundVisible = false
+			app.remoteBotsLoaded = false
+			app.remoteLogsLoaded = false
+		})
+		shotSize("settings-tab-integrations-inbound-open-"+mode.suffix, mode.dark, 1360, 1900, func() {
+			app.navTab = 3
+			app.settingsTab = 2
+			app.closeRemoteBotForm()
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.inboundLoaded = true
+			app.inboundVisible = true
+			app.inboundEnabled = true
+			app.inboundPort = "8787"
+			app.inboundPublicURL = "https://dtk.example.com"
+			app.inboundHasSecret = true
+			app.inboundSecretReveal = ""
+			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
+			app.inboundErr = ""
+			app.inboundBad = ""
+			app.inboundStatusGot = true
+			app.inboundStatusAddr = "127.0.0.1:8787"
+			app.inboundStatusErr = ""
 			app.remoteBotsLoaded = false
 			app.remoteLogsLoaded = false
 		})
 		shotSize("settings-tab-service-"+mode.suffix, mode.dark, 1360, 1500, func() {
+			app.navTab = 3
+			app.settingsTab = 3
+			app.closeRemoteBotForm()
+			setSvc("not_installed", "unknown", 0, false, "")
+		})
+		// 宽屏设置页：四组页签均应按双列铺满可用宽度
+		shotSize("settings-wide-general-"+mode.suffix, mode.dark, 1740, 980, func() {
+			app.navTab = 3
+			app.settingsTab = 0
+			app.closeRemoteBotForm()
+			app.notifyChLoaded = false
+			app.notifyFormOpen = false
+			app.toolProbe = map[string]string{
+				"gradle": "✓ Gradle 8.7",
+				"go":     "✓ go version go1.27.3 windows/amd64",
+				"node":   "✓ v20.11.0",
+			}
+		})
+		shotSize("settings-wide-notify-"+mode.suffix, mode.dark, 1740, 980, func() {
+			app.navTab = 3
+			app.settingsTab = 1
+			app.closeRemoteBotForm()
+			app.notifyChLoaded = false
+			app.notifyLogsLoaded = false
+			app.notifyFormOpen = false
+		})
+		shotSize("settings-wide-integrations-"+mode.suffix, mode.dark, 1740, 980, func() {
+			app.navTab = 3
+			app.settingsTab = 2
+			app.closeRemoteBotForm()
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.inboundLoaded = false
+			app.inboundVisible = false
+			app.remoteBotsLoaded = false
+			app.remoteLogsLoaded = false
+		})
+		shotSize("settings-wide-service-"+mode.suffix, mode.dark, 1740, 980, func() {
 			app.navTab = 3
 			app.settingsTab = 3
 			app.closeRemoteBotForm()
@@ -1371,6 +1435,8 @@ func TestScreens(t *testing.T) {
 			app.remoteBotsLoaded = true
 			app.remoteBots = nil
 			app.remoteBotsErr = ""
+			app.inboundLoaded = true
+			app.inboundVisible = false
 			app.inboundEnabled = false
 		})
 

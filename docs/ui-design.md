@@ -1032,3 +1032,15 @@
   4. 分隔线后为 Maven 守护进程选项：`守护进程堆上限`（`in-heap`，行内说明「如 768m；留空跟随工具默认 2G」）、`构建后停守护进程` 复选框（`cb-stop-daemon`）及说明 `set-build-hint`。
 - 检测结果仍在 `tc-result-*` 展示，不持久化；`JAVA_HOME` 检测支持填写 JDK 目录或 java 可执行文件，留空回退环境变量 `JAVA_HOME` 与 `PATH`。
 - 保存逻辑与设置键（`maven_path` / `java_home` / `maven_heap` / `maven_stop_daemon`）不变，截图沿用 `settings-tab-general` 与 `settings-toolchains`。
+
+### 11.6 外网回调（原入站回调）默认隐藏 + 开关展开（Iter 13.3）
+
+「入站回调」属于高级能力（本机回环监听 + 反向代理/公网映射），对新用户默认收起，避免「集成与远程」页签首屏信息过重。
+
+- 卡片改名为 **外网回调（高级）**，仍位于「集成与远程」页签顶部；副标题说明：入站回调用于接收 IM 卡片按钮动作与外部系统告警推送，仅监听本机回环地址 127.0.0.1，默认隐藏。
+- 卡片头部右侧增加开关 **显示配置**（key `inbound-visible-sw`），绑定 `App.inboundVisible` 并持久化设置键 `inbound_ui_show`：
+  - **关闭（默认，新安装）**：卡片仅保留单行标题与开关，说明文字「已收起；开启后展示本机监听、对外地址、入站密钥与接口说明，已有配置不会丢失」；不渲染端口、密钥与 curl 示例。若后台实际处于监听状态，头部显示「监听中」chip 作为提示。
+  - **开启**：在同一卡片内展开原有全部内容（启用监听、端口/状态/保存并应用、对外地址、入站密钥、说明与 curl 示例）。
+- 首次加载默认值：`inbound_ui_show` 未设置时，若 `inbound_enabled=1` 或 `inbound_secret` 已配置则自动展开（兼容既有用户），否则收起；用户显式切换后以 `inbound_ui_show` 为准。
+- 开关只控制 UI 展示，**不改变**已有监听配置或后台运行状态；实际启停仍由卡片内的「启用本机入站回调监听」与「保存并应用」控制。
+- 截图用例：`settings-tab-integrations` 展示收起态；新增 `settings-tab-integrations-inbound-open` 展示展开态；既有 `settings-inbound-card` / `settings-inbound-error` / `settings-inbound-disabled` 强制 `inboundVisible=true` 保持原展开态截图。

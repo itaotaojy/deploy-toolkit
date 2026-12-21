@@ -209,6 +209,7 @@ type App struct {
 
 	// ---------- 设置页「入站回调」状态（T-N-10，仅主线程读写） ----------
 	inboundLoaded       bool   // 是否已从设置初始化表单
+	inboundVisible      bool   // 是否展开「外网回调（高级）」配置（Iter 13.3，默认收起）
 	inboundEnabled      bool   // 启用本机入站回调监听
 	inboundPort         string // 监听端口输入框（默认 8787）
 	inboundPublicURL    string // 卡片按钮对外可达地址（反向代理/公网 HTTPS，留空回退 127.0.0.1）
@@ -837,7 +838,7 @@ func hostResultLine(e events.HostResult) string {
 // appendLogLocked 追加部署日志到缓存（调用方须持有 a.mu）。
 // 只接受带明确 RunID 的事件，不再兜底写入“当前正在查看的运行”，避免不同配置的日志互相污染。
 func (a *App) appendLogLocked(runID, line string, level events.LogLevel) {
-	if runID == "" {
+	if runID == "" || isBlankLogLine(line) {
 		return
 	}
 	lines := a.logs[runID]

@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	inboundErrPort = "端口应为 1–65535 的整数"
-	inboundErrURL  = "对外地址需以 http:// 或 https:// 开头（可留空）"
+	inboundErrPort   = "端口应为 1–65535 的整数"
+	inboundErrURL    = "对外地址需以 http:// 或 https:// 开头（可留空）"
+	inboundUIShowKey = "inbound_ui_show" // 是否展开外网回调（高级）配置，默认收起
 )
 
 // loadInboundForm 从设置懒加载入站回调表单（仅主线程调用）。
@@ -28,6 +29,8 @@ func (a *App) loadInboundForm() {
 	enabled := false
 	port := inbound.DefaultPort
 	hasSecret := false
+	visible := false
+	visibleSet := false
 	if a.store != nil {
 		if v, err := a.store.GetSetting(inbound.SettingEnabled); err == nil && v == "1" {
 			enabled = true
@@ -41,7 +44,16 @@ func (a *App) loadInboundForm() {
 		if v, err := a.store.GetSetting(inbound.SettingPublicURL); err == nil {
 			a.inboundPublicURL = strings.TrimSpace(v)
 		}
+		if v, err := a.store.GetSetting(inboundUIShowKey); err == nil && strings.TrimSpace(v) != "" {
+			visible = strings.TrimSpace(v) == "1"
+			visibleSet = true
+		}
 	}
+	// 未显式设置过展示开关时：已启用监听或已配置密钥的既有用户默认展开，新用户默认收起。
+	if !visibleSet && (enabled || hasSecret) {
+		visible = true
+	}
+	a.inboundVisible = visible
 	a.inboundPublicURL = strings.TrimSpace(a.inboundPublicURL)
 	a.inboundEnabled = enabled
 	a.inboundPort = port
@@ -147,7 +159,31 @@ func (a *App) inboundCard(c *ui.Context, p appPalette) {
 
 	card := p.card(ui.Column(c.Key("inbound-card"))).FillWidth().Padding(18, 20).Gap(12)
 	card.Children(func() {
-		sectionTitle(c, p, "inbound-sec", "入站回调", "接收 IM 卡片按钮动作与外部系统告警推送，仅监听本机回环地址 127.0.0.1，默认关闭", iconPlug)
+		ui.Row(c.Key("inbound-head")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			sectionTitle(c, p, "inbound-sec", "外网回调（高级）", "入站回调：接收 IM 卡片按钮动作与外部系统告警推送，仅监听本机回环地址 127.0.0.1；默认隐藏", iconPlug).Grow(1)
+			if !a.inboundVisible && a.inboundEnabled {
+				chip(c, "inbound-hidden-live", "监听中", p.SuccessText, p.SuccessSoft, true)
+			}
+			vis := a.inboundVisible
+			ui.Row(c.Key("inbound-visible-ctl")).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+				ui.Text(c.Key("inbound-visible-label"), "显示配置").FontSize(12.5).TextColor(p.TextSecondary)
+				sw := ui.Switch(c.Key("inbound-visible-sw"), &vis)
+				_ = sw
+			})
+			if vis != a.inboundVisible {
+				a.inboundVisible = vis
+				if a.store != nil {
+					_ = a.store.SetSetting(inboundUIShowKey, boolStr(vis))
+				}
+				a.invalidate()
+			}
+		})
+
+		if !a.inboundVisible {
+			ui.Text(c.Key("inbound-collapsed-hint"), "已收起；开启后展示本机监听、对外地址、入站密钥与接口说明，已有配置不会丢失。").
+				FontSize(11.5).TextColor(p.TextMuted)
+			return
+		}
 
 		// 启用开关（复选框）
 		ui.Checkbox(c.Key("inbound-enabled"), &a.inboundEnabled, "启用本机入站回调监听（默认关闭）").Disabled(readonly)
