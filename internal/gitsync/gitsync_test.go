@@ -136,6 +136,34 @@ func TestSyncDivergedRejected(t *testing.T) {
 	}
 }
 
+func TestSyncIndexLockDetected(t *testing.T) {
+	_, work, _ := setupGit(t)
+	lock := filepath.Join(work, ".git", "index.lock")
+	writeFile(t, lock, "locked")
+	_, err := Sync(context.Background(), Options{ProjectDir: work, Remote: "origin", Branch: "main"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "index.lock") {
+		t.Fatalf("存在 index.lock 时应给出可读错误: %v", err)
+	}
+	if _, statErr := os.Stat(lock); statErr != nil {
+		t.Fatalf("不应自动删除 index.lock: %v", statErr)
+	}
+	_ = os.Remove(lock)
+	if _, err := Sync(context.Background(), Options{ProjectDir: work, Remote: "origin", Branch: "main"}, nil); err != nil {
+		t.Fatalf("移除 index.lock 后应成功: %v", err)
+	}
+}
+
+func TestSyncFetchErrorIncludesStderrTail(t *testing.T) {
+	_, work, _ := setupGit(t)
+	_, err := Sync(context.Background(), Options{ProjectDir: work, Remote: "nosuch", Branch: "main"}, nil)
+	if err == nil {
+		t.Fatal("不存在的远端应失败")
+	}
+	if !strings.Contains(err.Error(), "Git 拉取失败") || !strings.Contains(strings.ToLower(err.Error()), "does not appear") {
+		t.Fatalf("错误文案应包含远端 stderr 摘要: %v", err)
+	}
+}
+
 func TestSanitizeOutput(t *testing.T) {
 	in := "fatal: unable to access 'https://user:secret@github.com/org/repo.git/': 403"
 	out := SanitizeOutput(in)

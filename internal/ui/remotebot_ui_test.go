@@ -169,6 +169,72 @@ func TestRemoteBotAllowAllNeedsSecondConfirm(t *testing.T) {
 	}
 }
 
+func TestRemoteBotSaveAndTestRequestsReconnect(t *testing.T) {
+	app := newInteractionApp(t)
+	app.remoteBotsLoaded = true
+	app.remoteBots = nil
+	app.newRemoteBotForm("feishu")
+	if len(app.remoteBotForm.ConfigRows) == 0 {
+		t.Skip("测试库没有配置")
+	}
+	f := &app.remoteBotForm
+	f.Name = "测试连接机器人"
+	f.FeishuAppID = "cli_save_test"
+	f.FeishuSecret = "sec"
+	f.AllowText = "ou_1"
+	f.ConfigRows[0].Selected = true
+	f.Enabled = true
+	app.saveRemoteBotForm(true)
+	if len(app.remoteBotFormErrs) != 0 {
+		t.Fatalf("保存失败: %v", app.remoteBotFormErrs)
+	}
+	bots, _ := app.store.ListIMBots()
+	if len(bots) != 1 {
+		t.Fatalf("bots = %+v", bots)
+	}
+	if !app.remoteBotTesting[bots[0].ID] {
+		t.Error("保存并测试应把该机器人标记为测试中")
+	}
+	found := false
+	for {
+		select {
+		case cmd := <-app.be.Cmd:
+			if rc, ok := cmd.(*events.ReloadRemoteBotsCmd); ok && rc.BotID == bots[0].ID && rc.Test && rc.Reconnect {
+				found = true
+			}
+			continue
+		default:
+		}
+		break
+	}
+	if !found {
+		t.Error("保存并测试应发送带 BotID/Test/Reconnect 的 ReloadRemoteBotsCmd")
+	}
+}
+
+func TestGitSummaryLineAndCurrentRun(t *testing.T) {
+	app := newInteractionApp(t)
+	if got := gitSummaryLine(model.DeployRun{Branch: "main"}); got != "分支：main" {
+		t.Errorf("no commit: %q", got)
+	}
+	run := model.DeployRun{ID: "r-git", Branch: "release/1.2", CommitSHA: "a1b2c3d4e5f6a7"}
+	if got := gitSummaryLine(run); got != "分支：release/1.2 · 提交：a1b2c3d" {
+		t.Errorf("summary = %q", got)
+	}
+	if got := gitSummaryLine(model.DeployRun{}); got != "" {
+		t.Errorf("empty summary = %q", got)
+	}
+	app.detail.runID = "r-git"
+	app.detail.runs = []model.DeployRun{run}
+	if got := app.currentDetailRunGitSummary(); got != "分支：release/1.2 · 提交：a1b2c3d" {
+		t.Errorf("current summary = %q", got)
+	}
+	app.detail.runID = ""
+	if got := app.currentDetailRunGitSummary(); got != "" {
+		t.Errorf("no run summary = %q", got)
+	}
+}
+
 func TestDetailGitFormValidationAndPersist(t *testing.T) {
 	app := newInteractionApp(t)
 	var cfg model.DeployConfig

@@ -127,4 +127,11 @@
 - [x] **T-R-08** Iter 12 截图走查（`build/ui-preview/iters/iter12-remotebot/`，10 组浅/深共 20 张）、`remotebot_ui_test` 补齐、文档更新（`ui-design.md` 10.8 实现说明、`remote-build-bot-design.md` 状态）、测试与 dev 提交。
 
 > Iter 12 实现记录（2026-12-21）：依赖加入 `larksuite/oapi-sdk-go/v3 v3.14.0` 与 `open-dingtalk/dingtalk-stream-sdk-go v0.9.1`；飞书/钉钉真实凭据联调属手工验收项（自动化测试均为 mock/httptest）。
-> 遗留（P1，未纳入本次）：`dtk bot` CLI；远程指令「取消 / 日志 / 重新打包」；`buildOnly` 快捷打包路径接入 Git 同步；运行记录/日志页展示分支与短 SHA 行。
+
+### Iter 12.1：远程指令 P1 与体验补强（已完成）
+
+- [x] **T-R-09** P1 远程指令：`取消 <配置或别名>`（中止运行中任务，不受用户 10 秒限流）、`日志 <配置或别名>`（最近一次运行日志尾部 20 行，脱敏/截断）、`重新打包 <配置或别名> [分支]`（复用打包流程，指令记录 `command=rebuild`）；帮助文案、解析校验与 Manager 单测（`p1_test.go`）。
+- [x] **T-R-10** 运行历史卡片与部署过程日志页展示 `分支：<branch> · 提交：<短SHA>`；新增 Iter 12 截图用例 `detail-history-git`（浅/深）；`buildOnly` 快捷打包路径接入 Git 同步与项目目录锁；`gitsync` 增加 `.git/index.lock` 预检与失败 stderr 末尾摘要；清理 `UpdateIMCommandLog` 占位参数。
+- [x] **T-R-11** UI 细节：机器人表单 Secret 密文输入与眼睛显隐；`ReloadRemoteBotsCmd` 增加 `Reconnect` 语义——列表「测试」只测试不重载其他机器人，保存并测试/重试连接只重连该机器人；补充 UI 单测；文档同步并提交 dev。
+
+> Iter 12.1 遗留（P1，未纳入）：`dtk bot` CLI。

@@ -12,23 +12,28 @@ var mentionTokenRe = regexp.MustCompile(`[@＠][^\s@＠]+`)
 
 // Command 是解析后的远程指令。
 type Command struct {
-	Name            string // build / list / status / help / unsupported
-	ConfigArg       string // 配置名或别名（build 指令必填）
+	Name            string // build / rebuild / cancel / logs / list / status / help / unsupported
+	ConfigArg       string // 配置名或别名（build / rebuild / cancel / logs 必填）
 	BranchSpecified bool   // 是否显式给出分支（含“分支=xx”）
 	Branch          string // 目标分支
 }
 
 // IsHelp / IsList 等避免调用方散落魔法字符串。
-func (c Command) IsHelp() bool   { return c.Name == "help" }
-func (c Command) IsList() bool   { return c.Name == "list" }
-func (c Command) IsStatus() bool { return c.Name == "status" }
-func (c Command) IsBuild() bool  { return c.Name == "build" }
+func (c Command) IsHelp() bool    { return c.Name == "help" }
+func (c Command) IsList() bool    { return c.Name == "list" }
+func (c Command) IsStatus() bool  { return c.Name == "status" }
+func (c Command) IsBuild() bool   { return c.Name == "build" }
+func (c Command) IsCancel() bool  { return c.Name == "cancel" }
+func (c Command) IsLogs() bool    { return c.Name == "logs" }
+func (c Command) IsRebuild() bool { return c.Name == "rebuild" }
 
 var buildWords = map[string]bool{"打包": true, "构建": true, "build": true}
+var rebuildWords = map[string]bool{"重新打包": true, "rebuild": true}
 var listWords = map[string]bool{"列表": true, "配置": true, "list": true}
 var helpWords = map[string]bool{"帮助": true, "help": true, "?": true, "？": true}
 var statusWords = map[string]bool{"状态": true, "status": true}
-var p1Words = map[string]bool{"取消": true, "日志": true, "重新打包": true, "cancel": true, "log": true, "logs": true, "rebuild": true}
+var cancelWords = map[string]bool{"取消": true, "cancel": true}
+var logsWords = map[string]bool{"日志": true, "log": true, "logs": true}
 
 // cleanText 去掉首部 @机器人 占位与多余空白。
 func cleanText(raw string) []string {
@@ -66,13 +71,33 @@ func ParseCommand(raw string) (Command, error) {
 			c.ConfigArg = rest[0]
 		}
 		return c, nil
-	case p1Words[word]:
-		return Command{}, fmt.Errorf("指令「%s」暂未开放，请使用 打包 / 列表 / 状态 / 帮助", fields[0])
+	case cancelWords[word]:
+		return parseSingleConfig(rest, "cancel", "取消 <配置或别名>")
+	case logsWords[word]:
+		return parseSingleConfig(rest, "logs", "日志 <配置或别名>")
+	case rebuildWords[word]:
+		c, err := parseBuild(rest)
+		if err != nil {
+			return Command{}, errors.New("重新打包需要指定配置名，例如：重新打包 demo [分支]")
+		}
+		c.Name = "rebuild"
+		return c, nil
 	case buildWords[word]:
 		return parseBuild(rest)
 	default:
 		return Command{Name: "unsupported"}, fmt.Errorf("无法识别的指令「%s」", fields[0])
 	}
+}
+
+// parseSingleConfig 解析仅接受一个配置参数的指令（取消 / 日志）。
+func parseSingleConfig(rest []string, name, usage string) (Command, error) {
+	if len(rest) == 0 {
+		return Command{}, fmt.Errorf("请指定配置名或别名，用法：%s", usage)
+	}
+	if len(rest) > 1 {
+		return Command{}, fmt.Errorf("参数过多，用法：%s", usage)
+	}
+	return Command{Name: name, ConfigArg: rest[0]}, nil
 }
 
 func parseBuild(rest []string) (Command, error) {

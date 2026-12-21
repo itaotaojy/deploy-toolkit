@@ -1277,6 +1277,23 @@ func TestScreens(t *testing.T) {
 				app.detailGitSection(c, t, p)
 			})
 		})
+		shotView("detail-history-git-"+mode.suffix, mode.dark, 1120, 400, func(c *ui.Context) {
+			t, p := app.theme(c)
+			app.detail.cfg = model.DeployConfig{ID: "cfg-git-demo", Name: "cmdb"}
+			app.detail.runs = []model.DeployRun{
+				{ID: "r-8f3a2c", ConfigID: "cfg-git-demo", Status: "success", Trigger: "feishu_bot", StartedAt: "2026-12-21 10:20:31", FinishedAt: "2026-12-21 10:22:13",
+					Branch: "feature/login", CommitSHA: "a1b2c3d4e5f6a7b8"},
+				{ID: "r-7c1b9d", ConfigID: "cfg-git-demo", Status: "fail", Trigger: "manual", StartedAt: "2026-12-21 10:18:02", FinishedAt: "2026-12-21 10:18:40",
+					Branch: "main", CommitSHA: "9e8d7c6b5a4f3e2d"},
+			}
+			app.runList = ui.ListState{}
+			p.card(ui.Column(c.Key("shot-hist-card"))).Width(1072).Height(340).Padding(16, 18).Children(func() {
+				app.detailHistoryTab(c, t, p)
+			})
+		})
+		app.runList = ui.ListState{}
+		app.detail.runs = nil
+		app.detail.cfg = model.DeployConfig{}
 		// 重置 Iter 12 状态，避免影响后续截图
 		app.closeRemoteBotForm()
 		app.remoteBots = nil

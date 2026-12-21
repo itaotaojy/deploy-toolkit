@@ -158,10 +158,17 @@ func Sync(ctx context.Context, opt Options, logf LogFunc) (Result, error) {
 		go func() { done <- cmd.Wait() }()
 		werr := <-done
 		out := strings.TrimSpace(buf.String())
+		var tail []string
 		if out != "" {
 			sc := bufio.NewScanner(strings.NewReader(out))
 			for sc.Scan() {
 				log("  "+sc.Text(), werr != nil)
+				if werr != nil {
+					tail = append(tail, sc.Text())
+					if len(tail) > 20 {
+						tail = tail[len(tail)-20:]
+					}
+				}
 			}
 		}
 		if werr != nil {
@@ -170,6 +177,14 @@ func Sync(ctx context.Context, opt Options, logf LogFunc) (Result, error) {
 			}
 			if errors.Is(cctx.Err(), context.DeadlineExceeded) {
 				return out, fmt.Errorf("Git 操作超时（%d 秒），请检查网络或凭据", int(timeout.Seconds()))
+			}
+			if len(tail) > 0 {
+				detail := SanitizeOutput(strings.Join(tail, " | "))
+				rs := []rune(detail)
+				if len(rs) > 400 {
+					detail = string(rs[:400]) + "…"
+				}
+				return out, fmt.Errorf("%w：%s", werr, detail)
 			}
 			return out, werr
 		}
@@ -182,6 +197,11 @@ func Sync(ctx context.Context, opt Options, logf LogFunc) (Result, error) {
 		return res, errors.New("项目目录不是 Git 仓库或目录不存在")
 	}
 	res.Root = strings.TrimSpace(strings.Split(strings.ReplaceAll(root, "\r\n", "\n"), "\n")[0])
+	// 其他 Git 进程可能正在操作仓库：发现 index.lock 时直接给出可读提示，不自动删除。
+	lockPath := filepath.Join(res.Root, ".git", "index.lock")
+	if _, stErr := os.Stat(lockPath); stErr == nil {
+		return res, fmt.Errorf("检测到 %s（可能有其他 Git 进程正在操作该仓库），请稍后重试或确认无进程后手动删除", lockPath)
+	}
 
 	// 2. fetch
 	if _, err := run("[GIT] git fetch --prune "+remote, "fetch", "--prune", remote); err != nil {

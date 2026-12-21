@@ -1608,6 +1608,13 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 							ui.Text(c.Key("run-local-"+r.ID), "本地构建，无目标主机").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 						}
 					})
+					// 第三行：Git 分支与短提交（仅在启用 Git 同步时展示）
+					if gitLine := gitSummaryLine(r); gitLine != "" {
+						ui.Row(c.Key("run-git-" + r.ID)).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+							chip(c, "run-git-chip-"+r.ID, "Git", p.AccentTextSoft, p.AccentSoft, false)
+							ui.Text(c.Key("run-git-text-"+r.ID), gitLine).FontSize(11.5).Font("monospace").TextColor(p.TextSecondary).Grow(1).SingleLine().Tooltip(gitLine)
+						})
+					}
 				})
 			})
 		}).Grow(1).FillWidth()

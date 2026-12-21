@@ -71,6 +71,25 @@ func (a *App) detailGitSection(c *ui.Context, t *ui.Theme, p appPalette) {
 	})
 }
 
+// currentDetailRunGitSummary 当前正在查看的运行的 Git 摘要（未启用或未找到时返回空串）。
+func (a *App) currentDetailRunGitSummary() string {
+	id := a.detail.runID
+	if id == "" {
+		return ""
+	}
+	for _, r := range a.detail.runs {
+		if r.ID == id {
+			return gitSummaryLine(r)
+		}
+	}
+	if a.store != nil {
+		if r, err := a.store.GetRun(id); err == nil && r != nil {
+			return gitSummaryLine(*r)
+		}
+	}
+	return ""
+}
+
 // gitSummaryLine 运行记录/日志开头的 Git 摘要（未启用 Git 时返回空串）。
 func gitSummaryLine(run model.DeployRun) string {
 	if run.Branch == "" && run.CommitSHA == "" {

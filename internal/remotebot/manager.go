@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ type pendingRun struct {
 type Manager struct {
 	Store   *store.Store
 	Trigger func(configID, branch, trigger string) (runID string, err error)
+	// StopRun 中止指定运行并返回是否仍在运行；未注入时「取消」指令不可用。
+	StopRun func(runID string) bool
 	Emit    func(events.UiEvent)
 
 	HTTPClient         *http.Client
@@ -128,21 +131,52 @@ func (m *Manager) Stop() {
 
 func (m *Manager) stopAll() {
 	m.mu.Lock()
-	rts := make([]*botRuntime, 0, len(m.running))
-	for id, rt := range m.running {
-		rts = append(rts, rt)
-		delete(m.running, id)
+	ids := make([]string, 0, len(m.running))
+	for id := range m.running {
+		ids = append(ids, id)
 	}
 	m.mu.Unlock()
-	for _, rt := range rts {
-		if rt.cancel != nil {
-			rt.cancel()
+	for _, id := range ids {
+		m.stopBot(id)
+	}
+}
+
+// stopBot 停止单个机器人连接并更新为已停用状态。
+func (m *Manager) stopBot(botID string) {
+	m.mu.Lock()
+	rt := m.running[botID]
+	delete(m.running, botID)
+	m.mu.Unlock()
+	if rt == nil {
+		return
+	}
+	if rt.cancel != nil {
+		rt.cancel()
+	}
+	rt.provider.Stop()
+	if m.Store != nil {
+		_ = m.Store.UpdateIMBotStatus(rt.bot.ID, "disabled", "", "")
+		m.emit(events.RemoteBotStatus{BotID: rt.bot.ID, Status: "disabled"})
+	}
+}
+
+// ReloadBot 只重连指定机器人（按最新配置启动或停用），不影响其他机器人。
+func (m *Manager) ReloadBot(botID string) {
+	if m.Store == nil || botID == "" {
+		return
+	}
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	m.stopBot(botID)
+	bot, err := m.Store.GetIMBot(botID)
+	if err != nil || bot == nil {
+		if err != nil {
+			slog.Warn("读取远程机器人失败", "bot", botID, "err", err)
 		}
-		rt.provider.Stop()
-		if m.Store != nil {
-			_ = m.Store.UpdateIMBotStatus(rt.bot.ID, "disabled", "", "")
-			m.emit(events.RemoteBotStatus{BotID: rt.bot.ID, Status: "disabled"})
-		}
+		return
+	}
+	if bot.Enabled {
+		m.startBot(*bot)
 	}
 }
 
@@ -385,6 +419,12 @@ func (m *Manager) handleMessage(ctx context.Context, rt *botRuntime, msg Incomin
 		m.sendReply(ctx, rt, msg, reply)
 	case "build":
 		m.handleBuild(ctx, rt, msg, raw, cmd)
+	case "rebuild":
+		m.handleBuild(ctx, rt, msg, raw, cmd)
+	case "cancel":
+		m.handleCancel(ctx, rt, msg, raw, cmd)
+	case "logs":
+		m.handleLogs(ctx, rt, msg, raw, cmd)
 	}
 }
 
@@ -392,10 +432,13 @@ func helpReply() ReplyMessage {
 	text := strings.Join([]string{
 		"发送以下指令控制打包：",
 		"- `打包 <配置或别名> [分支]`：触发打包；分支可省略，或用 `分支=release/1.2` 指定",
+		"- `重新打包 <配置或别名> [分支]`：再次触发该配置打包",
+		"- `取消 <配置或别名>`：取消该配置正在运行的任务",
+		"- `日志 <配置或别名>`：查看该配置最近一次运行的日志尾部",
 		"- `列表`：查看可触发的配置与默认分支",
 		"- `状态 [配置或别名]`：查看最近一次或指定配置的运行状态",
 		"- `帮助`：查看本说明",
-		"示例：`打包 demo`、`打包 demo release/1.2`、`打包 demo 分支=feature/login`",
+		"示例：`打包 demo`、`打包 demo release/1.2`、`打包 demo 分支=feature/login`、`取消 demo`、`日志 demo`",
 	}, "\n")
 	return ReplyMessage{Title: "远程打包帮助", Text: text, Tone: "info"}
 }
@@ -605,15 +648,41 @@ func containsFold(list []string, v string) bool {
 	return false
 }
 
-func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+// checkAccess 校验用户/群白名单；未授权时直接回复拒绝并返回 false。
+func (m *Manager) checkAccess(ctx context.Context, rt *botRuntime, msg IncomingMessage, cmd Command) bool {
 	bot := rt.bot
 	if msg.ChatType == "group" {
 		if !bot.AllowAll && !containsFold(bot.AllowedChats, msg.ChatID) {
 			m.replyRejected(ctx, rt, msg, cmd, "", "", "当前群未授权触发打包，请联系管理员添加。")
-			return
+			return false
 		}
-	} else if !bot.AllowAll && !containsFold(bot.AllowedUsers, msg.SenderID) {
+		return true
+	}
+	if !bot.AllowAll && !containsFold(bot.AllowedUsers, msg.SenderID) {
 		m.replyRejected(ctx, rt, msg, cmd, "", "", "你还没有权限触发打包，请联系管理员把你的账号加入该机器人的允许名单。")
+		return false
+	}
+	return true
+}
+
+// commandArgs 取原始指令去掉首词后的参数文本（用于审计记录）。
+func commandArgs(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) <= 1 {
+		return ""
+	}
+	rest := strings.TrimSpace(raw)
+	if idx := strings.Index(rest, fields[0]); idx >= 0 {
+		rest = rest[idx+len(fields[0]):]
+	}
+	// 去掉可能残留的 @机器人 占位
+	rest = strings.TrimSpace(mentionTokenRe.ReplaceAllString(rest, " "))
+	return strings.TrimSpace(rest)
+}
+
+func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+	bot := rt.bot
+	if !m.checkAccess(ctx, rt, msg, cmd) {
 		return
 	}
 	if !m.allowRate(bot.ID, msg.SenderID) {
@@ -652,8 +721,8 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 	}
 	// 先写入 accepted 记录；触发流水线后补齐 run_id。
 	l := logBase(bot, msg)
-	l.Command = "build"
-	l.Args = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msg.Text), strings.Fields(strings.TrimSpace(msg.Text))[0]))
+	l.Command = cmd.Name
+	l.Args = commandArgs(raw)
 	l.ConfigID = cfg.ID
 	l.Branch = branch
 	if l.Branch == "" {
@@ -701,6 +770,107 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 	_ = m.Store.UpdateIMCommandLog(l.ID, "accepted", runID, "", ack, "")
 	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已受理打包", Text: ack, Tone: "info"})
 	m.emit(events.DeployStarted{RunID: runID, ConfigID: cfg.ID})
+}
+
+// handleCancel 处理「取消 <配置或别名>」：中止该配置当前运行中的任务。
+// 不受用户频率限制（刚发起打包后可立即取消）。
+func (m *Manager) handleCancel(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+	bot := rt.bot
+	if !m.checkAccess(ctx, rt, msg, cmd) {
+		return
+	}
+	ac, cfg, errMsg := m.resolveConfig(bot, cmd.ConfigArg)
+	if errMsg != "" {
+		m.replyRejected(ctx, rt, msg, cmd, "", "", errMsg)
+		return
+	}
+	var runningRun *model.DeployRun
+	if runs, err := m.Store.ListRunsByConfig(cfg.ID, 30); err == nil {
+		for i := range runs {
+			if runs[i].Status == "running" {
+				runningRun = &runs[i]
+				break
+			}
+		}
+	}
+	if runningRun == nil {
+		m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」当前没有运行中的任务。", cmd.ConfigArg))
+		return
+	}
+	if m.StopRun == nil || !m.StopRun(runningRun.ID) {
+		m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("运行已结束或暂时无法取消（运行 ID：%s）。", runningRun.ID))
+		return
+	}
+	display := cmd.ConfigArg
+	if ac.Alias != "" {
+		display = ac.Alias
+	}
+	text := fmt.Sprintf("⏹ 已请求取消：%s（配置：%s）\n运行 ID：%s\n任务正在中止，完成后会在原打包会话回复结果。", display, cfg.Name, runningRun.ID)
+	l := logBase(bot, msg)
+	l.Command = "cancel"
+	l.Args = commandArgs(raw)
+	l.ConfigID = cfg.ID
+	l.RunID = runningRun.ID
+	l.Branch = runningRun.Branch
+	l.Status = "completed_ok"
+	l.Reply = text
+	l.FinishedAt = model.Now()
+	if err := m.Store.InsertIMCommandLog(l); err != nil {
+		slog.Warn("写入远程指令记录失败", "err", err)
+	}
+	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已请求取消", Text: text, Tone: "info"})
+}
+
+// handleLogs 处理「日志 <配置或别名>」：返回该配置最近一次运行的日志尾部。
+func (m *Manager) handleLogs(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+	_ = raw
+	bot := rt.bot
+	if !m.checkAccess(ctx, rt, msg, cmd) {
+		return
+	}
+	ac, cfg, errMsg := m.resolveConfig(bot, cmd.ConfigArg)
+	if errMsg != "" {
+		m.replyRejected(ctx, rt, msg, cmd, "", "", errMsg)
+		return
+	}
+	display := cmd.ConfigArg
+	if ac.Alias != "" {
+		display = ac.Alias
+	}
+	runs, _ := m.Store.ListRunsByConfig(cfg.ID, 1)
+	if len(runs) == 0 {
+		m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: fmt.Sprintf("配置「%s」暂无运行记录。", cfg.Name), Tone: "info"})
+		return
+	}
+	r := runs[0]
+	head := []string{
+		fmt.Sprintf("配置：%s（%s）", cfg.Name, display),
+		"状态：" + statusLabel(r.Status),
+	}
+	if r.Branch != "" {
+		head = append(head, "分支："+r.Branch)
+	}
+	if r.CommitSHA != "" {
+		head = append(head, "提交："+shortSHA(r.CommitSHA))
+	}
+	head = append(head, "运行 ID："+r.ID, "开始："+r.StartedAt)
+	if strings.TrimSpace(r.LogPath) == "" {
+		head = append(head, "", "日志：日志文件不存在或已被清理。")
+		m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"})
+		return
+	}
+	tail, err := readLogTail(r.LogPath, 20)
+	if err != nil || strings.TrimSpace(tail) == "" {
+		reason := "日志文件不存在或已被清理。"
+		if err != nil && !os.IsNotExist(err) {
+			reason = "读取日志失败：" + sanitizeErr(err.Error())
+		}
+		head = append(head, "", "日志："+reason)
+		m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"})
+		return
+	}
+	head = append(head, "", "日志尾部（最近 20 行）：", "```\n"+tail+"\n```")
+	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"})
 }
 
 // OnRunFinished 流水线完成回调：回复来源会话并更新指令记录。

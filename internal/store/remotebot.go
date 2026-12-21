@@ -353,11 +353,9 @@ func (s *Store) InsertIMCommandLog(l *model.IMCommandLog) error {
 
 // UpdateIMCommandLog 更新指令记录状态/关联运行/错误/回复。
 func (s *Store) UpdateIMCommandLog(id, status, runID, errMsg, reply, finishedAt string) error {
-	branch := ""
-	_ = branch
 	_, err := s.db.Exec(`UPDATE im_command_logs SET status=?, run_id=CASE WHEN ?<>'' THEN ? ELSE run_id END,
-		branch=CASE WHEN ?<>'' THEN ? ELSE branch END, error=?, reply=?, finished_at=CASE WHEN ?<>'' THEN ? ELSE finished_at END WHERE id=?`,
-		status, runID, runID, "", "", errMsg, reply, finishedAt, finishedAt, id)
+		error=?, reply=?, finished_at=CASE WHEN ?<>'' THEN ? ELSE finished_at END WHERE id=?`,
+		status, runID, runID, errMsg, reply, finishedAt, finishedAt, id)
 	if err != nil {
 		slog.Error("update_im_command_log 失败", "id", id, "err", err)
 		return fmt.Errorf("更新远程指令记录失败: %w", err)

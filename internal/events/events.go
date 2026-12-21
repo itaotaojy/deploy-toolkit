@@ -462,11 +462,14 @@ func (OpenRunLog) eventKind() string { return "OpenRunLog" }
 
 // ---------- 远程打包机器人（Iter 12）命令 / 事件 ----------
 
-// ReloadRemoteBotsCmd 远程机器人设置变更后，按最新配置启停/重连全部机器人；
-// Test=true 时在重载后对 BotID 做一次凭据/连通性测试。
+// ReloadRemoteBotsCmd 远程机器人设置变更后同步连接：
+//   - BotID 为空：按最新配置重载全部机器人（启停/删除/开关变更）；
+//   - BotID 非空且 Reconnect=true：只重连该机器人（保存并测试 / 重试连接）；
+//   - BotID 非空且 Reconnect=false：不重连，仅 Test 时做凭据/连通性测试（列表「测试」按钮）。
 type ReloadRemoteBotsCmd struct {
-	BotID string
-	Test  bool
+	BotID     string
+	Test      bool
+	Reconnect bool
 }
 
 func (*ReloadRemoteBotsCmd) commandKind() string { return "ReloadRemoteBots" }

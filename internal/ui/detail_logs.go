@@ -193,6 +193,15 @@ func (a *App) detailLogsTab(c *ui.Context, t *ui.Theme) {
 			a.logPicker(c, p)
 		}
 		a.logToolbar(c, p)
+		// 部署过程子标签：展示当前运行的分支与短提交（启用 Git 同步时）
+		if a.detail.logView == 0 {
+			if gitLine := a.currentDetailRunGitSummary(); gitLine != "" {
+				ui.Row(c.Key("log-git-summary")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					chip(c, "log-git-chip", "Git", p.AccentTextSoft, p.AccentSoft, false)
+					ui.Text(c.Key("log-git-text"), gitLine).FontSize(11.5).Font("monospace").TextColor(p.TextSecondary).SingleLine().Tooltip(gitLine)
+				})
+			}
+		}
 		a.logViewport(c, t, p)
 	})
 }

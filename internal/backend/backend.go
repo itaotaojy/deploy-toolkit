@@ -17,9 +17,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"deploy-toolkit-go/internal/build"
 	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/gitsync"
 	"deploy-toolkit-go/internal/inbound"
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/notify"
@@ -71,6 +73,7 @@ func New(deps *pipeline.Deps) *Backend {
 		},
 	})
 	b.RemoteBots = remotebot.NewManager(deps.Store, b.startRemoteBotDeploy)
+	b.RemoteBots.StopRun = deps.StopRun
 	b.RemoteBots.Emit = func(e events.UiEvent) {
 		if deps.Evt != nil {
 			deps.Evt <- e
@@ -97,12 +100,18 @@ func (b *Backend) startRemoteBotDeploy(configID, branch, trigger string) (string
 	return pipeline.StartDeployWithOptions(b.Deps, config, entries, false, trigger, pipeline.RunOptions{Branch: branch})
 }
 
-// reloadRemoteBots 按最新配置重连全部机器人；需要时再测试指定机器人连通性。
-func (b *Backend) reloadRemoteBots(botID string, test bool) {
+// reloadRemoteBots 同步机器人连接：BotID 为空重载全部；Reconnect 为真只重连指定机器人；
+// 需要时再测试指定机器人连通性（列表「测试」按钮只测试，不重连其他机器人）。
+func (b *Backend) reloadRemoteBots(botID string, test, reconnect bool) {
 	if b.RemoteBots == nil {
 		return
 	}
-	b.RemoteBots.Reload()
+	switch {
+	case reconnect && botID != "":
+		b.RemoteBots.ReloadBot(botID)
+	case !test && botID == "":
+		b.RemoteBots.Reload()
+	}
 	if test && botID != "" {
 		b.RemoteBots.TestBot(botID)
 	}
@@ -208,7 +217,7 @@ func (b *Backend) dispatch(cmd events.Command) {
 	case *events.ReloadInboundCmd:
 		go b.reloadInbound()
 	case *events.ReloadRemoteBotsCmd:
-		go b.reloadRemoteBots(c.BotID, c.Test)
+		go b.reloadRemoteBots(c.BotID, c.Test, c.Reconnect)
 	case *events.CheckUpdatesCmd:
 		go b.checkUpdates()
 	case *events.DownloadUpdateCmd:
@@ -412,7 +421,14 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 		buildDesc = "goal=" + plugin.ComposeGoal(config.BuildGoal, modules, forceClean)
 	}
 
-	runID, err := b.Deps.Store.CreateRun(config.ID, "build")
+	branch := ""
+	if config.GitEnabled {
+		branch = strings.TrimSpace(config.GitBranch)
+		if branch == "" {
+			branch = "main"
+		}
+	}
+	runID, err := b.Deps.Store.CreateRunWithBranch(config.ID, "build", branch)
 	if err != nil {
 		b.Deps.Evt <- events.Toast{OK: false, Message: "启动构建失败: " + err.Error()}
 		return
@@ -456,20 +472,59 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 		}
 		b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 打包模式%s（%s）%s（%s）", label, plugin.Label(), buildDesc, targetDesc), events.LevelInfo)
 
-		req := build.RequestFromConfig(config, func(k string) string { return b.settingString(k) }, runID, func(line string) {
-			b.writeBuildLine(runID, f, line, events.FromLine(line))
-		}, ctx)
-		if forceClean {
-			req.ForceClean = true
+		var runErr error
+		// 同一项目目录的 Git 同步/构建互斥（与标准部署流水线共用锁）。
+		if dir := strings.TrimSpace(config.ProjectDir); dir != "" {
+			release, ok := gitsync.AcquireRepo(dir)
+			if !ok {
+				runErr = fmt.Errorf("项目目录正在被另一任务使用（%s）", dir)
+			} else {
+				defer release()
+			}
 		}
-		runErr := plugin.Run(req)
-		if runErr == nil {
-			b.writeBuildLine(runID, f, "[BUILD] 构建成功", events.LevelInfo)
-			// 仅打包模式同样执行插件步骤
-			if perr := pipeline.RunPluginSteps(b.Deps, config, runID, func(line string, lv events.LogLevel) {
+		// 构建前 Git 同步（与部署流水线语义一致：不 reset / stash / 强推）。
+		if runErr == nil && config.GitEnabled {
+			remote := strings.TrimSpace(config.GitRemote)
+			if remote == "" {
+				remote = "origin"
+			}
+			timeout := time.Duration(config.GitTimeoutSec) * time.Second
+			if timeout <= 0 {
+				timeout = 120 * time.Second
+			}
+			b.writeBuildLine(runID, f, fmt.Sprintf("[GIT] Git 同步开始：remote=%s branch=%s", remote, branch), events.LevelInfo)
+			gres, gerr := gitsync.Sync(ctx, gitsync.Options{ProjectDir: config.ProjectDir, Remote: remote, Branch: branch, Timeout: timeout}, func(line string, errLine bool) {
+				lv := events.LevelInfo
+				if errLine {
+					lv = events.LevelError
+				}
 				b.writeBuildLine(runID, f, line, lv)
-			}, ctx); perr != nil {
-				runErr = perr
+			})
+			if gerr != nil {
+				runErr = fmt.Errorf("[GIT] %w", gerr)
+			} else {
+				if err := b.Deps.Store.SetRunGit(runID, gres.Branch, gres.Commit); err != nil {
+					slog.Warn("回填 Git 结果失败", "run", runID, "err", err)
+				}
+				b.writeBuildLine(runID, f, fmt.Sprintf("[GIT] Git 同步完成：%s/%s @ %s", remote, gres.Branch, gres.Short), events.LevelInfo)
+			}
+		}
+		if runErr == nil {
+			req := build.RequestFromConfig(config, func(k string) string { return b.settingString(k) }, runID, func(line string) {
+				b.writeBuildLine(runID, f, line, events.FromLine(line))
+			}, ctx)
+			if forceClean {
+				req.ForceClean = true
+			}
+			runErr = plugin.Run(req)
+			if runErr == nil {
+				b.writeBuildLine(runID, f, "[BUILD] 构建成功", events.LevelInfo)
+				// 仅打包模式同样执行插件步骤
+				if perr := pipeline.RunPluginSteps(b.Deps, config, runID, func(line string, lv events.LogLevel) {
+					b.writeBuildLine(runID, f, line, lv)
+				}, ctx); perr != nil {
+					runErr = perr
+				}
 			}
 		}
 		if runErr != nil {

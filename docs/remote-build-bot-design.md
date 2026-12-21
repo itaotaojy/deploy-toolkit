@@ -1,7 +1,9 @@
 # 远程打包机器人功能设计（飞书 / 钉钉）
 
 > 版本：v1.1（2026-12-21，移除微信/企业微信远程打包；新增 Git 拉取与切分支）
-> 状态：已实现（Iter 12，2026-12-21）——实现偏差与未纳入项见 `docs/ui-design.md` 10.8 节与 `docs/task-plan.md` Iter 12 记录
+> 状态：已实现（Iter 12，2026-12-21；Iter 12.1 补齐 P1 指令与体验细节）——实现记录见 `docs/ui-design.md` 10.8 节与 `docs/task-plan.md` Iter 12 / 12.1
+>
+> Iter 12.1 补充：「取消 / 日志 / 重新打包」已实现（`取消` 不受用户 10 秒限流限制；`日志` 返回最近 20 行且脱敏；`重新打包` 复用打包流程并支持可选分支）；仓库内新增 `StopRun` 回调；列表「测试」不再重载全部机器人；`buildOnly` 接入 Git 同步与项目目录锁；`gitsync` 增加 `.git/index.lock` 预检与 stderr 末尾摘要。`dtk bot` CLI 仍为后续项。
 > 关联：`docs/ui-design.md` 第 10 节、`docs/task-plan.md` Iter 12
 > 实现载体：沿用现有 `deploy-toolkit` 流水线与通知/入站基础设施，新增 `internal/remotebot` 与构建前 Git 同步步骤
 

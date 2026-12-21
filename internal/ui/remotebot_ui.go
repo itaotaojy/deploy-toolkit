@@ -438,7 +438,7 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 					}
 					a.remoteBotTesting[f.EditID] = true
 					a.remoteBotFormErr = ""
-					a.send(&events.ReloadRemoteBotsCmd{BotID: f.EditID, Test: true})
+					a.send(&events.ReloadRemoteBotsCmd{BotID: f.EditID, Test: true, Reconnect: true})
 					a.invalidate()
 				}
 			})
@@ -478,6 +478,7 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 				// 切换平台清空未保存的专属字段
 				f.FeishuAppID, f.FeishuSecret = "", ""
 				f.DingClientID, f.DingSecret, f.DingRobotCode = "", "", ""
+				f.ShowSecret = false
 				f.HasSavedSecret = editing && f.OriginalProvider == f.Provider && f.HasSavedSecret
 				if f.OriginalProvider != f.Provider {
 					f.HasSavedSecret = false
@@ -504,7 +505,7 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 				secretPH = "已配置（留空保持不变）"
 			}
 			formCol(c, p, "rbot-f-ding-secret", "Client Secret", "", func() ui.Element {
-				return ui.TextInput(c.Key("rbot-dingtalk-secret"), &f.DingSecret).Placeholder(secretPH).FillWidth().Padding(7, 10).Radius(8).Font("monospace").Disabled(readonly)
+				return a.remoteBotSecretInput(c, p, "rbot-dingtalk-secret", &f.DingSecret, &f.ShowSecret, secretPH, readonly)
 			})
 			errText("secret")
 			formCol(c, p, "rbot-f-ding-robot", "RobotCode", "", func() ui.Element {
@@ -524,7 +525,7 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 				secretPH = "已配置（留空保持不变）"
 			}
 			formCol(c, p, "rbot-f-fs-secret", "App Secret", "", func() ui.Element {
-				return ui.TextInput(c.Key("rbot-feishu-secret"), &f.FeishuSecret).Placeholder(secretPH).FillWidth().Padding(7, 10).Radius(8).Font("monospace").Disabled(readonly)
+				return a.remoteBotSecretInput(c, p, "rbot-feishu-secret", &f.FeishuSecret, &f.ShowSecret, secretPH, readonly)
 			})
 			errText("secret")
 			ui.Text(c.Key("rbot-feishu-hint"), "在飞书开放平台创建企业自建应用 → 应用能力添加「机器人」→ 权限管理申请应用身份权限 im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message:send_as_bot → 事件与回调订阅方式选「使用长连接接收事件」并添加 im.message.receive_v1 → 创建版本并发布。无需公网地址。").
@@ -600,6 +601,25 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 			}
 		})
 	})
+}
+
+// remoteBotSecretInput 密钥输入框：默认密文显示，右侧眼睛按钮切换明文/密文。
+func (a *App) remoteBotSecretInput(c *ui.Context, p appPalette, key string, val *string, show *bool, placeholder string, readonly bool) ui.Element {
+	row := ui.Row(c.Key(key + "-row")).FillWidth().AlignItems(ui.Center).Gap(6)
+	row.Children(func() {
+		in := ui.TextInput(c.Key(key), val).Placeholder(placeholder).Grow(1).Padding(7, 10).Radius(8).Font("monospace").Disabled(readonly)
+		if !*show {
+			in.Password()
+		}
+		icon, tip := iconEye, "显示明文"
+		if *show {
+			icon, tip = iconEyeOff, "隐藏明文"
+		}
+		if appIconBtn(c, p, key+"-eye", icon, tip, *show).Clicked() {
+			*show = !*show
+		}
+	})
+	return row
 }
 
 // splitAllowEntries 将多行白名单按换行/逗号/分号/空白拆分去重，并按平台前缀归类为用户/群。
@@ -833,7 +853,7 @@ func (a *App) saveRemoteBotForm(test bool) {
 	if test {
 		botID := bot.ID
 		a.remoteBotTesting[botID] = true
-		a.send(&events.ReloadRemoteBotsCmd{BotID: botID, Test: true})
+		a.send(&events.ReloadRemoteBotsCmd{BotID: botID, Test: true, Reconnect: true})
 		a.toast("远程打包机器人已保存，正在测试连接…", true)
 	} else {
 		a.send(&events.ReloadRemoteBotsCmd{})
