@@ -89,6 +89,8 @@ func (a *App) toolchainCard(c *ui.Context, p appPalette) {
 			}
 		})
 
+		a.jdkListEditor(c, p)
+
 		ui.Box(c.Key("tc-maven-div")).FillWidth().Height(1).Background(p.Border)
 
 		// Maven 守护进程选项（原「基础设置」迁入）

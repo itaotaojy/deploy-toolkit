@@ -17,9 +17,14 @@ import (
 
 var remoteAliasRe = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
 
+// remoteAliasReserved 别名不能与任何远程指令名冲突；包含客户端操作名（部署/重启/上传/打包/停止）
+// 及兼容别名（构建/重新打包/取消）和英文写法。
 var remoteAliasReserved = map[string]bool{
-	"打包": true, "构建": true, "build": true, "列表": true, "配置": true, "list": true,
-	"状态": true, "取消": true, "日志": true, "重新打包": true, "帮助": true, "help": true, "?": true, "？": true,
+	"部署": true, "deploy": true, "重启": true, "restart": true, "上传": true, "upload": true,
+	"打包": true, "构建": true, "build": true, "重新打包": true, "rebuild": true,
+	"停止": true, "取消": true, "stop": true, "cancel": true,
+	"列表": true, "配置": true, "list": true, "状态": true, "status": true,
+	"日志": true, "log": true, "logs": true, "帮助": true, "help": true, "?": true, "？": true,
 }
 
 // ensureRemoteBotsLoaded 设置页首次进入时懒加载机器人列表。
@@ -238,7 +243,7 @@ func (a *App) remoteBotCard(c *ui.Context, p appPalette) {
 	card := p.card(ui.Column(c.Key("rbot-card"))).FillWidth().Padding(18, 20).Gap(12)
 	card.Children(func() {
 		ui.Row(c.Key("rbot-head")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			sectionTitle(c, p, "rbot-sec", "远程打包机器人", "在飞书、钉钉里 @机器人发送「打包 配置名 [分支]」，远程拉取代码并构建", iconRobot).Grow(1)
+			sectionTitle(c, p, "rbot-sec", "远程打包机器人", "在飞书、钉钉里 @机器人发送「部署 / 重启 / 上传 / 打包 / 停止 配置名」，操作名称与客户端一致", iconRobot).Grow(1)
 			if !a.remoteBotFormOpen && len(a.remoteBots) > 0 {
 				if appBtn(c, p, "rbot-add-top", "新增机器人", btnOpts{kind: btnPrimary, icon: iconPlus, small: true, disabled: readonly, tip: "新增飞书或钉钉远程打包机器人"}).Clicked() {
 					if a.writeBlocked() {
@@ -268,7 +273,7 @@ func (a *App) remoteBotCard(c *ui.Context, p appPalette) {
 		if len(a.remoteBots) == 0 {
 			box := p.inset(ui.Column(c.Key("rbot-empty-box"))).FillWidth().Padding(16, 16).Gap(12)
 			box.Children(func() {
-				emptyState(c, p, "rbot-empty", iconRobot, "尚未接入远程打包机器人", "接入飞书或钉钉机器人后，在聊天里发送「打包 配置名」即可远程拉取代码并触发构建")
+				emptyState(c, p, "rbot-empty", iconRobot, "尚未接入远程打包机器人", "接入飞书或钉钉机器人后，在聊天里发送「部署 / 重启 / 上传 / 打包 / 停止 配置名」即可远程操作（发送「帮助」查看全部指令）")
 				ui.Row(c.Key("rbot-empty-actions")).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 					if appBtn(c, p, "rbot-add-empty", "新增机器人", btnOpts{kind: btnPrimary, icon: iconPlus, small: true, disabled: readonly}).Clicked() {
 						if a.writeBlocked() {

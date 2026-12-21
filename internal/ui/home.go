@@ -194,7 +194,7 @@ func (a *App) filterBar(c *ui.Context, p appPalette, counts map[string]int, tota
 	})
 }
 
-// buildSummary 配置的构建摘要文案：「clean package · maven」。
+// buildSummary 配置的构建摘要文案：「clean install · maven」。
 func buildSummary(cfg model.DeployConfig) string {
 	bt := cfg.BuildType
 	if bt == "" {

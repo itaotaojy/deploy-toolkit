@@ -3,6 +3,7 @@ package remotebot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -60,6 +61,24 @@ func TestParseCommand(t *testing.T) {
 		{"打包@机器人 demo 分支=feature/login", "build", "demo", "feature/login", true, false},
 		{"build demo branch=dev", "build", "demo", "dev", true, false},
 		{"＠机器人　打包　demo", "build", "demo", "", false, false},
+		// 与客户端「执行」区操作同名的指令：部署 / 重启 / 上传 / 打包 / 停止
+		{"部署 demo", "deploy", "demo", "", false, false},
+		{"部署 demo release/1.2", "deploy", "demo", "release/1.2", true, false},
+		{"部署 demo 分支=feature/login", "deploy", "demo", "feature/login", true, false},
+		{"deploy demo", "deploy", "demo", "", false, false},
+		{"部署", "", "", "", false, true},
+		{"重启 demo", "restart", "demo", "", false, false},
+		{"restart demo", "restart", "demo", "", false, false},
+		{"重启", "", "", "", false, true},
+		{"重启 demo extra", "", "", "", false, true},
+		{"上传 demo", "upload", "demo", "", false, false},
+		{"upload demo", "upload", "demo", "", false, false},
+		{"上传", "", "", "", false, true},
+		{"上传 demo extra", "", "", "", false, true},
+		{"停止 demo", "stop", "demo", "", false, false},
+		{"stop demo", "stop", "demo", "", false, false},
+		{"停止", "", "", "", false, true},
+		{"停止 demo extra", "", "", "", false, true},
 		{"列表", "list", "", "", false, false},
 		{"配置", "list", "", "", false, false},
 		{"状态", "status", "", "", false, false},
@@ -74,17 +93,18 @@ func TestParseCommand(t *testing.T) {
 		{"打包 demo foo=bar", "", "", "", false, true},
 		{"列表 demo", "", "", "", false, true},
 		{"状态 a b", "", "", "", false, true},
-		{"取消 demo", "cancel", "demo", "", false, false},
-		{"cancel demo", "cancel", "demo", "", false, false},
+		{"取消 demo", "stop", "demo", "", false, false},
+		{"cancel demo", "stop", "demo", "", false, false},
 		{"取消", "", "", "", false, true},
 		{"取消 demo extra", "", "", "", false, true},
 		{"日志 demo", "logs", "demo", "", false, false},
 		{"logs demo", "logs", "demo", "", false, false},
 		{"日志", "", "", "", false, true},
 		{"日志 demo extra", "", "", "", false, true},
-		{"重新打包 demo", "rebuild", "demo", "", false, false},
-		{"rebuild demo main", "rebuild", "demo", "main", true, false},
-		{"重新打包 demo 分支=release/1.2", "rebuild", "demo", "release/1.2", true, false},
+		// 旧名称「重新打包」兼容为打包
+		{"重新打包 demo", "build", "demo", "", false, false},
+		{"rebuild demo main", "build", "demo", "main", true, false},
+		{"重新打包 demo 分支=release/1.2", "build", "demo", "release/1.2", true, false},
 		{"重新打包", "", "", "", false, true},
 		{"重新打包 demo a b", "", "", "", false, true},
 		{"随便说说", "", "", "", false, true},
@@ -326,7 +346,9 @@ func TestManagerBuildFlow(t *testing.T) {
 	fake := &fakeProvider{replies: make(chan ReplyMessage, 10)}
 	now := time.Now()
 	var m *Manager
-	m = NewManager(s, func(configID, branch, trigger string) (string, error) {
+	gotAction := ""
+	m = NewManager(s, func(action, configID, branch, trigger string) (string, error) {
+		gotAction = action
 		runID, err := s.CreateRunWithBranch(configID, trigger, branch)
 		if err != nil {
 			return "", err
@@ -349,6 +371,9 @@ func TestManagerBuildFlow(t *testing.T) {
 	ack := waitReply(t, fake.replies)
 	if !strings.Contains(ack.Text, "已受理打包") || !strings.Contains(ack.Text, "release/1.2（指令指定）") {
 		t.Errorf("ack = %+v", ack)
+	}
+	if gotAction != "build" {
+		t.Errorf("action = %q, want build", gotAction)
 	}
 	logs, err := s.ListIMCommandLogs("", 10)
 	if err != nil || len(logs) != 1 || logs[0].Status != "accepted" || logs[0].RunID == "" || logs[0].Branch != "release/1.2" {
@@ -405,7 +430,7 @@ func TestManagerRejectsRunningAndRate(t *testing.T) {
 	runID, _ := s.CreateRunWithBranch("c2", "manual", "")
 	fake := &fakeProvider{replies: make(chan ReplyMessage, 10)}
 	now := time.Now()
-	m := NewManager(s, func(configID, branch, trigger string) (string, error) { return "", nil })
+	m := NewManager(s, func(action, configID, branch, trigger string) (string, error) { return "", nil })
 	m.Now = func() time.Time { return now }
 	m.Emit = func(events.UiEvent) {}
 	m.Factories = map[string]Factory{"feishu": func(model.IMBot, map[string]string, ProviderOptions) Provider { return fake }}
@@ -430,6 +455,60 @@ func TestManagerRejectsRunningAndRate(t *testing.T) {
 	r = waitReply(t, fake.replies)
 	if !strings.Contains(r.Text, "过于频繁") {
 		t.Errorf("rate = %+v", r)
+	}
+}
+
+// TestManagerActionCommands 验证与客户端同名的远程操作指令：部署 / 上传 / 重启 / 打包 / 停止。
+func TestManagerActionCommands(t *testing.T) {
+	s := newTestStore(t)
+	cfg := &model.DeployConfig{ID: "c1", Name: "demo", GitEnabled: false, GitBranch: "main"}
+	if err := s.UpsertConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.SaveIMBot(&model.IMBot{ID: "b1", Provider: "feishu", Name: "bot", Enabled: true, AllowedUsers: []string{"ou_1"}}, map[string]string{"app_id": "a", "app_secret": "s"})
+	_ = s.SaveIMBotConfigs("b1", []model.IMBotConfig{{BotID: "b1", ConfigID: "c1", Enabled: true}})
+	fake := &fakeProvider{replies: make(chan ReplyMessage, 10)}
+	now := time.Now()
+	var actions, runIDs []string
+	m := NewManager(s, func(action, configID, branch, trigger string) (string, error) {
+		actions = append(actions, action)
+		runID, err := s.CreateRunWithBranch(configID, trigger, branch)
+		if err == nil {
+			runIDs = append(runIDs, runID)
+		}
+		return runID, err
+	})
+	m.Now = func() time.Time { return now }
+	m.Emit = func(events.UiEvent) {}
+	m.Factories = map[string]Factory{"feishu": func(model.IMBot, map[string]string, ProviderOptions) Provider { return fake }}
+	m.Start()
+	defer m.Stop()
+
+	cases := []struct {
+		text   string
+		action string
+		verb   string
+	}{
+		{"部署 demo", "deploy", "部署"},
+		{"上传 demo", "upload", "上传"},
+		{"重启 demo", "restart", "重启"},
+		{"打包 demo", "build", "打包"},
+	}
+	for i, tc := range cases {
+		now = now.Add(11 * time.Second)
+		fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: fmt.Sprintf("m%d", i), EventID: fmt.Sprintf("e%d", i), Text: tc.text, Addressed: true})
+		ack := waitReply(t, fake.replies)
+		if !strings.Contains(ack.Text, "已受理"+tc.verb) || !strings.Contains(ack.Text, "运行 ID：") {
+			t.Errorf("%s ack = %+v", tc.text, ack)
+		}
+		if len(actions) != i+1 || actions[i] != tc.action {
+			t.Errorf("%s 触发 action=%v, want %s", tc.text, actions, tc.action)
+		}
+		// 结束本次运行，避免下一指令被“同配置正在运行”拦截
+		if len(runIDs) != i+1 {
+			t.Fatalf("%s 未创建运行记录", tc.text)
+		}
+		_ = s.FinishRun(runIDs[i], true, "[]")
 	}
 }
 

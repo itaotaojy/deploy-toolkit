@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS deploy_configs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
     project_dir TEXT NOT NULL DEFAULT '',
-    build_goal TEXT NOT NULL DEFAULT 'clean package',
+    build_goal TEXT NOT NULL DEFAULT 'clean install',
     pom_path TEXT NOT NULL DEFAULT '',
     artifact_glob TEXT NOT NULL DEFAULT 'target/*.jar',
     artifact_path TEXT NOT NULL DEFAULT '',

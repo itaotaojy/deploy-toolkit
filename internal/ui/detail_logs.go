@@ -3,6 +3,7 @@ package ui
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path"
@@ -50,9 +51,29 @@ func (a *App) hostSnapshot(id string) *model.Host {
 	return nil
 }
 
+// maxRunLogTailBytes 载入历史日志时最多读取的文件尾部字节数。
+// 构建日志可能很大（甚至被旧版本写坏到几十 MB），界面只需要尾部 2000 行，没必要整文件读入内存。
+const maxRunLogTailBytes = 2 << 20
+
+// isBlankLogLine 判断一行日志是否为“空内容行”：纯空白，或只有 “[HH:MM:SS]” 时间前缀而没有任何正文。
+// 旧版本构建工具刷出的空行形如 "[16:04:49] "，在界面上看就是满屏时间戳，载入历史日志时直接忽略。
+func isBlankLogLine(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "[") {
+		if i := strings.Index(s, "]"); i > 0 && i <= 10 {
+			return strings.TrimSpace(s[i+1:]) == ""
+		}
+	}
+	return false
+}
+
 // loadRunLog 从 logs/runs/<runID>.log 载入某次运行的历史日志（每个 run 只载入一次）。
 // 规则：
 //   - 文件每行格式为 "[HH:MM:SS] 原文"（pipeline 写入时加的），整行作为展示文本；
+//   - 大文件只读尾部最近 2MB，并丢弃截断的半行；空内容行（只有时间戳）跳过；
 //   - 用 events.FromLine 粗略判断级别用于着色；
 //   - 文件不存在（例如运行刚启动）时不报错，仅标记已加载，后续靠实时 DeployLog 事件补齐。
 func (a *App) loadRunLog(runID string) {
@@ -85,7 +106,7 @@ func (a *App) loadRunLog(runID string) {
 	if logPath == "" {
 		logPath = filepath.Join(a.be.Deps.RunsDir, runID+".log")
 	}
-	data, err := os.ReadFile(logPath)
+	data, truncated, err := readFileTail(logPath, maxRunLogTailBytes)
 	if err != nil {
 		// 文件还不存在（如刚启动的运行）：标记已加载，避免每帧重复读盘
 		slog.Debug("运行日志文件暂不可读", "run", runID, "path", logPath, "err", err)
@@ -94,11 +115,19 @@ func (a *App) loadRunLog(runID string) {
 		a.mu.Unlock()
 		return
 	}
+	if truncated {
+		// 从文件中间开始读时，第一段通常是被截断的半行，直接丢掉
+		if i := strings.IndexByte(string(data), '\n'); i >= 0 {
+			data = data[i+1:]
+		} else {
+			data = nil
+		}
+	}
 
 	var lines []logLine
 	for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
 		raw = strings.TrimRight(raw, "\r")
-		if strings.TrimSpace(raw) == "" {
+		if isBlankLogLine(raw) {
 			continue
 		}
 		lines = append(lines, logLine{Text: raw, Level: events.FromLine(raw)})
@@ -111,6 +140,31 @@ func (a *App) loadRunLog(runID string) {
 	a.logs[runID] = lines
 	a.logLoaded[runID] = true
 	a.mu.Unlock()
+}
+
+// readFileTail 读取文件末尾最多 maxBytes 字节（文件更小时读取全部），返回内容与是否发生截断。
+func readFileTail(path string, maxBytes int64) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	truncated := false
+	if size := st.Size(); maxBytes > 0 && size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+		truncated = true
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, truncated, nil
 }
 
 // rawLogLines 返回当前日志子标签对应的完整日志行（未过滤、未暂停截断）。

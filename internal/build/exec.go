@@ -61,6 +61,9 @@ func RunTool(t *ToolRun) error {
 	cmd.Dir = t.CurrentDir
 	cmd.Stdout = nil
 	cmd.Stderr = nil
+	// WaitDelay：子进程退出后若仍有孙进程占着 stdout/stderr 管道，最多等 3s 就关闭管道并返回，
+	// 避免 cmd.Wait() 永远卡住导致流水线无法收尾。
+	cmd.WaitDelay = 3 * time.Second
 	applySysProcAttr(cmd)
 	// 继承父进程完整环境变量，再覆盖指定项（如 JAVA_HOME）。
 	// 注意：若 cmd.Env 只写覆盖项，子进程会丢失 TEMP/PATH/USERPROFILE 等变量，
@@ -79,6 +82,9 @@ func RunTool(t *ToolRun) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动 %s 失败 (%s): %w", t.Label, t.Program, err)
 	}
+	// Windows：把子进程放进独立 Job Object，停止时整组强杀（含 cmd → *.cmd → java/node 等孙进程）。
+	// Unix 下为空实现（靠 Setpgid 杀进程组）。
+	attachProcessJob(cmd)
 
 	// 保留最近 failTailLines 行，构建失败时随错误一起返回（失败摘要：退出码 + 最后 50 行）。
 	var tailMu sync.Mutex
@@ -107,12 +113,13 @@ func RunTool(t *ToolRun) error {
 		// 不会像 Scanner 那样因 token too long 提前中止。
 		br := bufio.NewReaderSize(r, 64*1024)
 		for {
-			line, tooLong, rerr := readLogLine(br)
-			if len(line) > 0 || !tooLong {
-				if onLine != nil && (len(line) > 0 || rerr == nil) {
-					record(line)
-					onLine(line)
-				}
+			line, _, rerr := readLogLine(br)
+			// 过滤纯空白行：部分构建工具（如 mvnd 回退到内置 Maven / 进度刷新器）会以极高频率输出空行，
+			// 若原样转发会瞬间刷满界面与日志文件（曾出现 20MB+ 全是 "[HH:MM:SS] " 的日志）。
+			// 注意：EOF 时 readLogLine 可能返回空串，也必须忽略，不能把空串当成一条日志。
+			if strings.TrimSpace(line) != "" && onLine != nil {
+				record(line)
+				onLine(line)
 			}
 			if rerr != nil {
 				return
@@ -128,8 +135,13 @@ func RunTool(t *ToolRun) error {
 
 	select {
 	case <-t.Stop.Done():
+		// 1) 强杀整棵进程树（Job Object / 进程组），避免构建进程成为孤儿继续跑；
 		_ = killProcess(cmd)
-		// 强杀后最多等待 2s 回收管道与子进程，避免管道读阻塞导致 wg 永不返回。
+		// 2) 主动关闭 stdout/stderr 读端，打断可能仍持有管道写端的残留孙进程，
+		//    让 pump goroutine 立刻退出，不再继续往界面/日志文件刷行。
+		_ = stdout.Close()
+		_ = stderr.Close()
+		// 3) 最多等 2s 回收 pump，确保 RunTool 尽快返回（停止后用户要马上重新打包）。
 		waitDone := make(chan struct{})
 		go func() { wg.Wait(); close(waitDone) }()
 		select {
@@ -143,6 +155,8 @@ func RunTool(t *ToolRun) error {
 		slog.Info("构建被用户中止", "tool", t.Label)
 		return fmt.Errorf("构建已被用户中止")
 	case err := <-done:
+		// 子进程正常退出后释放 Job 句柄（KILL_ON_JOB_CLOSE 顺带清理残留孙进程）。
+		releaseProcessJob(cmd)
 		wg.Wait()
 		if err != nil {
 			code := -1

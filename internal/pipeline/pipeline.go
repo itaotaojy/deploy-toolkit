@@ -50,9 +50,10 @@ type Deps struct {
 	// OnRunFinished 运行结束回调（远程打包机器人据此回复结果）；可选。
 	OnRunFinished func(runID string, ok bool, config *model.DeployConfig, result string)
 
-	// mu 保护 stopMap；stopMap 记录 runID 到取消函数的映射。
-	mu      sync.Mutex
-	stopMap map[string]context.CancelFunc
+	// mu 保护 stopMap 与 finished；stopMap 记录 runID 到取消函数的映射。
+	mu       sync.Mutex
+	stopMap  map[string]context.CancelFunc
+	finished map[string]bool // 已经有人认领收尾（落库 + 发结束事件）的 runID，防止重复收尾
 }
 
 // NewDeps 创建依赖集合。
@@ -71,6 +72,34 @@ func NewDeps(s *store.Store, pool *ssh.Pool, evt chan events.UiEvent, dataDir, r
 func (d *Deps) RegisterStop(runID string, cancel context.CancelFunc) {
 	d.mu.Lock()
 	d.stopMap[runID] = cancel
+	d.mu.Unlock()
+}
+
+// ClaimFinish 抢占一次运行的“收尾权”：只有第一个调用者返回 true。
+//
+// 一次运行有两种可能的收尾时机：
+//  1. 正常执行完毕，由流水线 goroutine 在 finalizeRun / buildOnly 里收尾；
+//  2. 用户点击「停止」，后台立即把运行标记为失败并通知 UI（不等构建进程真正退出），
+//     保证界面状态和「部署/打包」按钮瞬间恢复可用。
+//
+// 两边都先调用 ClaimFinish，抢到的一方才写库、发 DeployFinished、发通知，另一方只做资源清理。
+func (d *Deps) ClaimFinish(runID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.finished == nil {
+		d.finished = map[string]bool{}
+	}
+	if d.finished[runID] {
+		return false
+	}
+	d.finished[runID] = true
+	return true
+}
+
+// ReleaseFinish 释放收尾标记（流水线 goroutine 彻底结束后调用，避免 map 无限增长）。
+func (d *Deps) ReleaseFinish(runID string) {
+	d.mu.Lock()
+	delete(d.finished, runID)
 	d.mu.Unlock()
 }
 
@@ -148,6 +177,10 @@ type runLog struct {
 
 // logLine 写一行日志：UI 事件 + run 日志文件 + slog。
 func logLine(deps *Deps, runID string, rl *runLog, line string, level events.LogLevel) {
+	// 纯空白行一律丢弃：构建工具高频输出的空行只会把界面刷成一片 “[时间]”，并让日志文件暴涨。
+	if strings.TrimSpace(line) == "" {
+		return
+	}
 	deps.Evt <- events.DeployLog{RunID: runID, Line: line, Level: level}
 	if rl != nil {
 		rl.mu.Lock()
@@ -207,6 +240,24 @@ func prepareRunWithBranch(deps *Deps, config *model.DeployConfig, trigger, branc
 // finalizeRun 写结果 / 通知 / UI 事件（部署、仅上传与仅重启共用）。
 // action：动作名（部署 / 上传 / 重启）；trigger：触发方式（manual / schedule / ...）。
 func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLog, summaries []HostSummary, resErr error, action, trigger string) {
+	// 用户已点击「停止」时，后台已经提前完成落库与 DeployFinished 通知；
+	// 这里构建进程稍后退出，只负责关闭日志文件，不再重复写库/发事件/发通知。
+	if !deps.ClaimFinish(runID) {
+		deps.RemoveStop(runID)
+		if rl != nil && rl.f != nil {
+			_ = rl.f.Close()
+		}
+		// 远程机器人触发的运行被「停止」提前收尾：同样回调 OnRunFinished，
+		// 让机器人把原任务会话的受理消息更新为“已停止”（非机器人触发的运行由回调内部忽略）。
+		if deps.OnRunFinished != nil {
+			deps.OnRunFinished(runID, false, config, "用户已中止")
+		}
+		deps.ReleaseFinish(runID)
+		slog.Info("运行已提前收尾，跳过重复 finalize", "run", runID)
+		return
+	}
+	defer deps.ReleaseFinish(runID)
+
 	var ok bool
 	var summary, detail string
 	switch {
@@ -382,8 +433,9 @@ func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEnt
 	t0 := time.Now()
 	defer func() { _ = t0 }()
 	// 同一项目目录的 Git 同步/构建互斥：避免两个配置并发 checkout 互相踩踏。
+	// 停止后用户可能立刻重新打包，这里给 8s 宽限等待上一次任务释放锁（通常几百毫秒内释放）。
 	if strings.TrimSpace(config.ProjectDir) != "" {
-		release, ok := gitsync.AcquireRepo(config.ProjectDir)
+		release, ok := gitsync.AcquireRepoWait(config.ProjectDir, 8*time.Second)
 		if !ok {
 			return nil, fmt.Errorf("项目目录正在被另一任务使用（%s）", config.ProjectDir)
 		}

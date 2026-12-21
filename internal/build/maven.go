@@ -12,9 +12,10 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
-// MavenPlugin Maven 生命周期 phase 关键词：goal 参数里一个都没写时自动补 package。
+// MavenPlugin Maven 生命周期 phase 关键词：goal 参数里一个都没写时自动补 install。
 type MavenPlugin struct{}
 
 var lifecyclePhases = []string{"validate", "compile", "test", "package", "verify", "install", "deploy", "site", "clean"}
@@ -98,6 +99,19 @@ func (p MavenPlugin) Run(req *BuildRequest) error {
 	args = append(args, strings.Fields(goal)...)
 	args = append(args, extra...)
 
+	// 按配置覆盖 Java language level（maven.compiler.source/target）；
+	// goal 已显式声明编译版本属性时 MavenCompilerArgs 返回 nil，避免重复注入。
+	if lv := OptString(req.Options, OptionLanguageLevel, ""); lv != "" {
+		if cargs := MavenCompilerArgs(lv, goal); len(cargs) > 0 {
+			args = append(args, cargs...)
+			if req.OnLine != nil {
+				req.OnLine(fmt.Sprintf("[BUILD] Java language level 覆盖为 %s（maven.compiler.source/target）", NormalizeLanguageLevel(lv)))
+			}
+		} else if req.OnLine != nil {
+			req.OnLine("[BUILD] [WARN] 构建 goal 已显式声明 maven.compiler 版本属性，跳过 language level 覆盖（以命令行/pom 为准）")
+		}
+	}
+
 	envs := []EnvVar{}
 	if mo := os.Getenv("MAVEN_OPTS"); mo != "" {
 		envs = append(envs, EnvVar{Key: "MAVEN_OPTS", Value: mo})
@@ -131,8 +145,10 @@ func (p MavenPlugin) Run(req *BuildRequest) error {
 		Stop:       ctx,
 	})
 
-	// 构建结束（成功 / 失败 / 中止）后可选清理 mvnd 守护进程，回收常驻内存。
-	if req.StopDaemon && mvndTool {
+	// 构建成功后可选清理 mvnd 守护进程，回收常驻内存。
+	// 构建失败/被用户中止时直接跳过：一是用户点停止后要立刻返回、尽快允许重新打包；
+	// 二是 JDK8 回退到内置 Maven 时 mvnd.cmd 实际不是守护进程客户端，--stop 只会打印一屏用法帮助。
+	if req.StopDaemon && mvndTool && runErr == nil {
 		stopMavenDaemon(mvn, envs, req)
 	}
 	return runErr
@@ -191,23 +207,26 @@ func withMavenOptsHeap(envs []EnvVar, heap string) []EnvVar {
 }
 
 // stopMavenDaemon 结束后调用 mvnd --stop 关闭已注册的守护进程；失败仅记日志，不影响构建结果。
+// 必须带超时（stopDaemonTimeout）：这是收尾动作，不能因为守护进程无响应把整条流水线卡住，
+// 超时后 RunTool 会强杀该命令；日志回调置空，避免收尾阶段再往已经关闭的 run 日志写内容。
 func stopMavenDaemon(program string, envs []EnvVar, req *BuildRequest) {
-	if req.OnLine != nil {
-		req.OnLine("[BUILD] 停止 mvnd 守护进程以回收常驻内存…")
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), stopDaemonTimeout)
+	defer cancel()
 	err := RunTool(&ToolRun{
 		Label:      "mvnd --stop",
 		Program:    program,
 		Args:       []string{"--stop"},
 		CurrentDir: req.ProjectDir,
 		Envs:       envs,
-		OnLine:     req.OnLine,
-		Stop:       context.Background(),
+		Stop:       ctx,
 	})
 	if err != nil {
 		slog.Warn("停止 mvnd 守护进程失败（可忽略）", "err", err)
 	}
 }
+
+// stopDaemonTimeout 清理 mvnd 守护进程的最长等待时间。
+const stopDaemonTimeout = 6 * time.Second
 
 // prepareMavenTool 调整 Windows 下 mvnd 的启动方式：
 // 页面里如果配置的是 bin\mvnd.exe，优先换成同目录的 mvnd.cmd 启动器（仍保留用户
@@ -244,11 +263,13 @@ func prepareMavenTool(program string, envs []EnvVar) (string, []EnvVar) {
 }
 
 // NormalizeGoal 规范化用户填写的 Maven 参数：
-// 留空 = package；只写选项没写生命周期 = 自动补 package；写了完整 goal = 原样。
+// 留空 = install；只写选项没写生命周期 = 自动补 install；写了完整 goal = 原样。
+// 选择 install 而非 package：install 已包含 package，并把构件装入本地仓库，
+// 多模块工程的模块间依赖可直接解析。
 func NormalizeGoal(goal string) string {
 	g := strings.TrimSpace(goal)
 	if g == "" {
-		return "package"
+		return "install"
 	}
 	hasPhase := false
 	for _, w := range strings.Fields(g) {
@@ -262,7 +283,7 @@ func NormalizeGoal(goal string) string {
 	if hasPhase {
 		return g
 	}
-	return "package " + g
+	return "install " + g
 }
 
 // ParseModules 从 pom.xml 内容解析 <modules> 段的模块名（保持顺序、去重、跳过注释）。

@@ -175,6 +175,65 @@ func TestSanitizeOutput(t *testing.T) {
 	}
 }
 
+func TestListAndCheckoutBranches(t *testing.T) {
+	_, work, src := setupGit(t)
+	runGit(t, work, "config", "user.email", "test@example.com")
+	runGit(t, work, "config", "user.name", "tester")
+	// 本地分支 dev
+	runGit(t, work, "branch", "dev")
+	// 远端独有分支 feature/x（本地尚未建立）
+	runGit(t, src, "checkout", "-b", "feature/x")
+	writeFile(t, filepath.Join(src, "a.txt"), "feature-x")
+	runGit(t, src, "commit", "-am", "feature x")
+	runGit(t, src, "push", "-u", "origin", "feature/x")
+	runGit(t, work, "fetch", "origin")
+
+	bl, err := ListBranches(context.Background(), work)
+	if err != nil {
+		t.Fatalf("ListBranches 失败: %v", err)
+	}
+	if bl.Current != "main" {
+		t.Fatalf("当前分支 = %q, want main", bl.Current)
+	}
+	if len(bl.Local) < 2 || bl.Local[0] != "main" || !strings.Contains(strings.Join(bl.Local, ","), "dev") {
+		t.Fatalf("本地分支异常: %+v", bl.Local)
+	}
+	joined := strings.Join(bl.Branches, ",")
+	if !strings.Contains(joined, "origin/feature/x") {
+		t.Fatalf("应展示远端独有分支: %v", bl.Branches)
+	}
+	if strings.Contains(joined, "origin/main") {
+		t.Fatalf("已有同名本地分支时不应重复远端项: %v", bl.Branches)
+	}
+
+	got, err := CheckoutBranch(context.Background(), work, "dev", 10*time.Second)
+	if err != nil || got != "dev" {
+		t.Fatalf("切到本地分支 dev 失败: got=%q err=%v", got, err)
+	}
+	if cur := runGit(t, work, "rev-parse", "--abbrev-ref", "HEAD"); cur != "dev" {
+		t.Fatalf("切换后当前分支 = %s, want dev", cur)
+	}
+
+	got, err = CheckoutBranch(context.Background(), work, "origin/feature/x", 10*time.Second)
+	if err != nil || got != "feature/x" {
+		t.Fatalf("切到远端分支失败: got=%q err=%v", got, err)
+	}
+	if cur := runGit(t, work, "rev-parse", "--abbrev-ref", "HEAD"); cur != "feature/x" {
+		t.Fatalf("切换后当前分支 = %s, want feature/x", cur)
+	}
+	data, _ := os.ReadFile(filepath.Join(work, "a.txt"))
+	if string(data) != "feature-x" {
+		t.Fatalf("切换后工作区内容 = %q, want feature-x", data)
+	}
+
+	if _, err := CheckoutBranch(context.Background(), work, "no-such-branch", 5*time.Second); err == nil || !strings.Contains(err.Error(), "不存在分支") {
+		t.Fatalf("不存在的分支应失败: %v", err)
+	}
+	if _, err := ListBranches(context.Background(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "不是 Git 仓库") {
+		t.Fatalf("非 Git 仓库应失败: %v", err)
+	}
+}
+
 func TestRepoLock(t *testing.T) {
 	dir := t.TempDir()
 	rel, ok := AcquireRepo(dir)

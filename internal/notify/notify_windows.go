@@ -42,8 +42,12 @@ func showMessageBox(ok bool, title, body string) {
 }
 
 // showToast 通过 PowerShell 调用 WinRT ToastNotificationManager 弹出系统通知中心横幅。
-// 成功返回 true；PowerShell 不可用、超时或被系统策略拒绝时返回 false（由调用方回退为 MessageBox）。
+// 发送前确保已注册带 AUMID 的开始菜单快捷方式；PowerShell 不可用、超时或被系统策略拒绝时返回 false
+// （由调用方回退为 MessageBox）。
 func showToast(ok bool, title, body string) bool {
+	if !ensureToastShortcut() {
+		return false
+	}
 	xml := toastXML(title, body)
 	b64 := base64.StdEncoding.EncodeToString([]byte(xml))
 	script := `$ErrorActionPreference='Stop';` +
@@ -52,7 +56,7 @@ func showToast(ok bool, title, body string) bool {
 		`$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;` +
 		`$xml.LoadXml([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('` + b64 + `')));` +
 		`$toast = New-Object Windows.UI.Notifications.ToastNotification $xml;` +
-		`[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Deploy Toolkit').Show($toast)`
+		`[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('` + toastAUMID + `').Show($toast)`
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -63,6 +67,7 @@ func showToast(ok bool, title, body string) bool {
 		slog.Warn("系统 Toast 发送失败，将回退为弹窗", "err", err, "output", strings.TrimSpace(string(out)))
 		return false
 	}
+	slog.Info("系统 Toast 已发送", "title", title, "ok", ok)
 	return true
 }
 

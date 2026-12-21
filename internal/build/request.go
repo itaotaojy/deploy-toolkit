@@ -38,6 +38,14 @@ func RequestFromConfig(cfg *model.DeployConfig, getSetting func(string) string, 
 			timeoutMins = n
 		}
 	}
+	opts := ParseOptionsJSON(cfg.BuildOptions)
+	// JDK 选择：本配置 build_options.jdk-home 优先，其次全局 java_home；
+	// 统一把 bin 目录 / java 可执行文件路径规范化为 JAVA_HOME 根目录。
+	javaHome := get("java_home", "")
+	if jh := OptString(opts, JDKOptionHome, ""); jh != "" {
+		javaHome = jh
+	}
+	javaHome = NormalizeJavaHome(javaHome)
 	req := &BuildRequest{
 		ProjectDir:     cfg.ProjectDir,
 		EntryFile:      cfg.PomPath,
@@ -46,12 +54,12 @@ func RequestFromConfig(cfg *model.DeployConfig, getSetting func(string) string, 
 		Threads:        cfg.BuildThreads,
 		Modules:        splitList(cfg.BuildModules),
 		ConfiguredTool: get(toolKey, ""),
-		JavaHome:       get("java_home", ""),
+		JavaHome:       javaHome,
 		HeapSize:       get("maven_heap", ""),
 		Offline:        cfg.BuildOffline,
 		BuildCache:     cfg.BuildCache,
 		StopDaemon:     get("maven_stop_daemon", "1") == "1",
-		Options:        ParseOptionsJSON(cfg.BuildOptions),
+		Options:        opts,
 		Timeout:        time.Duration(timeoutMins) * time.Minute,
 		GetSetting:     getSetting,
 		RunID:          runID,

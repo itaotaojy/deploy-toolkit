@@ -130,3 +130,20 @@ func TestMergeEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeGoalDefaultsToInstall(t *testing.T) {
+	// 留空或只写参数（无生命周期阶段）时补 install；已含阶段的 goal 原样保留。
+	cases := map[string]string{
+		"":                              "install",
+		"   ":                           "install",
+		"-DskipTests":                   "install -DskipTests",
+		"clean package":                 "clean package",
+		"clean install":                 "clean install",
+		"deploy -Dmaven.test.skip=true": "deploy -Dmaven.test.skip=true",
+	}
+	for in, want := range cases {
+		if got := NormalizeGoal(in); got != want {
+			t.Errorf("NormalizeGoal(%q)=%q, want %q", in, got, want)
+		}
+	}
+}

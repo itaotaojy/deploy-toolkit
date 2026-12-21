@@ -257,8 +257,10 @@ func TestLogInteractions(t *testing.T) {
 		t.Fatalf("click 日志: %v", err)
 	}
 	tt.Frame()
-	if tt.HasText("打开") {
-		t.Fatalf("日志选择面板不应再有「打开」按钮；文本: %v", tt.Texts())
+	for _, txt := range tt.Texts() {
+		if txt == "打开" {
+			t.Fatalf("日志选择面板不应再有「打开」按钮；文本: %v", tt.Texts())
+		}
 	}
 
 	// 展开日志选择面板，点击文件名整行即直接打开
@@ -473,7 +475,9 @@ func TestDetailEntryAndTargetDeletes(t *testing.T) {
 		Targets: []entryTargetForm{{HostID: "h1", RemoteDir: "/opt/a"}, {HostID: "h2", RemoteDir: "/opt/b"}},
 	}}
 
-	tt := ui.NewTester(app.view, 1360, 960)
+	// 详情构建区含按配置的 JDK / Language level 字段，使用更高视口避免目标条目按钮落在屏外；
+	// 真实界面为可滚动区域，本用例只验证条目/主机删除逻辑。
+	tt := ui.NewTester(app.view, 1360, 1280)
 	tt.SetDark(true)
 	tt.Frame()
 

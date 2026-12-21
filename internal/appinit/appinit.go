@@ -128,6 +128,13 @@ func Init(opts Options) (*Core, error) {
 		logging.CleanupOldLogs(logsDir, runsDir, retention)
 	}
 
+	// 上次进程退出时遗留的 running 记录已不可能再收到结束事件：启动时立即标记为失败，避免界面卡在“运行中”。
+	if n, rerr := db.RecoverInterruptedRuns("应用已重启，上次任务被中断"); rerr != nil {
+		slog.Warn("收口遗留运行记录失败", "err", rerr)
+	} else if n > 0 {
+		slog.Warn("已把遗留的运行中记录标记为失败", "count", n)
+	}
+
 	evt := make(chan events.UiEvent, 256)
 	if opts.ServiceMode {
 		// 无头模式没有 UI 消费者，必须由后台协程持续排空事件通道，否则流水线写事件会阻塞。

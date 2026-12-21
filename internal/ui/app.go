@@ -132,8 +132,11 @@ type App struct {
 	setGoPath          string // 工具链：Go 路径
 	setNodePath        string // 工具链：Node.js 路径
 	setPythonPath      string // 工具链：Python 路径
-	// toolProbe 最近一次「检测」的结果：kind -> 展示文本（受 a.mu 保护，不持久化）
+	// toolProbe 最近一次「检测」的结果：kind 或 jdk:<id> -> 展示文本（受 a.mu 保护，不持久化）
 	toolProbe map[string]string
+	// JDK 列表（设置 → 工具链）：命名 JDK 多行编辑态，保存到 settings.jdk_list。
+	setJDKs []jdkForm
+	jdkSeq  int // 行内稳定控件 ID 分配器（仅 UI 运行期）
 
 	// ---------- 托盘与退出（T-S-08，仅主线程读写；trayAvailable 供截图测试预置） ----------
 	setCloseAction string           // 关闭窗口行为：tray=最小化到托盘（默认） quit=退出应用
@@ -579,11 +582,16 @@ func (a *App) apply(evt events.UiEvent) {
 		if a.toolProbe == nil {
 			a.toolProbe = map[string]string{}
 		}
+		// JDK 列表多行检测带 Tag，结果按行归位；普通工具链行按 Kind 归位。
+		key := e.Kind
+		if e.Tag != "" {
+			key = e.Tag
+		}
 		if e.OK {
-			a.toolProbe[e.Kind] = "✓ " + e.Message
+			a.toolProbe[key] = "✓ " + e.Message
 			a.setToastLocked("检测通过："+e.Message, true)
 		} else {
-			a.toolProbe[e.Kind] = "✗ " + e.Message
+			a.toolProbe[key] = "✗ " + e.Message
 			a.setToastLocked("检测失败："+e.Message, false)
 		}
 
@@ -931,6 +939,7 @@ func (a *App) loadSettingsForm() {
 	a.setGoPath = get("go_path", "")
 	a.setNodePath = get("node_path", "")
 	a.setPythonPath = get("python_path", "")
+	a.loadJDKList(get("jdk_list", ""))
 	a.setLogRetention = float64(a.settingInt("log_retention_days", 14))
 	a.setEnvPrefix = get("remote_env_prefix", "")
 	a.setLoginShell = get("remote_login_shell", "1") == "1"

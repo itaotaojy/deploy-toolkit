@@ -32,8 +32,12 @@ type updateState struct {
 // settingsTabLabels 设置页 4 个子页签（Iter 13 改版）。
 var settingsTabLabels = []string{"通用与构建", "通知", "集成与远程", "服务与维护"}
 
+// settingsWideMinWidth 宽屏阈值：窗口宽度达到该值时，设置卡片按两列自适应排布，
+// 避免宽屏下内容只占左侧固定宽度、右侧留下大片空白。
+const settingsWideMinWidth float32 = 1400
+
 // settingsPage 设置页：顶部子页签 + 按域渲染卡片（Iter 13 改版，避免单页纵向堆叠）。
-// 版式：最大 1080px 宽度的左对齐内容列；标题与页签固定，内容区独立滚动。
+// 版式：标题与页签固定并铺满可用宽度；内容区独立滚动，宽屏自动切换为双列卡片布局。
 func (a *App) settingsPage(c *ui.Context) {
 	t := c.Theme()
 	p := paletteFor(t.Dark)
@@ -41,44 +45,100 @@ func (a *App) settingsPage(c *ui.Context) {
 	if a.settingsTab < 0 || a.settingsTab >= len(settingsTabLabels) {
 		a.settingsTab = 0
 	}
+	winW, _ := c.Size()
+	wide := winW >= settingsWideMinWidth
 
 	ui.Column(c.Key("settings-page")).Grow(1).FillWidth().Children(func() {
-		// 固定头部：页面标题 + 子页签栏
-		head := ui.Column(c.Key("settings-head")).MaxWidth(1080).FillWidth().Gap(12)
+		// 固定头部：页面标题 + 子页签栏（与内容区同宽）
+		head := ui.Column(c.Key("settings-head")).FillWidth().Gap(12)
 		head.Children(func() {
 			pageTitle(c, p, "set-title", "设置", "按功能域分为四组：通用与构建、通知、集成与远程、服务与维护")
 			a.settingsTabs(c, p)
 		})
 
 		ui.Scroll(c.Key("settings-scroll")).Grow(1).FillWidth().Children(func() {
-			wrap := ui.Column(c.Key("settings-content-wrap")).Gap(16).MaxWidth(1080).FillWidth().Padding(16, 0)
+			wrap := ui.Column(c.Key("settings-content-wrap")).Gap(16).FillWidth().Padding(16, 0)
 			wrap.Children(func() {
 				switch a.settingsTab {
 				case 1:
 					// ========== 通知 ==========
-					a.notifyCard(c, p)
-					a.notifyChannelsCard(c, p)
-					a.notifyPolicyCard(c, p)
-					a.notifyLogsCard(c, p)
+					if wide {
+						a.settingsTwoCol(c, "set-cols-notify",
+							func() {
+								a.notifyCard(c, p)
+								a.notifyChannelsCard(c, p)
+							},
+							func() {
+								a.notifyPolicyCard(c, p)
+								a.notifyLogsCard(c, p)
+							})
+					} else {
+						a.notifyCard(c, p)
+						a.notifyChannelsCard(c, p)
+						a.notifyPolicyCard(c, p)
+						a.notifyLogsCard(c, p)
+					}
 				case 2:
 					// ========== 集成与远程 ==========
-					a.inboundCard(c, p)
-					a.remoteBotCard(c, p)
-					a.remoteLogsCard(c, p)
+					if wide {
+						a.settingsTwoCol(c, "set-cols-integrations",
+							func() {
+								a.inboundCard(c, p)
+							},
+							func() {
+								a.remoteBotCard(c, p)
+								a.remoteLogsCard(c, p)
+							})
+					} else {
+						a.inboundCard(c, p)
+						a.remoteBotCard(c, p)
+						a.remoteLogsCard(c, p)
+					}
 				case 3:
 					// ========== 服务与维护 ==========
-					a.serviceCard(c, p)
-					a.closeBehaviorCard(c, p)
-					a.updateCard(c, p)
-					a.appLogCard(c, p)
+					if wide {
+						a.settingsTwoCol(c, "set-cols-service",
+							func() {
+								a.serviceCard(c, p)
+								a.closeBehaviorCard(c, p)
+							},
+							func() {
+								a.updateCard(c, p)
+								a.appLogCard(c, p)
+							})
+					} else {
+						a.serviceCard(c, p)
+						a.closeBehaviorCard(c, p)
+						a.updateCard(c, p)
+						a.appLogCard(c, p)
+					}
 				default:
 					// ========== 通用与构建 ==========
-					a.appearanceCard(c, p)
-					a.settingsBaseForm(c, p)
-					a.toolchainCard(c, p)
+					if wide {
+						a.settingsTwoCol(c, "set-cols-general",
+							func() {
+								a.appearanceCard(c, p)
+								a.settingsBaseForm(c, p)
+							},
+							func() {
+								a.toolchainCard(c, p)
+							})
+					} else {
+						a.appearanceCard(c, p)
+						a.settingsBaseForm(c, p)
+						a.toolchainCard(c, p)
+					}
 				}
 			})
 		})
+	})
+}
+
+// settingsTwoCol 设置页宽屏双列容器：左右两列等宽并排，卡片从各自列顶部向下堆叠。
+func (a *App) settingsTwoCol(c *ui.Context, key string, left, right func()) {
+	ui.Row(c.Key(key)).FillWidth().AlignItems(ui.Start).Gap(16).Children(func() {
+		ui.Column(c.Key(key + "-left")).Grow(1).MinWidth(0).Gap(16).Children(left)
+		ui.Column(c.Key(key + "-right")).Grow(1).MinWidth(0).Gap(16).Children(right)
 	})
 }
 
@@ -118,7 +178,7 @@ func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
 		sectionTitle(c, p, "set-sec-base", "基础设置", "远程执行与日志策略", iconSliders)
 
 		// 第一行：执行超时 / 运行日志保留天数
-		ui.Row(c.Key("set-row1")).Gap(16).Children(func() {
+		ui.Row(c.Key("set-row1")).FillWidth().Gap(16).Children(func() {
 			formCol(c, p, "set-f-timeout", "执行超时（秒）", "单次部署命令的最长等待时间，范围 1–3600", func() ui.Element {
 				return ui.NumberInput(c.Key("num-timeout"), &a.setExecTimeout, 1, 3600, 10).Width(180).Padding(7, 10).Radius(8)
 			})
@@ -128,11 +188,10 @@ func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
 		})
 
 		// 第二行：远程环境前缀
-		ui.Row(c.Key("set-row3")).Children(func() {
-			col := formCol(c, p, "set-f-prefix", "远程环境前缀", "远程命令执行前会自动拼接在命令前，用于导出环境变量", func() ui.Element {
+		ui.Row(c.Key("set-row3")).FillWidth().Children(func() {
+			formCol(c, p, "set-f-prefix", "远程环境前缀", "远程命令执行前会自动拼接在命令前，用于导出环境变量", func() ui.Element {
 				return ui.TextInput(c.Key("in-prefix"), &a.setEnvPrefix).Placeholder("例如 export PATH=/usr/local/bin:$PATH").FillWidth().Padding(7, 10).Radius(8)
 			})
-			col.Width(720).Grow(0)
 		})
 
 		ui.Box(c.Key("set-div1")).FillWidth().Height(1).Background(p.Border)
@@ -483,6 +542,7 @@ func (a *App) saveSettings() {
 	set("go_path", goPath)
 	set("node_path", nodePath)
 	set("python_path", pythonPath)
+	set("jdk_list", a.jdkListJSON())
 
 	a.be.Deps.Insecure.Store(insecure)
 	a.post(func() { a.toast("设置已保存", true) })

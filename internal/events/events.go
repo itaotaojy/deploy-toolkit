@@ -144,8 +144,11 @@ type DownloadUpdateCmd struct {
 
 // ProbeToolchainCmd 设置页「工具链 → 检测」：探测指定工具链并回传版本。
 type ProbeToolchainCmd struct {
-	Kind string // gradle | go | node | python | maven
+	Kind string // gradle | go | node | python | maven | java
 	Path string // 当前输入框中的路径（可空=自动探测）
+	// Tag 可选的结果分组标识（如 JDK 列表多行时的 "jdk:<id>"）；原样随结果回传，
+	// 为空时 UI 按 Kind 存储结果。
+	Tag string
 }
 
 func (*ProbeToolchainCmd) commandKind() string { return "ProbeToolchain" }
@@ -195,6 +198,7 @@ func (ServiceActionResult) eventKind() string { return "ServiceActionResult" }
 // ToolchainProbeResult 工具链检测结果（仅展示，不持久化）。
 type ToolchainProbeResult struct {
 	Kind    string
+	Tag     string // 对应 ProbeToolchainCmd.Tag（JDK 列表多行检测）；为空按 Kind 归位
 	OK      bool
 	Message string
 }

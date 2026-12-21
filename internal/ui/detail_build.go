@@ -4,6 +4,7 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -32,6 +33,11 @@ func (a *App) resetBuildOptsForType(id string) {
 	a.detail.buildOptsType = plugin.ID()
 	a.detail.artifactHint = plugin.ArtifactHint()
 	a.detail.detectNote = ""
+	// 切到非 Java 系时清空 JDK/language 选择；Maven ↔ Gradle 互切时保留。
+	if id != "maven" && id != "gradle" {
+		a.detail.javaJDK = ""
+		a.detail.javaLang = ""
+	}
 }
 
 // detectProject 执行项目识别：单候选直接应用建议；多候选展示下拉由用户选择后应用。
@@ -157,7 +163,7 @@ func (a *App) detailBuildSection(c *ui.Context, t *ui.Theme, p appPalette) {
 	// ---- Maven：保留旧表单 ----
 	if len(schema) == 0 {
 		a.detailField(c, t, "构建 goal", func() ui.Element {
-			return ui.TextInput(c.Key("dc-goal"), &f.BuildGoal).Placeholder("例如 clean package").FillWidth()
+			return ui.TextInput(c.Key("dc-goal"), &f.BuildGoal).Placeholder("例如 clean install").FillWidth()
 		})
 		a.detailField(c, t, "构建选项", func() ui.Element {
 			return ui.Column(c.Key("dc-buildopts-col")).Gap(6).Children(func() {
@@ -175,6 +181,7 @@ func (a *App) detailBuildSection(c *ui.Context, t *ui.Theme, p appPalette) {
 			ui.Text(c.Key("dc-threads-hint"), "0 表示跟随构建工具默认").FontSize(11.5).TextColor(p.TextMuted)
 			return ui.NumberInput(c.Key("dc-threads"), &f.BuildThreads, 0, 64, 1).Width(140)
 		})
+		a.javaBuildSection(c, t, p)
 		return
 	}
 
@@ -194,6 +201,145 @@ func (a *App) detailBuildSection(c *ui.Context, t *ui.Theme, p appPalette) {
 				ui.Box(c.Key(rowKey + "-sp")).Grow(1)
 			}
 		})
+	}
+	// Gradle 与 Maven 一样提供按配置的 JDK / Language level；其他技术栈内部直接跳过。
+	a.javaBuildSection(c, t, p)
+}
+
+// javaSelectOption 下拉的展示文案与实际存储值。
+type javaSelectOption struct {
+	label string
+	value string
+}
+
+// javaLangLabel Language level 下拉文案（贴近 IDEA Project Structure 的展示）。
+func javaLangLabel(v string) string {
+	switch v {
+	case "8":
+		return "8 - Lambdas、类型注解等（Java 8）"
+	case "11":
+		return "11 - var、HTTP Client（Java 11 LTS）"
+	case "17":
+		return "17 - sealed、模式匹配（Java 17 LTS）"
+	case "21":
+		return "21 - 虚拟线程、模式匹配（Java 21 LTS）"
+	case "25":
+		return "25（Java 25 LTS）"
+	default:
+		return "Java " + v
+	}
+}
+
+// jdkGlobalLabel 「跟随全局」选项文案，附带当前全局 JAVA_HOME 便于确认。
+func jdkGlobalLabel(globalHome string) string {
+	globalHome = strings.TrimSpace(globalHome)
+	if globalHome == "" {
+		return "跟随全局 JAVA_HOME（当前取系统环境变量）"
+	}
+	return "跟随全局 JAVA_HOME（" + globalHome + "）"
+}
+
+// javaBuildSection 渲染 Maven/Gradle 专有的 JDK 与 Language level 配置区。
+// 选项保存在 build_options 的 jdk-home / language-level 键，由构建插件在执行时消费。
+func (a *App) javaBuildSection(c *ui.Context, t *ui.Theme, p appPalette) {
+	bt := strings.TrimSpace(a.detail.form.BuildType)
+	if bt != "maven" && bt != "gradle" {
+		return
+	}
+
+	// ---- JDK 下拉：全局默认 + 设置页 JDK 列表 + 已失效的历史值兜底 ----
+	currentHome := strings.TrimSpace(a.detail.javaJDK)
+	globalHome := strings.TrimSpace(a.setJavaHome)
+	jdkOpts := []javaSelectOption{{label: jdkGlobalLabel(globalHome), value: ""}}
+	known := map[string]bool{}
+	for _, j := range a.setJDKs {
+		h := strings.TrimSpace(j.Home)
+		if h == "" {
+			continue
+		}
+		name := strings.TrimSpace(j.Name)
+		if name == "" {
+			name = filepath.Base(strings.TrimRight(h, `\/`))
+		}
+		jdkOpts = append(jdkOpts, javaSelectOption{label: name + "（" + h + "）", value: h})
+		known[strings.ToLower(h)] = true
+	}
+	if currentHome != "" &&
+		!known[strings.ToLower(currentHome)] &&
+		!strings.EqualFold(currentHome, globalHome) {
+		jdkOpts = append(jdkOpts, javaSelectOption{label: currentHome + "（JDK 列表中已移除）", value: currentHome})
+	}
+
+	jdkLabels := make([]string, len(jdkOpts))
+	curJDKLabel := ""
+	for i, o := range jdkOpts {
+		jdkLabels[i] = o.label
+		if strings.EqualFold(o.value, currentHome) {
+			curJDKLabel = o.label
+		}
+	}
+	if curJDKLabel == "" {
+		curJDKLabel = jdkLabels[0]
+	}
+
+	a.detailField(c, t, "JDK", func() ui.Element {
+		col := ui.Column(c.Key("dc-jdk-col")).Gap(4).FillWidth()
+		col.Children(func() {
+			ui.Select(c.Key("dc-jdk-select"), &curJDKLabel, jdkLabels).FillWidth()
+			ui.Text(c.Key("dc-jdk-hint"), "仅对当前部署配置生效，覆盖设置页全局 JAVA_HOME；选择「跟随全局」则使用工具链中的默认 JDK。").
+				FontSize(11.5).TextColor(p.TextMuted)
+		})
+		return col
+	})
+	for _, o := range jdkOpts {
+		if o.label == curJDKLabel {
+			if o.value != currentHome {
+				a.detail.javaJDK = o.value
+				a.invalidate()
+			}
+			break
+		}
+	}
+
+	// ---- Language level 下拉 ----
+	currentLang := build.NormalizeLanguageLevel(a.detail.javaLang)
+	langOpts := []javaSelectOption{{label: "跟随构建文件（不覆盖）", value: ""}}
+	for _, v := range build.JavaLanguageLevels {
+		langOpts = append(langOpts, javaSelectOption{label: javaLangLabel(v), value: v})
+	}
+	langLabels := make([]string, len(langOpts))
+	curLangLabel := ""
+	for i, o := range langOpts {
+		langLabels[i] = o.label
+		if o.value == currentLang {
+			curLangLabel = o.label
+		}
+	}
+	if curLangLabel == "" {
+		curLangLabel = langLabels[0]
+	}
+
+	levelHint := "Maven 构建时追加 -Dmaven.compiler.source/target；若 pom 的 maven-compiler-plugin 已显式指定版本，则以 pom 配置为准。"
+	if bt == "gradle" {
+		levelHint = "Gradle 构建时通过临时 init 脚本覆盖 JavaCompile 的 source/target（不修改 build.gradle）；若脚本启用 options.release 或使用其他编译插件，可能不生效，以构建脚本为准。"
+	}
+
+	a.detailField(c, t, "Language level", func() ui.Element {
+		col := ui.Column(c.Key("dc-lang-col")).Gap(4).FillWidth()
+		col.Children(func() {
+			ui.Select(c.Key("dc-lang-select"), &curLangLabel, langLabels).FillWidth()
+			ui.Text(c.Key("dc-lang-hint"), levelHint).FontSize(11.5).TextColor(p.TextMuted).MaxLines(3)
+		})
+		return col
+	})
+	for _, o := range langOpts {
+		if o.label == curLangLabel {
+			if o.value != currentLang {
+				a.detail.javaLang = o.value
+				a.invalidate()
+			}
+			break
+		}
 	}
 }
 

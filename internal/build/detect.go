@@ -88,7 +88,8 @@ func detectInDir(dir, rel string) []Detection {
 	if isFile(filepath.Join(dir, "pom.xml")) {
 		out = append(out, Detection{
 			Type: "maven", Label: "Maven", Marker: "pom.xml", Dir: rel,
-			Goal: "clean package", Artifact: "target/*.jar", Suggestions: map[string]any{},
+			// clean install：install 已包含 package，并把模块装入本地仓库，适配多模块依赖。
+			Goal: "clean install", Artifact: "target/*.jar", Suggestions: map[string]any{},
 		})
 	}
 	// Gradle

@@ -28,16 +28,20 @@ type botRuntime struct {
 }
 
 type pendingRun struct {
-	botID string
-	logID string
-	msg   IncomingMessage
+	botID  string
+	logID  string
+	msg    IncomingMessage
+	action string // 客户端操作名（deploy / restart / upload / build），用于结果卡片标题
 }
 
-// Manager 管理所有远程打包机器人：连接生命周期、指令解析校验、触发流水线与结果回复。
+// Manager 管理所有远程机器人：连接生命周期、指令解析校验、触发流水线与结果回复。
+// 远程指令名称与客户端「执行」区操作一致：部署 / 重启 / 上传 / 打包 / 停止。
 type Manager struct {
-	Store   *store.Store
-	Trigger func(configID, branch, trigger string) (runID string, err error)
-	// StopRun 中止指定运行并返回是否仍在运行；未注入时「取消」指令不可用。
+	Store *store.Store
+	// Trigger 触发一次客户端操作：action 为 deploy / restart / upload / build，
+	// branch 仅 deploy / build 有效，trigger 为运行记录的触发来源（如 feishu_bot）。
+	Trigger func(action, configID, branch, trigger string) (runID string, err error)
+	// StopRun 立即停止指定运行并返回是否成功（同客户端「停止」按钮）；未注入时「停止」指令不可用。
 	StopRun func(runID string) bool
 	Emit    func(events.UiEvent)
 
@@ -57,8 +61,8 @@ type Manager struct {
 	rateBot  map[string][]time.Time
 }
 
-// NewManager 创建远程机器人管理器。
-func NewManager(s *store.Store, trigger func(configID, branch, trigger string) (string, error)) *Manager {
+// NewManager 创建远程机器人管理器。trigger 需接收 (action, configID, branch, trigger)。
+func NewManager(s *store.Store, trigger func(action, configID, branch, trigger string) (string, error)) *Manager {
 	return &Manager{
 		Store:      s,
 		Trigger:    trigger,
@@ -138,9 +142,10 @@ func (m *Manager) recoverPendingLogs() []recoveryNotice {
 	var notices []recoveryNotice
 	for i := range logs {
 		l := logs[i]
+		verb := commandVerb(l.Command)
 		status := "interrupted"
 		errMsg := ""
-		reply := ReplyMessage{Title: "⚠️ 打包任务已中断", Text: "应用重启导致上次打包任务状态丢失，请重新发送「打包 配置名」。", Tone: "error"}
+		reply := ReplyMessage{Title: fmt.Sprintf("⚠️ %s任务已中断", verb), Text: fmt.Sprintf("应用重启导致上次%s任务状态丢失，请重新发送指令。", verb), Tone: "error"}
 		if strings.TrimSpace(l.RunID) != "" {
 			if run, rerr := m.Store.GetRun(l.RunID); rerr == nil && run != nil {
 				cfg := m.configByID(l.ConfigID)
@@ -161,7 +166,7 @@ func (m *Manager) recoverPendingLogs() []recoveryNotice {
 					// 进程刚启动，不可能还有存活的构建任务：结束该运行并标记中断。
 					_ = m.Store.FinishRun(run.ID, false, "应用重启，任务已中断")
 					errMsg = "应用重启，任务已中断"
-					reply = ReplyMessage{Title: fmt.Sprintf("⚠️ 打包已中断：%s", display), Text: fmt.Sprintf("⚠️ 打包已中断：%s\n应用重启，运行 ID：%s 的任务已中断，请重新发送「打包 配置名」。", display, run.ID), Tone: "error"}
+					reply = ReplyMessage{Title: fmt.Sprintf("⚠️ %s已中断：%s", verb, display), Text: fmt.Sprintf("⚠️ %s已中断：%s\n应用重启，运行 ID：%s 的任务已中断，请重新发送「%s 配置名」。", verb, display, run.ID, verb), Tone: "error"}
 				default:
 					ok := run.Status == "success"
 					status = "completed_fail"
@@ -172,13 +177,13 @@ func (m *Manager) recoverPendingLogs() []recoveryNotice {
 						status = "cancelled"
 					}
 					duration := formatDuration(run.StartedAt, run.FinishedAt, m.now())
-					title := fmt.Sprintf("❌ 打包失败：%s", display)
+					title := fmt.Sprintf("❌ %s失败：%s", verb, display)
 					tone := "error"
 					if status == "completed_ok" {
-						title = fmt.Sprintf("✅ 打包成功：%s", display)
+						title = fmt.Sprintf("✅ %s成功：%s", verb, display)
 						tone = "success"
 					} else if status == "cancelled" {
-						title = fmt.Sprintf("⏹ 已取消：%s", display)
+						title = fmt.Sprintf("⏹ 已停止：%s", display)
 					}
 					body := title + "\n" + resultDetail(run.Branch, run.CommitSHA, run.ID, duration, run.Summary)
 					reply = ReplyMessage{Title: title, Text: body, Tone: tone}
@@ -188,7 +193,7 @@ func (m *Manager) recoverPendingLogs() []recoveryNotice {
 				}
 			} else {
 				errMsg = "关联的运行记录不存在"
-				reply = ReplyMessage{Title: "⚠️ 打包任务已中断", Text: fmt.Sprintf("找不到运行 ID：%s 的记录（应用可能已重启），请重新发送「打包 配置名」。", l.RunID), Tone: "error"}
+				reply = ReplyMessage{Title: fmt.Sprintf("⚠️ %s任务已中断", verb), Text: fmt.Sprintf("找不到运行 ID：%s 的记录（应用可能已重启），请重新发送指令。", l.RunID), Tone: "error"}
 			}
 		} else {
 			errMsg = "未关联运行记录"
@@ -535,30 +540,33 @@ func (m *Manager) handleMessage(ctx context.Context, rt *botRuntime, msg Incomin
 	case "status":
 		reply := m.statusReply(ctx, rt, msg, cmd)
 		m.sendReply(ctx, rt, msg, reply)
-	case "build":
-		m.handleBuild(ctx, rt, msg, raw, cmd)
-	case "rebuild":
-		m.handleBuild(ctx, rt, msg, raw, cmd)
-	case "cancel":
-		m.handleCancel(ctx, rt, msg, raw, cmd)
+	case "build", "deploy", "restart", "upload":
+		m.handleRun(ctx, rt, msg, raw, cmd)
+	case "stop":
+		m.handleStop(ctx, rt, msg, raw, cmd)
 	case "logs":
 		m.handleLogs(ctx, rt, msg, raw, cmd)
 	}
 }
 
+// helpReply 远程指令帮助。指令名称与客户端详情页「执行」区的操作名称完全一致。
 func helpReply() ReplyMessage {
 	text := strings.Join([]string{
-		"发送以下指令控制打包：",
-		"- `打包 <配置或别名> [分支]`：触发打包；分支可省略，或用 `分支=release/1.2` 指定",
-		"- `重新打包 <配置或别名> [分支]`：再次触发该配置打包",
-		"- `取消 <配置或别名>`：取消该配置正在运行的任务",
+		"指令名称与客户端「执行」区操作一致（发送时名称与配置名之间留一个空格）：",
+		"- `打包 <配置或别名> [分支]`：仅本地构建，不上传不重启，无需配置产物与目标主机；分支可省略，或用 `分支=release/1.2` 指定",
+		"- `部署 <配置或别名> [分支]`：完整部署（构建 → 上传 → 重启），需要配置产物与目标主机",
+		"- `上传 <配置或别名>`：仅上传已有产物，不构建、不重启，需要配置产物与目标主机",
+		"- `重启 <配置或别名>`：仅执行上传后命令，不构建、不上传，需要配置产物与目标主机",
+		"- `停止 <配置或别名>`：立即停止该配置正在运行的任务（旧写法「取消」仍可用）",
+		"",
+		"辅助指令：",
 		"- `日志 <配置或别名>`：查看该配置最近一次运行的日志尾部",
-		"- `列表`：查看可触发的配置与默认分支",
 		"- `状态 [配置或别名]`：查看最近一次或指定配置的运行状态",
+		"- `列表`：查看可触发的配置与默认分支",
 		"- `帮助`：查看本说明",
-		"示例：`打包 demo`、`打包 demo release/1.2`、`打包 demo 分支=feature/login`、`取消 demo`、`日志 demo`",
+		"示例：`打包 demo`、`部署 demo release/1.2`、`上传 demo`、`重启 demo`、`停止 demo`、`日志 demo`",
 	}, "\n")
-	return ReplyMessage{Title: "远程打包帮助", Text: text, Tone: "info"}
+	return ReplyMessage{Title: "远程指令帮助", Text: text, Tone: "info"}
 }
 
 func (m *Manager) authorizedConfigs(bot model.IMBot) ([]model.IMBotConfig, map[string]model.DeployConfig) {
@@ -615,7 +623,7 @@ func (m *Manager) listReply(bot model.IMBot) ReplyMessage {
 		}
 		lines = append(lines, line)
 	}
-	lines = append(lines, "发送：打包 <配置或别名> [分支]")
+	lines = append(lines, "发送：打包/部署/上传/重启/停止 <配置或别名>，详细用法发送「帮助」")
 	return ReplyMessage{Title: "可触发的配置", Text: strings.Join(lines, "\n"), Tone: "info"}
 }
 
@@ -798,9 +806,11 @@ func commandArgs(raw string) string {
 	return strings.TrimSpace(rest)
 }
 
-// handleBuild 处理「打包」与「重新打包」指令；返回是否已成功受理并触发流水线。
-func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) bool {
+// handleRun 处理「部署 / 重启 / 上传 / 打包」指令；返回是否已成功受理并触发对应操作。
+// 指令名与客户端操作名一致；打包/部署支持指定分支，重启/上传不支持分支。
+func (m *Manager) handleRun(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) bool {
 	bot := rt.bot
+	verb := commandVerb(cmd.Name)
 	if !m.checkAccess(ctx, rt, msg, cmd) {
 		return false
 	}
@@ -824,7 +834,7 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 			return false
 		}
 		if !cfg.GitAllowBranchOverride {
-			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」不允许通过指令指定分支，请直接发送「打包 配置名」使用默认分支。", cmd.ConfigArg))
+			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」不允许通过指令指定分支，请直接发送「%s 配置名」使用默认分支。", cmd.ConfigArg, verb))
 			return false
 		}
 		branch = cmd.Branch
@@ -855,9 +865,9 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, "机器人暂时不可用，请稍后重试或查看应用日志。")
 		return false
 	}
-	runID, err := m.Trigger(cfg.ID, branch, bot.Provider+"_bot")
+	runID, err := m.Trigger(cmd.Name, cfg.ID, branch, bot.Provider+"_bot")
 	if err != nil {
-		msgErr := "触发打包失败：" + err.Error()
+		msgErr := fmt.Sprintf("触发%s失败：%s", verb, err.Error())
 		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, msgErr)
 		return false
 	}
@@ -867,34 +877,37 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 	}
 	// 先登记 pending，防止极快完成的运行在记录补齐 run_id 前触发 OnRunFinished。
 	m.mu.Lock()
-	m.pending[runID] = pendingRun{botID: bot.ID, logID: l.ID, msg: msg}
+	m.pending[runID] = pendingRun{botID: bot.ID, logID: l.ID, msg: msg, action: cmd.Name}
 	m.mu.Unlock()
 	display := cmd.ConfigArg
 	if ac.Alias != "" {
 		display = ac.Alias
 	}
+	// 分支信息只对会做 Git 同步的打包 / 部署有意义。
 	branchLine := ""
-	if cmd.BranchSpecified {
-		branchLine = fmt.Sprintf("分支：%s（指令指定）", branch)
-	} else if cfg.GitEnabled {
-		def := cfg.GitBranch
-		if def == "" {
-			def = "main"
+	if cmd.Name == "build" || cmd.Name == "deploy" {
+		if cmd.BranchSpecified {
+			branchLine = fmt.Sprintf("分支：%s（指令指定）\n", branch)
+		} else if cfg.GitEnabled {
+			def := cfg.GitBranch
+			if def == "" {
+				def = "main"
+			}
+			branchLine = fmt.Sprintf("分支：%s（配置默认）\n", def)
+		} else {
+			branchLine = "Git 同步：未启用（使用本地工作区）\n"
 		}
-		branchLine = fmt.Sprintf("分支：%s（配置默认）", def)
-	} else {
-		branchLine = "Git 同步：未启用（使用本地工作区）"
 	}
-	ack := fmt.Sprintf("⏳ 已受理打包：%s（配置：%s）\n%s\n运行 ID：%s\n任务已开始，完成后会在本会话回复结果。", display, cfg.Name, branchLine, runID)
+	ack := fmt.Sprintf("⏳ 已受理%s：%s（配置：%s）\n%s运行 ID：%s\n任务已开始，完成后会在本会话回复结果。", verb, display, cfg.Name, branchLine, runID)
 	_ = m.Store.UpdateIMCommandLog(l.ID, "accepted", runID, "", ack, "")
-	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已受理打包", Text: ack, Tone: "info"})
+	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已受理" + verb, Text: ack, Tone: "info"})
 	m.emit(events.DeployStarted{RunID: runID, ConfigID: cfg.ID})
 	return true
 }
 
-// handleCancel 处理「取消 <配置或别名>」：中止该配置当前运行中的任务。
-// 不受用户频率限制（刚发起打包后可立即取消）。
-func (m *Manager) handleCancel(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+// handleStop 处理「停止 <配置或别名>」（旧写法「取消」兼容）：立即停止该配置当前运行中的任务。
+// 不受用户频率限制（刚发起任务后可立即停止）。
+func (m *Manager) handleStop(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
 	bot := rt.bot
 	if !m.checkAccess(ctx, rt, msg, cmd) {
 		return
@@ -918,16 +931,16 @@ func (m *Manager) handleCancel(ctx context.Context, rt *botRuntime, msg Incoming
 		return
 	}
 	if m.StopRun == nil || !m.StopRun(runningRun.ID) {
-		m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("运行已结束或暂时无法取消（运行 ID：%s）。", runningRun.ID))
+		m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("运行已结束或暂时无法停止（运行 ID：%s）。", runningRun.ID))
 		return
 	}
 	display := cmd.ConfigArg
 	if ac.Alias != "" {
 		display = ac.Alias
 	}
-	text := fmt.Sprintf("⏹ 已请求取消：%s（配置：%s）\n运行 ID：%s\n任务正在中止，完成后会在原打包会话回复结果。", display, cfg.Name, runningRun.ID)
+	text := fmt.Sprintf("⏹ 已停止：%s（配置：%s）\n运行 ID：%s\n任务已中止，结果会在原任务会话回复。", display, cfg.Name, runningRun.ID)
 	l := logBase(bot, msg)
-	l.Command = "cancel"
+	l.Command = "stop"
 	l.Args = commandArgs(raw)
 	l.ConfigID = cfg.ID
 	l.RunID = runningRun.ID
@@ -938,7 +951,7 @@ func (m *Manager) handleCancel(ctx context.Context, rt *botRuntime, msg Incoming
 	if err := m.Store.InsertIMCommandLog(l); err != nil {
 		slog.Warn("写入远程指令记录失败", "err", err)
 	}
-	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已请求取消", Text: text, Tone: "info"})
+	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已停止", Text: text, Tone: "info"})
 }
 
 // handleLogs 处理「日志 <配置或别名>」：返回该配置最近一次运行的日志尾部。
@@ -1041,14 +1054,15 @@ func (m *Manager) handleCardAction(botID string, req CardActionRequest) CardActi
 		}()
 		return CardActionResponse{Toast: "已发送最新运行日志", ToastType: "success"}
 	case "rebuild":
-		raw := "重新打包 " + cfg.Name
+		// 卡片快捷按钮「打包」：与文字指令「打包 <配置>」等价（操作名称与客户端一致）。
+		raw := "打包 " + cfg.Name
 		msg := IncomingMessage{Provider: bot.Provider, ChatID: req.ChatID, ChatType: chatType, SenderID: req.OpenID, SenderName: req.OpenID, MessageID: req.MessageID, EventID: req.MessageID, Text: raw, Addressed: true}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			m.handleBuild(ctx, rt, msg, raw, Command{Name: "rebuild", ConfigArg: cfg.Name})
+			m.handleRun(ctx, rt, msg, raw, Command{Name: "build", ConfigArg: cfg.Name})
 		}()
-		return CardActionResponse{Toast: "已提交重新打包，请查看会话回复", ToastType: "success"}
+		return CardActionResponse{Toast: "已提交打包，请查看会话回复", ToastType: "success"}
 	default:
 		return fail("暂不支持该操作")
 	}
@@ -1151,22 +1165,28 @@ func (m *Manager) OnRunFinished(runID string, ok bool, config *model.DeployConfi
 		display = alias
 	}
 	var reply ReplyMessage
+	action := pend.action
+	if action == "" {
+		action = "build" // 兼容旧版本登记的 pending
+	}
+	verb := commandVerb(action)
 	switch status {
 	case "completed_ok":
-		title := fmt.Sprintf("✅ 打包成功：%s（配置：%s）", display, configName)
+		title := fmt.Sprintf("✅ %s成功：%s（配置：%s）", verb, display, configName)
 		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "success"}
 	case "cancelled":
-		title := fmt.Sprintf("⏹ 已取消：%s（配置：%s）", display, configName)
+		title := fmt.Sprintf("⏹ 已停止：%s（配置：%s）", display, configName)
 		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "error"}
 	default:
-		title := fmt.Sprintf("❌ 打包失败：%s（配置：%s）", display, configName)
+		title := fmt.Sprintf("❌ %s失败：%s（配置：%s）", verb, display, configName)
 		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "error"}
 	}
 	// 结果卡片快捷按钮：飞书渲染为长连接回调按钮；钉钉忽略（不支持，见 ReplyAction 注释）。
+	// 按钮名称同样使用客户端操作名：「查看日志」对应详情页「查看日志」，「打包」对应详情页「打包」。
 	if config != nil && config.ID != "" {
 		reply.Actions = []ReplyAction{
 			{Key: "logs", Label: "查看日志", ConfigID: config.ID, RunID: runID},
-			{Key: "rebuild", Label: "重新打包", ConfigID: config.ID, RunID: runID},
+			{Key: "rebuild", Label: "打包", ConfigID: config.ID, RunID: runID},
 		}
 	}
 	errMsg := ""
@@ -1205,7 +1225,7 @@ func summarizeErr(ok bool, result string) string {
 
 func isCancelledResult(result string) bool {
 	r := strings.TrimSpace(result)
-	return strings.Contains(r, "已取消") || strings.Contains(r, "已中止") || strings.Contains(r, "被用户中止")
+	return strings.Contains(r, "已取消") || strings.Contains(r, "已中止") || strings.Contains(r, "被用户中止") || strings.Contains(r, "已停止")
 }
 
 func resultDetail(branch, commit, runID, duration, result string) string {

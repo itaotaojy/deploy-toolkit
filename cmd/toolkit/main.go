@@ -13,6 +13,7 @@ import (
 	"deploy-toolkit-go/internal/cli"
 	"deploy-toolkit-go/internal/instance"
 	"deploy-toolkit-go/internal/logging"
+	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/ui"
 )
 
@@ -37,6 +38,9 @@ func main() {
 	// 保证 panic 时日志仍在打开状态就被写入。
 	defer core.Shutdown(10 * time.Second)
 	defer logging.RecoverAndExit()
+
+	// 提前注册系统 Toast 所需的 AUMID 快捷方式，确保首次发送通知即可正常弹出。
+	notify.EnsureToastReady()
 
 	app := ui.NewApp(core.Backend, core.DB)
 	if err := app.Run(); err != nil {

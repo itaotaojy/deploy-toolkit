@@ -3,6 +3,7 @@ package build
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -90,6 +91,21 @@ func (p GradlePlugin) Run(req *BuildRequest) error {
 	if heap := OptString(opts, "heap", ""); heap != "" {
 		envs = appendGradleOptsHeap(envs, heap)
 	}
+	// Language level：生成临时 init 脚本并通过 -I 注入，覆盖 JavaCompile 的
+	// source/target（不改 build.gradle）。脚本在同步构建结束后删除。
+	if lv := OptString(opts, OptionLanguageLevel, ""); lv != "" {
+		if scriptPath, cleanup, err := writeGradleInitScript(lv); err != nil {
+			if req.OnLine != nil {
+				req.OnLine("[BUILD] [WARN] 生成 Gradle 编译版本覆盖脚本失败，将按构建脚本原版本执行：" + err.Error())
+			}
+		} else {
+			defer cleanup()
+			args = append(args, "-I", scriptPath)
+			if req.OnLine != nil {
+				req.OnLine(fmt.Sprintf("[BUILD] Java language level 覆盖为 %s（临时 init 脚本注入 JavaCompile source/target）", NormalizeLanguageLevel(lv)))
+			}
+		}
+	}
 	logCacheHint(req, p)
 	logCommand(req, gradle, args)
 
@@ -144,6 +160,29 @@ func gradleArgs(opts map[string]any) ([]string, error) {
 	}
 	args = append(args, OptList(opts, "args", nil)...)
 	return appendExtraArgs(args, opts), nil
+}
+
+// writeGradleInitScript 把 language level 覆盖脚本写入临时文件，返回路径与清理函数。
+func writeGradleInitScript(level string) (string, func(), error) {
+	content, ok := GradleInitScript(level)
+	if !ok {
+		return "", func() {}, fmt.Errorf("非法的 language level：%q", level)
+	}
+	f, err := os.CreateTemp("", "dtk-gradle-init-*.gradle")
+	if err != nil {
+		return "", func() {}, err
+	}
+	name := f.Name()
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", func() {}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", func() {}, err
+	}
+	return name, func() { _ = os.Remove(name) }, nil
 }
 
 // appendGradleOptsHeap 把 -Xmx<heap> 合并进 GRADLE_OPTS（已有 -Xmx 时不重复追加）。

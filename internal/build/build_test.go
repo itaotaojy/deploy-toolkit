@@ -458,6 +458,16 @@ func TestHelperProcess(t *testing.T) {
 	case "fail":
 		fmt.Fprintln(os.Stderr, "ERROR something broke")
 		os.Exit(3)
+	case "blank":
+		// 模拟 mvnd 回退内置 Maven 时高频刷空行的行为：真实内容之间夹杂大量空行/纯空白行
+		for i := 0; i < 50; i++ {
+			fmt.Println()
+			fmt.Println("   ")
+		}
+		fmt.Println("real-line-1")
+		fmt.Println()
+		fmt.Println("real-line-2")
+		os.Exit(0)
 	case "sleep":
 		time.Sleep(10 * time.Second)
 		os.Exit(0)
@@ -538,6 +548,15 @@ func TestRunToolBehavior(t *testing.T) {
 	err = helperTool(t, "sleep", ctx2)
 	if err == nil || !strings.Contains(err.Error(), "超时") {
 		t.Errorf("超时应返回超时错误: %v", err)
+	}
+
+	// 7) 空行/纯空白行必须被过滤，不能转发给界面与日志文件
+	lastOutput = nil
+	if err := helperTool(t, "blank", context.Background()); err != nil {
+		t.Fatalf("blank 模式失败: %v", err)
+	}
+	if len(lastOutput) != 2 || strings.TrimSpace(lastOutput[0]) != "real-line-1" || strings.TrimSpace(lastOutput[1]) != "real-line-2" {
+		t.Errorf("空行应被过滤，只保留两条真实内容，实际: %q", lastOutput)
 	}
 
 	// 6) 工作目录不存在

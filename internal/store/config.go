@@ -402,6 +402,22 @@ func (s *Store) FinishRun(id string, ok bool, summary string) error {
 	return nil
 }
 
+// RecoverInterruptedRuns 把数据库中遗留的 running 记录统一标记为失败（应用启动时调用）。
+// 进程退出/崩溃/被强杀后不可能还有存活的内存流水线，这些 running 记录只会让界面显示“运行中”
+// 并让按钮长期不可用，因此在启动时收口为失败并写明原因。
+func (s *Store) RecoverInterruptedRuns(summary string) (int64, error) {
+	res, err := s.db.Exec(
+		"UPDATE deploy_runs SET status='fail', finished_at=?, summary=? WHERE status='running'",
+		now(), summary,
+	)
+	if err != nil {
+		slog.Error("recover_interrupted_runs 失败", "err", err)
+		return 0, fmt.Errorf("收口遗留 running 记录失败: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // GetRun 按 ID 取一条运行记录；不存在时返回 (nil, nil)。
 func (s *Store) GetRun(id string) (*model.DeployRun, error) {
 	var r model.DeployRun

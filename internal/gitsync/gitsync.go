@@ -94,6 +94,23 @@ func AcquireRepo(dir string) (release func(), ok bool) {
 	}, true
 }
 
+// AcquireRepoWait 与 AcquireRepo 相同，但会短暂轮询等待锁释放（最多 timeout）。
+// 用于「用户刚点停止就立刻重新打包」的场景：上一次流水线的构建进程被杀、释放锁通常只需数百毫秒，
+// 短暂等待可以避免用户立刻再点「打包」时直接报“项目目录正在被另一任务使用”。
+func AcquireRepoWait(dir string, timeout time.Duration) (release func(), ok bool) {
+	if release, ok := AcquireRepo(dir); ok {
+		return release, true
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		if release, ok := AcquireRepo(dir); ok {
+			return release, true
+		}
+	}
+	return nil, false
+}
+
 func repoKey(dir string) string {
 	abs, err := filepath.Abs(dir)
 	if err != nil {

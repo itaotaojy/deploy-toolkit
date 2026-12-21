@@ -11,7 +11,7 @@ import (
 	"deploy-toolkit-go/internal/model"
 )
 
-func newP1TestManager(t *testing.T, trigger func(configID, branch, trigger string) (string, error)) (*Manager, *fakeProvider, *model.DeployConfig) {
+func newP1TestManager(t *testing.T, trigger func(action, configID, branch, trigger string) (string, error)) (*Manager, *fakeProvider, *model.DeployConfig) {
 	t.Helper()
 	s := newTestStore(t)
 	cfg := &model.DeployConfig{ID: "c1", Name: "demo", GitEnabled: true, GitBranch: "main", GitAllowBranchOverride: true}
@@ -47,11 +47,11 @@ func TestManagerCancelCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := &fakeProvider{replies: make(chan ReplyMessage, 10)}
-	m := NewManager(s, func(string, string, string) (string, error) { return "", nil })
+	m := NewManager(s, func(string, string, string, string) (string, error) { return "", nil })
 	var stoppedID string
 	m.StopRun = func(id string) bool {
 		stoppedID = id
-		_ = s.FinishRun(id, false, "已取消")
+		_ = s.FinishRun(id, false, "用户已停止")
 		return true
 	}
 	m.Emit = func(events.UiEvent) {}
@@ -59,30 +59,38 @@ func TestManagerCancelCommand(t *testing.T) {
 	m.Start()
 	defer m.Stop()
 
-	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: "m1", EventID: "e1", Text: "取消 demo打包", Addressed: true})
+	// 远程停止指令与客户端「停止」按钮同名
+	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: "m1", EventID: "e1", Text: "停止 demo打包", Addressed: true})
 	r := waitReply(t, fake.replies)
-	if !strings.Contains(r.Text, "已请求取消") || !strings.Contains(r.Text, runID) {
-		t.Errorf("cancel reply = %+v", r)
+	if r.Title != "已停止" || !strings.Contains(r.Text, "已停止") || !strings.Contains(r.Text, runID) {
+		t.Errorf("stop reply = %+v", r)
 	}
 	if stoppedID != runID {
 		t.Errorf("StopRun called with %q, want %q", stoppedID, runID)
 	}
 	logs, _ := s.ListIMCommandLogs("", 10)
-	if len(logs) != 1 || logs[0].Command != "cancel" || logs[0].Status != "completed_ok" || logs[0].RunID != runID {
-		t.Errorf("cancel logs = %+v", logs)
+	if len(logs) != 1 || logs[0].Command != "stop" || logs[0].Status != "completed_ok" || logs[0].RunID != runID {
+		t.Errorf("stop logs = %+v", logs)
 	}
 
 	// 无运行中任务 -> 拒绝
-	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: "m2", EventID: "e2", Text: "取消 demo打包", Addressed: true})
+	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: "m2", EventID: "e2", Text: "停止 demo打包", Addressed: true})
 	r = waitReply(t, fake.replies)
 	if !strings.Contains(r.Text, "没有运行中的任务") {
 		t.Errorf("no running reply = %+v", r)
 	}
 	// 未授权用户 -> 拒绝
-	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_x", MessageID: "m3", EventID: "e3", Text: "取消 demo打包", Addressed: true})
+	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_x", MessageID: "m3", EventID: "e3", Text: "停止 demo打包", Addressed: true})
 	r = waitReply(t, fake.replies)
 	if !strings.Contains(r.Text, "还没有权限") {
-		t.Errorf("unauthorized cancel = %+v", r)
+		t.Errorf("unauthorized stop = %+v", r)
+	}
+	// 旧写法「取消」兼容为停止
+	runID2, _ := s.CreateRunWithBranch("c1", "feishu_bot", "main")
+	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: "m4", EventID: "e4", Text: "取消 demo打包", Addressed: true})
+	r = waitReply(t, fake.replies)
+	if r.Title != "已停止" || !strings.Contains(r.Text, runID2) {
+		t.Errorf("legacy cancel reply = %+v", r)
 	}
 }
 
@@ -104,7 +112,7 @@ func TestManagerLogsCommand(t *testing.T) {
 	}
 	_ = s.SetRunLogPath(runID, logPath)
 	fake := &fakeProvider{replies: make(chan ReplyMessage, 10)}
-	m := NewManager(s, func(string, string, string) (string, error) { return "", nil })
+	m := NewManager(s, func(string, string, string, string) (string, error) { return "", nil })
 	m.Emit = func(events.UiEvent) {}
 	m.Factories = map[string]Factory{"feishu": func(model.IMBot, map[string]string, ProviderOptions) Provider { return fake }}
 	m.Start()
@@ -134,10 +142,10 @@ func TestManagerLogsCommand(t *testing.T) {
 }
 
 func TestManagerRebuildCommand(t *testing.T) {
-	var gotBranch, gotTrigger string
+	var gotAction, gotBranch, gotTrigger string
 	var m *Manager
-	m, fake, _ := newP1TestManager(t, func(configID, branch, trigger string) (string, error) {
-		gotBranch, gotTrigger = branch, trigger
+	m, fake, _ := newP1TestManager(t, func(action, configID, branch, trigger string) (string, error) {
+		gotAction, gotBranch, gotTrigger = action, branch, trigger
 		return m.Store.CreateRunWithBranch(configID, trigger, branch)
 	})
 	fake.onMsg(IncomingMessage{Provider: "feishu", ChatType: "p2p", ChatID: "oc", SenderID: "ou_1", MessageID: "m1", EventID: "e1", Text: "重新打包 demo打包 feature/x", Addressed: true})
@@ -145,11 +153,11 @@ func TestManagerRebuildCommand(t *testing.T) {
 	if !strings.Contains(ack.Text, "已受理打包") || !strings.Contains(ack.Text, "feature/x（指令指定）") {
 		t.Errorf("rebuild ack = %+v", ack)
 	}
-	if gotBranch != "feature/x" || gotTrigger != "feishu_bot" {
-		t.Errorf("trigger args branch=%q trigger=%q", gotBranch, gotTrigger)
+	if gotAction != "build" || gotBranch != "feature/x" || gotTrigger != "feishu_bot" {
+		t.Errorf("trigger args action=%q branch=%q trigger=%q", gotAction, gotBranch, gotTrigger)
 	}
 	logs, _ := m.Store.ListIMCommandLogs("", 10)
-	if len(logs) != 1 || logs[0].Command != "rebuild" || logs[0].Status != "accepted" || logs[0].Branch != "feature/x" {
+	if len(logs) != 1 || logs[0].Command != "build" || logs[0].Status != "accepted" || logs[0].Branch != "feature/x" {
 		t.Errorf("rebuild logs = %+v", logs)
 	}
 }

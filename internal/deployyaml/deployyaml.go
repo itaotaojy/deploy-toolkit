@@ -149,10 +149,10 @@ func (f *File) SkipBuild() bool {
 	return false
 }
 
-// Goal 缺省 clean package。
+// Goal 缺省 clean install（install 已包含 package，并安装到本地仓库，适配多模块工程）。
 func (f *File) Goal() string {
 	if strings.TrimSpace(f.Build.Goal) == "" {
-		return "clean package"
+		return "clean install"
 	}
 	return f.Build.Goal
 }

@@ -72,8 +72,9 @@ func New(deps *pipeline.Deps) *Backend {
 			}
 		},
 	})
-	b.RemoteBots = remotebot.NewManager(deps.Store, b.startRemoteBotDeploy)
-	b.RemoteBots.StopRun = deps.StopRun
+	b.RemoteBots = remotebot.NewManager(deps.Store, b.startRemoteBotAction)
+	// 远程「停止」与界面「停止」按钮共用同一套立即收尾逻辑。
+	b.RemoteBots.StopRun = b.stopRun
 	b.RemoteBots.Emit = func(e events.UiEvent) {
 		if deps.Evt != nil {
 			deps.Evt <- e
@@ -87,17 +88,45 @@ func New(deps *pipeline.Deps) *Backend {
 	return b
 }
 
-// startRemoteBotDeploy 由远程机器人指令触发：按配置全部条目发起部署（可带指令指定分支）。
-func (b *Backend) startRemoteBotDeploy(configID, branch, trigger string) (string, error) {
+// startRemoteBotAction 由远程机器人指令触发客户端同名操作：
+//   - build（打包）：只做本地构建（Git 同步 + 构建工具 + 插件步骤），不需要产物品目与目标主机；
+//   - deploy（部署）：构建并发布到配置的全部启用目标（需要产物品目与目标主机）；
+//   - upload（上传）：只上传已有产物到配置的全部启用目标（需要产物品目与目标主机）；
+//   - restart（重启）：只执行配置的上传后命令（需要产物品目与目标主机）。
+//
+// branch 非空表示指令指定了分支（仅 deploy / build 有效；机器人侧已校验配置允许指定分支）。
+func (b *Backend) startRemoteBotAction(action, configID, branch, trigger string) (string, error) {
 	config, err := b.configByID(configID)
 	if err != nil {
 		return "", err
 	}
-	entries, err := b.selectEntries(configID, nil, nil)
-	if err != nil {
-		return "", err
+	switch action {
+	case "build":
+		if strings.TrimSpace(config.ProjectDir) == "" {
+			return "", fmt.Errorf("配置「%s」未填写项目目录，无法打包", config.Name)
+		}
+		return b.startBuildOnly(config, buildOnlyOpts{branch: branch, trigger: trigger})
+	case "deploy":
+		entries, err := b.selectEntries(configID, nil, nil)
+		if err != nil {
+			return "", err
+		}
+		return pipeline.StartDeployWithOptions(b.Deps, config, entries, false, trigger, pipeline.RunOptions{Branch: branch})
+	case "upload":
+		entries, err := b.selectEntries(configID, nil, nil)
+		if err != nil {
+			return "", err
+		}
+		return pipeline.StartUpload(b.Deps, config, entries, trigger)
+	case "restart":
+		entries, err := b.selectEntries(configID, nil, nil)
+		if err != nil {
+			return "", err
+		}
+		return pipeline.StartRestart(b.Deps, config, entries, trigger)
+	default:
+		return "", fmt.Errorf("不支持的远程操作：%s", action)
 	}
-	return pipeline.StartDeployWithOptions(b.Deps, config, entries, false, trigger, pipeline.RunOptions{Branch: branch})
 }
 
 // reloadRemoteBots 同步机器人连接：BotID 为空重载全部；Reconnect 为真只重连指定机器人；
@@ -201,8 +230,7 @@ func (b *Backend) dispatch(cmd events.Command) {
 	case *events.UploadOnlyCmd:
 		go b.uploadOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs)
 	case *events.StopDeployCmd:
-		b.Deps.Stop(c.RunID)
-		b.Deps.Evt <- events.Toast{OK: true, Message: "已请求中止 run=" + c.RunID}
+		b.stopRun(c.RunID)
 	case *events.StartTailCmd:
 		go b.startTail(c.HostID, c.Path)
 	case *events.StopTailCmd:
@@ -223,7 +251,7 @@ func (b *Backend) dispatch(cmd events.Command) {
 	case *events.DownloadUpdateCmd:
 		go b.downloadUpdate(c.AssetURL, c.AssetName)
 	case *events.ProbeToolchainCmd:
-		go b.probeToolchain(c.Kind, c.Path)
+		go b.probeToolchain(c.Kind, c.Path, c.Tag)
 	case *events.ServiceStatusCmd:
 		go b.serviceStatus()
 	case *events.ServiceActionCmd:
@@ -274,6 +302,51 @@ func (b *Backend) testHostResult(hostID string) (string, error) {
 	}
 	slog.Info("测试连接成功", "host", host.Name, "msg", msg)
 	return msg, nil
+}
+
+// stopRun 处理用户点击「停止」：
+// 不等构建/部署 goroutine 慢慢收尾，而是立即取消上下文、把运行标记为失败并通知 UI。
+// 这样状态胶囊、首页卡片、以及「部署 / 重启 / 上传 / 打包」按钮会在点击后立刻恢复可用，
+// 用户可以马上重新打包；被中止的流水线 goroutine 稍后退出时不再重复落库/发事件（见 pipeline.ClaimFinish）。
+func (b *Backend) stopRun(runID string) bool {
+	if strings.TrimSpace(runID) == "" {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "当前没有正在运行的任务"}
+		return false
+	}
+	run, err := b.Deps.Store.GetRun(runID)
+	if err != nil || run == nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "任务不存在或已结束"}
+		return false
+	}
+	if run.Status != "running" {
+		b.Deps.Evt <- events.Toast{OK: true, Message: "任务已结束"}
+		return false
+	}
+	// 先取消构建/部署上下文（让构建进程尽快被杀掉），再抢占收尾权。
+	b.Deps.StopRun(runID)
+	if !b.Deps.ClaimFinish(runID) {
+		b.Deps.Evt <- events.Toast{OK: true, Message: "任务正在结束"}
+		return true
+	}
+	b.Deps.RemoveStop(runID)
+
+	// 往 run 日志文件追加一行停止说明（文件可能正被流水线持有，用追加模式打开写完即关）。
+	const stopLine = "[STOP] 用户点击停止，任务已中止"
+	if run.LogPath != "" {
+		if f, ferr := os.OpenFile(run.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
+			_, _ = fmt.Fprintf(f, "[%s] %s\n", fmtTime(), stopLine)
+			_ = f.Close()
+		}
+	}
+	if err := b.Deps.Store.FinishRun(runID, false, "用户已停止"); err != nil {
+		slog.Error("停止运行写库失败", "run", runID, "err", err)
+	}
+
+	// 推给 UI：一条停止日志 + 结束事件（清 activeRun / 刷新卡片与详情状态）+ 提示。
+	b.Deps.Evt <- events.DeployLog{RunID: runID, Line: stopLine, Level: events.LevelWarn}
+	b.Deps.Evt <- events.DeployFinished{RunID: runID, OK: false}
+	b.Deps.Evt <- events.Toast{OK: true, Message: "已停止运行"}
+	return true
 }
 
 // testHostForm 测试主机编辑表单里当前填写（可能尚未保存）的连接信息。
@@ -407,38 +480,66 @@ func (b *Backend) uploadOnly(configID string, entryIDs []string, targetHostIDs [
 	b.Deps.Evt <- events.Toast{OK: true, Message: "已发起上传 run=" + runID}
 }
 
-// buildOnly 仅打包：独立执行构建（不部署）。
+// buildOnlyOpts 仅打包运行的可选参数。
+type buildOnlyOpts struct {
+	forceClean    bool     // 强制 clean 全量重编译
+	branch        string   // 指定分支（空 = 使用配置默认分支）
+	trigger       string   // 触发来源：build（界面手动打包）/ feishu_bot / dingtalk_bot 等
+	targetHostIDs []string // 仅界面打包时用于日志描述；打包本身不需要目标主机
+	uiToasts      bool     // 是否向界面发送“构建已启动/成功/失败”Toast（界面手动打包为 true）
+}
+
+// buildOnly 仅打包：独立执行构建（不部署），由界面「打包」按钮触发。
 func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []string) {
 	config, err := b.configByID(configID)
 	if err != nil {
 		b.Deps.Evt <- events.Toast{OK: false, Message: "启动构建失败: " + err.Error()}
 		return
 	}
+	runID, err := b.startBuildOnly(config, buildOnlyOpts{forceClean: forceClean, trigger: "build", targetHostIDs: targetHostIDs, uiToasts: true})
+	if err != nil {
+		b.Deps.Evt <- events.Toast{OK: false, Message: "启动构建失败: " + err.Error()}
+		return
+	}
+	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
+	b.Deps.Evt <- events.Toast{OK: true, Message: "构建已启动 run=" + runID}
+}
+
+// startBuildOnly 仅打包的公共实现：只依赖配置本身（项目目录 / Git / 构建命令 / 插件步骤），
+// 不需要产物品目与目标主机。界面「打包」和远程机器人「打包」共用这一条路径。
+// 返回创建好的运行 ID；启动前的准备失败（建库、开日志文件）直接返回错误。
+func (b *Backend) startBuildOnly(config *model.DeployConfig, opts buildOnlyOpts) (string, error) {
 	plugin := build.ByID(config.BuildType)
 	modules := splitCSV(config.BuildModules)
 	buildDesc := fmt.Sprintf("type=%s dir=%s", plugin.ID(), config.ProjectDir)
 	if len(plugin.ConfigSchema()) == 0 {
-		buildDesc = "goal=" + plugin.ComposeGoal(config.BuildGoal, modules, forceClean)
+		buildDesc = "goal=" + plugin.ComposeGoal(config.BuildGoal, modules, opts.forceClean)
 	}
 
-	branch := ""
-	if config.GitEnabled {
+	// 分支：指令指定的优先；否则在启用 Git 同步时使用配置默认分支（缺省 main）；未启用 Git 则忽略分支。
+	branch := strings.TrimSpace(opts.branch)
+	if !config.GitEnabled {
+		branch = ""
+	} else if branch == "" {
 		branch = strings.TrimSpace(config.GitBranch)
 		if branch == "" {
 			branch = "main"
 		}
 	}
-	runID, err := b.Deps.Store.CreateRunWithBranch(config.ID, "build", branch)
+	trigger := strings.TrimSpace(opts.trigger)
+	if trigger == "" {
+		trigger = "build"
+	}
+	runID, err := b.Deps.Store.CreateRunWithBranch(config.ID, trigger, branch)
 	if err != nil {
-		b.Deps.Evt <- events.Toast{OK: false, Message: "启动构建失败: " + err.Error()}
-		return
+		return "", err
 	}
 	logPath := filepath.Join(b.Deps.RunsDir, runID+".log")
 	_ = b.Deps.Store.SetRunLogPath(runID, logPath)
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		b.Deps.Evt <- events.Toast{OK: false, Message: "打开构建日志失败: " + err.Error()}
-		return
+		_ = b.Deps.Store.FinishRun(runID, false, "打开构建日志失败")
+		return "", fmt.Errorf("打开构建日志失败: %w", err)
 	}
 	b.mu.Lock()
 	b.buildLog[runID] = f
@@ -453,13 +554,13 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 		defer b.closeBuildLog(runID)
 
 		label := ""
-		if forceClean {
+		if opts.forceClean {
 			label = "（强制 clean，全量重编译）"
 		}
-		targetDesc := "全部目标主机"
-		if len(targetHostIDs) > 0 {
+		targetDesc := ""
+		if len(opts.targetHostIDs) > 0 {
 			var names []string
-			for _, hid := range targetHostIDs {
+			for _, hid := range opts.targetHostIDs {
 				if h, e := b.Deps.Store.GetHost(hid); e == nil && h != nil {
 					if strings.TrimSpace(h.Name) != "" {
 						names = append(names, h.Name)
@@ -468,14 +569,17 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 					}
 				}
 			}
-			targetDesc = "目标主机: " + strings.Join(names, "、")
+			if len(names) > 0 {
+				targetDesc = "（目标主机: " + strings.Join(names, "、") + "）"
+			}
 		}
-		b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 打包模式%s（%s）%s（%s）", label, plugin.Label(), buildDesc, targetDesc), events.LevelInfo)
+		b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 打包模式%s（%s）%s%s", label, plugin.Label(), buildDesc, targetDesc), events.LevelInfo)
 
 		var runErr error
 		// 同一项目目录的 Git 同步/构建互斥（与标准部署流水线共用锁）。
+		// 停止后立刻重新打包时给 8s 宽限等待上一次流水线释放锁。
 		if dir := strings.TrimSpace(config.ProjectDir); dir != "" {
-			release, ok := gitsync.AcquireRepo(dir)
+			release, ok := gitsync.AcquireRepoWait(dir, 8*time.Second)
 			if !ok {
 				runErr = fmt.Errorf("项目目录正在被另一任务使用（%s）", dir)
 			} else {
@@ -513,7 +617,7 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 			req := build.RequestFromConfig(config, func(k string) string { return b.settingString(k) }, runID, func(line string) {
 				b.writeBuildLine(runID, f, line, events.FromLine(line))
 			}, ctx)
-			if forceClean {
+			if opts.forceClean {
 				req.ForceClean = true
 			}
 			runErr = plugin.Run(req)
@@ -527,34 +631,55 @@ func (b *Backend) buildOnly(configID string, forceClean bool, targetHostIDs []st
 				}
 			}
 		}
+		// 用户已点击「停止」时后台已提前收尾（落库 + DeployFinished）；这里只做资源清理，
+		// 同时通知远程机器人侧本次运行已中止，让它回复“已取消”。
+		if !b.Deps.ClaimFinish(runID) {
+			if strings.HasSuffix(opts.trigger, "_bot") && b.Deps.OnRunFinished != nil {
+				b.Deps.OnRunFinished(runID, false, config, "用户已中止")
+			}
+			return
+		}
+		defer b.Deps.ReleaseFinish(runID)
+
+		ok := runErr == nil
+		result := "构建成功"
 		if runErr != nil {
+			result = runErr.Error()
 			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+runErr.Error(), events.LevelError)
 			_ = b.Deps.Store.FinishRun(runID, false, "[]")
-			b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + runErr.Error()}
-			b.notifyBuildResult(config, runID, logPath, false, runErr.Error())
+			if opts.uiToasts {
+				b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + runErr.Error()}
+			}
+			b.notifyBuildResult(config, runID, logPath, trigger, false, runErr.Error())
 		} else {
 			_ = b.Deps.Store.FinishRun(runID, true, "[]")
-			b.Deps.Evt <- events.Toast{OK: true, Message: "构建成功"}
-			b.notifyBuildResult(config, runID, logPath, true, "构建成功")
+			if opts.uiToasts {
+				b.Deps.Evt <- events.Toast{OK: true, Message: "构建成功"}
+			}
+			b.notifyBuildResult(config, runID, logPath, trigger, true, "构建成功")
 		}
-		b.Deps.Evt <- events.DeployFinished{RunID: runID, OK: true}
+		// 远程机器人触发的运行（trigger 以 _bot 结尾）：回复来源会话并更新指令记录。
+		if strings.HasSuffix(opts.trigger, "_bot") && b.Deps.OnRunFinished != nil {
+			b.Deps.OnRunFinished(runID, ok, config, result)
+		}
+		b.Deps.Evt <- events.DeployFinished{RunID: runID, OK: ok}
 	}()
-	b.Deps.Evt <- events.DeployStarted{RunID: runID, ConfigID: configID}
-	b.Deps.Evt <- events.Toast{OK: true, Message: "构建已启动 run=" + runID}
+	return runID, nil
 }
 
 // probeToolchain 设置页「工具链 → 检测」：解析并执行 --version 后回传结果。
-func (b *Backend) probeToolchain(kind, path string) {
+// tag 用于 JDK 列表等同类工具多行检测时把结果归位到具体行（原样透传给 UI）。
+func (b *Backend) probeToolchain(kind, path, tag string) {
 	msg, err := build.ProbeToolchain(kind, path)
 	if err != nil {
-		b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, OK: false, Message: err.Error()}
+		b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, Tag: tag, OK: false, Message: err.Error()}
 		return
 	}
-	b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, OK: true, Message: msg}
+	b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, Tag: tag, OK: true, Message: msg}
 }
 
 // notifyBuildResult 仅打包结束后按通知规则分发（失败时附日志末尾）。
-func (b *Backend) notifyBuildResult(config *model.DeployConfig, runID, logPath string, ok bool, result string) {
+func (b *Backend) notifyBuildResult(config *model.DeployConfig, runID, logPath, trigger string, ok bool, result string) {
 	if b.Deps.Notify == nil {
 		return
 	}
@@ -564,7 +689,7 @@ func (b *Backend) notifyBuildResult(config *model.DeployConfig, runID, logPath s
 	}
 	ev := notify.Event{
 		Type: evType, ConfigID: config.ID, ConfigName: config.Name, Action: "打包",
-		RunID: runID, Trigger: "build", Result: result,
+		RunID: runID, Trigger: trigger, Result: result,
 	}
 	if ok {
 		ev.Status = "成功"
@@ -766,6 +891,10 @@ func (b *Backend) settingBool(key string, def bool) bool {
 
 // writeBuildLine 把仅打包日志同时推送到 UI 事件通道和日志文件。
 func (b *Backend) writeBuildLine(runID string, f *os.File, line string, level events.LogLevel) {
+	// 纯空白行直接丢弃，避免构建工具刷空行导致界面/日志文件暴涨。
+	if strings.TrimSpace(line) == "" {
+		return
+	}
 	b.Deps.Evt <- events.DeployLog{RunID: runID, Line: line, Level: level}
 	if f != nil {
 		fmt.Fprintf(f, "[%s] %s\n", fmtTime(), line)

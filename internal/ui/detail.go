@@ -97,6 +97,19 @@ type detailState struct {
 	detectPick    string            // 多候选时下拉选中的候选文案
 	detectNote    string            // 识别/应用建议后的附加提示
 	artifactHint  string            // 当前构建类型的默认产物 glob 提示
+	// Java 系（Maven/Gradle）公共构建选项，独立于插件 schema 表单，
+	// 持久化在 build_options 的 jdk-home / language-level 键中。
+	javaJDK  string // 本配置选择的 JDK 根目录（空=跟随全局 JAVA_HOME）
+	javaLang string // language level（空=不覆盖，跟随构建文件）
+
+	// ---------- Git 仓库分支（详情页顶部动作栏） ----------
+	gitDir          string   // 已读取分支的项目目录
+	gitRepo         bool     // 项目目录是否为 Git 仓库
+	gitBranch       string   // 当前实际检出的分支
+	gitBranches     []string // 下拉选项：本地分支 + 远端独有分支
+	gitBranchErr    string   // 读取分支失败原因（用于提示）
+	gitBranchBusy   bool     // 正在异步切换分支
+	gitBranchTarget string   // 正在切换的目标分支
 
 	// ---------- Git 拉取与分支（Iter 12）表单校验错误 ----------
 	gitErrRemote  string
@@ -175,6 +188,10 @@ func (a *App) initBuildOpts() {
 	a.detail.detectResults = nil
 	a.detail.detectPick = ""
 	a.detail.detectNote = ""
+	// Java 公共选项对所有类型都解析（仅 Maven/Gradle 显示），避免切换类型时丢失已存值。
+	opts := build.ParseOptionsJSON(a.detail.cfg.BuildOptions)
+	a.detail.javaJDK = build.OptString(opts, build.JDKOptionHome, "")
+	a.detail.javaLang = build.NormalizeLanguageLevel(build.OptString(opts, build.OptionLanguageLevel, ""))
 }
 
 // openDetail 进入某个部署配置的详情页，并同步加载关联数据与该配置最近一次运行的日志。
@@ -188,6 +205,7 @@ func (a *App) openDetail(cfg model.DeployConfig) {
 		newSchedEnabled: true,
 	}
 	a.initBuildOpts()
+	a.loadDetailGitBranch(cfg.ProjectDir)
 	// 从存储加载产物品目 / 日志源 / 当前配置的运行记录 / 定时任务
 	a.refreshDetailData()
 	a.loadEntryForms()
@@ -208,6 +226,101 @@ func (a *App) openNewConfig() {
 	}
 	a.openDetail(blank)
 	a.detail.tab = 1
+}
+
+// configSavedInSnapshot 判断配置是否已落库（列表快照中存在），用于禁用未保存配置的复制操作。
+func (a *App) configSavedInSnapshot(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, c := range a.configs {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// nextConfigCopyName 为克隆配置生成不重名的名称：优先「原名 - 副本」，
+// 冲突时递增为「原名 - 副本 2 / 3…」；连续克隆副本时先剥离已有副本后缀再编号。
+func (a *App) nextConfigCopyName(base string) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "未命名配置"
+	}
+	const copySuffix = " - 副本"
+	root := base
+	if idx := strings.LastIndex(root, copySuffix); idx > 0 {
+		suffix := strings.TrimSpace(root[idx+len(copySuffix):])
+		numeric := suffix != ""
+		for _, r := range suffix {
+			if r < '0' || r > '9' {
+				numeric = false
+				break
+			}
+		}
+		if suffix == "" || numeric {
+			root = strings.TrimSpace(root[:idx])
+		}
+	}
+	if root == "" {
+		root = base
+	}
+
+	a.mu.Lock()
+	existing := make(map[string]bool, len(a.configs))
+	for _, c := range a.configs {
+		existing[strings.TrimSpace(c.Name)] = true
+	}
+	a.mu.Unlock()
+
+	candidate := root + copySuffix
+	for n := 2; existing[candidate]; n++ {
+		candidate = fmt.Sprintf("%s%s %d", root, copySuffix, n)
+	}
+	return candidate
+}
+
+// detailOpenDirTarget 返回「打开目录」要打开的路径：配置详情页优先使用当前输入框内容，
+// 其它页签或输入框为空时回退到已保存配置的项目目录。
+func (a *App) detailOpenDirTarget() string {
+	if a.detail.tab == 1 {
+		if d := strings.TrimSpace(a.detail.form.ProjectDir); d != "" {
+			return d
+		}
+	}
+	return strings.TrimSpace(a.detail.cfg.ProjectDir)
+}
+
+// openDetailProjectDir 在系统文件管理器中打开项目目录，失败时给出提示。
+func (a *App) openDetailProjectDir(path string) {
+	if err := openDirectory(path); err != nil {
+		a.toast(err.Error(), false)
+	}
+}
+
+// cloneCurrentConfig 克隆当前已保存的部署配置（含产物/目标主机/日志源/通知规则），
+// 成功后切换到新副本的「配置详情」页签，便于继续修改。
+func (a *App) cloneCurrentConfig() {
+	if a.writeBlocked() {
+		return
+	}
+	cfg := a.detail.cfg
+	if !a.configSavedInSnapshot(cfg.ID) {
+		a.toast("请先保存当前配置，再复制配置", false)
+		return
+	}
+	name := a.nextConfigCopyName(cfg.Name)
+	cloned, err := a.store.CloneConfig(cfg.ID, uuid.NewString(), name)
+	if err != nil {
+		slog.Error("复制配置失败", "source", cfg.ID, "err", err)
+		a.toast("复制配置失败: "+err.Error(), false)
+		return
+	}
+	a.closeDetail()
+	a.reloadSnapshots()
+	a.openDetail(*cloned)
+	a.detail.tab = 1
+	a.toast("已复制为「"+cloned.Name+"」", true)
 }
 
 // commandPick 计算命令库下拉框初始选中项：当前命令已在库中则选中它，否则取第一条历史命令。
@@ -285,6 +398,8 @@ func (a *App) browseProjectDir(f *configForm) {
 		return
 	}
 	f.ProjectDir = paths[0]
+	// 项目目录变化后同步刷新顶部 Git 分支下拉
+	a.loadDetailGitBranch(f.ProjectDir)
 	// 选择目录后自动执行一次项目识别（US-B1）
 	a.detectProject()
 }
@@ -514,7 +629,7 @@ func (a *App) detailPage(c *ui.Context, t *ui.Theme) {
 
 // detailHeader 顶部信息卡：
 //
-//	第一行：← 返回 | 配置名 | 状态胶囊 | run xxxxxxxx ……… [部署过程 →]
+//	第一行：← 返回 | 配置名 | 状态胶囊 | run xxxxxxxx ……… [打开目录] [复制配置] [部署过程 →]
 //	分隔线
 //	操作栏：执行 | [部署] [重启] [上传] [打包] [停止] [跳过构建]
 func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
@@ -541,6 +656,22 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 				})
 			}
 			ui.Box(c.Key("dh-row1-spacer")).Grow(1)
+			openDirPath := a.detailOpenDirTarget()
+			openDirTip := "在资源管理器中打开项目目录"
+			if openDirPath == "" {
+				openDirTip = "项目目录为空，请先在配置详情中填写项目目录"
+			}
+			if appBtn(c, p, "dh-open-dir", "打开目录", btnOpts{kind: btnGhost, small: true, icon: iconExternal, disabled: openDirPath == "", tip: openDirTip}).Clicked() {
+				a.openDetailProjectDir(openDirPath)
+			}
+			canClone := a.configSavedInSnapshot(cfg.ID)
+			cloneTip := "复制当前配置及其产物、目标主机、日志源和通知规则"
+			if !canClone {
+				cloneTip = "请先保存配置后再复制"
+			}
+			if appBtn(c, p, "dh-clone", "复制配置", btnOpts{kind: btnGhost, small: true, icon: iconCopy, disabled: !canClone, tip: cloneTip}).Clicked() {
+				a.cloneCurrentConfig()
+			}
 			if appBtn(c, p, "dh-viewlog", "部署过程 →", btnOpts{kind: btnGhost, small: true, tip: "查看当前配置的部署过程日志（与当前 run 对应）"}).Clicked() {
 				a.viewDeployLog()
 			}
@@ -815,11 +946,21 @@ func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg mode
 
 		// 运行中才显示「停止」，避免误点
 		if running {
-			if appBtn(c, p, "detail-stop", "停止", btnOpts{kind: btnDanger, tip: "中止当前运行的部署任务"}).Clicked() {
-				a.send(&events.StopDeployCmd{RunID: a.detail.runID})
+			if appBtn(c, p, "detail-stop", "停止", btnOpts{kind: btnDanger, tip: "立即中止当前运行的任务"}).Clicked() {
+				// 优先停止该配置当前的 activeRun（防止详情页停留在历史 run 时点停止找不到目标任务）
+				runID := a.detail.runID
+				a.mu.Lock()
+				if rid := a.activeRun[cfg.ID]; rid != "" {
+					runID = rid
+				}
+				a.mu.Unlock()
+				a.send(&events.StopDeployCmd{RunID: runID})
 			}
 		}
 
+		// 右侧：当前项目目录 Git 分支 + 跳过构建开关
+		ui.Box(c.Key("dh-actions-spacer")).Grow(1)
+		a.detailBranchControl(c, p)
 		// 跳过构建开关
 		ui.Checkbox(c.Key("detail-skip"), &a.detail.skipBuild, "跳过构建").Tooltip("勾选后点「部署」将跳过本地构建阶段")
 	})
@@ -1149,17 +1290,23 @@ func (a *App) saveDetailConfig() {
 		}
 	}
 	updated := formToConfig(a.detail.cfg, f)
-	// 新构建插件：校验并序列化动态选项；Maven 保持旧列，清空 build_options
+	// 新构建插件：校验并序列化动态选项；Maven 旧表单无 schema，基础 JSON 为空。
+	baseOptsJSON := ""
 	if schema := build.ByID(updated.BuildType).ConfigSchema(); len(schema) > 0 {
 		optsJSON, oerr := build.JSONFromForm(schema, a.detail.buildOpts)
 		if oerr != nil {
 			a.toast("构建选项校验失败："+oerr.Error(), false)
 			return
 		}
-		updated.BuildOptions = optsJSON
-	} else {
-		updated.BuildOptions = ""
+		baseOptsJSON = optsJSON
 	}
+	// 合并 Maven/Gradle 专有的 per-config JDK / language level（空值不落库）。
+	finalOptsJSON, merr := build.MergeJavaOptions(baseOptsJSON, updated.BuildType, a.detail.javaJDK, a.detail.javaLang)
+	if merr != nil {
+		a.toast("构建选项序列化失败："+merr.Error(), false)
+		return
+	}
+	updated.BuildOptions = finalOptsJSON
 	// 插件步骤：校验已安装/启用/版本/参数 Schema，并规范化（回填默认参数与解析版本）
 	stepsJSON, perr := a.buildPluginSteps()
 	if perr != nil {
@@ -1191,6 +1338,7 @@ func (a *App) saveDetailConfig() {
 	a.initTargetSelection()
 	a.detail.form = configToForm(a.detail.cfg)
 	a.initBuildOpts()
+	a.loadDetailGitBranch(a.detail.cfg.ProjectDir)
 	a.toast("配置已保存", true)
 }
 
@@ -1224,6 +1372,9 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						ui.TextInput(c.Key("dc-dir"), &f.ProjectDir).Placeholder("本地项目根目录，例如 D:\\code\\my-app").Grow(1)
 						if appBtn(c, p, "dc-dir-browse", "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从文件夹选择项目目录（选择后自动识别技术栈）"}).Clicked() {
 							a.browseProjectDir(f)
+						}
+						if appBtn(c, p, "dc-dir-open", "打开", btnOpts{kind: btnSecondary, small: true, icon: iconExternal, disabled: strings.TrimSpace(f.ProjectDir) == "", tip: "在资源管理器中打开当前填写的项目目录"}).Clicked() {
+							a.openDetailProjectDir(f.ProjectDir)
 						}
 						if appBtn(c, p, "dc-dir-detect", "重新识别", btnOpts{kind: btnSecondary, small: true, tip: "扫描项目目录及最多 3 层子目录，识别 Gradle/Go/NPM/Python/Maven 并填入建议值"}).Clicked() {
 							a.detectProject()

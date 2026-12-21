@@ -17,12 +17,12 @@ func TestFeishuCardActionsAndNormalize(t *testing.T) {
 		Title: "打包成功", Text: "body", Tone: "success",
 		Actions: []ReplyAction{
 			{Key: "logs", Label: "查看日志", ConfigID: "c1", RunID: "r1"},
-			{Key: "rebuild", Label: "重新打包", ConfigID: "c1", RunID: "r1"},
+			{Key: "rebuild", Label: "打包", ConfigID: "c1", RunID: "r1"},
 		},
 	})
 	raw, _ := json.Marshal(card)
 	s := string(raw)
-	for _, want := range []string{`"tag":"action"`, `"tag":"button"`, `"查看日志"`, `"重新打包"`, `"dtk_action":"logs"`, `"dtk_action":"rebuild"`, `"config_id":"c1"`, `"run_id":"r1"`, `"update_multi":true`} {
+	for _, want := range []string{`"tag":"action"`, `"tag":"button"`, `"查看日志"`, `"打包"`, `"dtk_action":"logs"`, `"dtk_action":"rebuild"`, `"config_id":"c1"`, `"run_id":"r1"`, `"update_multi":true`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("card json missing %s: %s", want, s)
 		}
@@ -65,7 +65,7 @@ func TestManagerCardActions(t *testing.T) {
 	}
 	fake := &fakeProvider{replies: make(chan ReplyMessage, 20)}
 	triggers := 0
-	m := NewManager(s, func(configID, branch, trigger string) (string, error) {
+	m := NewManager(s, func(action, configID, branch, trigger string) (string, error) {
 		triggers++
 		return s.CreateRunWithBranch(configID, trigger, branch)
 	})
@@ -96,9 +96,9 @@ func TestManagerCardActions(t *testing.T) {
 	if !strings.HasPrefix(logReply.Title, "运行日志 · demo别名") || !strings.Contains(logReply.Text, "暂无运行记录") {
 		t.Errorf("logReply = %+v", logReply)
 	}
-	// 重新打包：按卡片上下文触发构建并回复受理卡片
+	// 卡片快捷按钮「打包」：按卡片上下文触发构建并回复受理卡片
 	resp = fake.actionHandler(CardActionRequest{Action: "rebuild", ConfigID: "c1", OpenID: "ou_1", ChatID: "oc_1", MessageID: "om_2"})
-	if resp.ToastType != "success" || !strings.Contains(resp.Toast, "重新打包") {
+	if resp.ToastType != "success" || !strings.Contains(resp.Toast, "打包") {
 		t.Errorf("rebuild resp = %+v", resp)
 	}
 	ack := waitReply(t, fake.replies)
@@ -159,7 +159,7 @@ func TestRecoverPendingLogsAfterRestart(t *testing.T) {
 		}
 	}
 	fake := &fakeProvider{replies: make(chan ReplyMessage, 10)}
-	m := NewManager(s, func(configID, branch, trigger string) (string, error) { return "", nil })
+	m := NewManager(s, func(action, configID, branch, trigger string) (string, error) { return "", nil })
 	m.Emit = func(events.UiEvent) {}
 	m.Factories = map[string]Factory{"feishu": func(model.IMBot, map[string]string, ProviderOptions) Provider { return fake }}
 	m.Start()
