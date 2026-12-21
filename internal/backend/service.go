@@ -52,9 +52,9 @@ func (b *Backend) serviceAction(c *events.ServiceActionCmd) {
 		res.Message = winservice.ErrUnsupported.Error()
 		return
 	}
-	exe := findDtkExe()
+	exe := findServiceExe()
 	if exe == "" {
-		res.Message = "未找到 dtk.exe，请确认它与主程序位于同一目录（或重新安装完整发布包）"
+		res.Message = "无法定位当前程序路径，请重新安装完整发布包后再试"
 		return
 	}
 	args := []string{"service", c.Action}
@@ -133,15 +133,19 @@ func serviceCodeHint(code uint32) string {
 	}
 }
 
-// findDtkExe 在与当前可执行文件相同的目录中查找 dtk.exe（GUI 提权安装/管理服务时使用）。
-func findDtkExe() string {
+// findServiceExe 返回提权执行 `service <action>` 的可执行文件。
+// GUI（cmd/toolkit）自身支持 service/run 子命令：通过 UAC 提权自身即可完成服务安装与管理，
+// 不依赖发布包中是否附带 dtk.exe；服务注册的命令行也使用当前程序，便于后续原地更新。
+func findServiceExe() string {
 	exe, err := os.Executable()
-	if err != nil {
+	if err != nil || exe == "" {
 		return ""
 	}
-	cand := filepath.Join(filepath.Dir(exe), "dtk.exe")
-	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-		return cand
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
+	if info, err := os.Stat(exe); err == nil && !info.IsDir() {
+		return exe
 	}
 	return ""
 }

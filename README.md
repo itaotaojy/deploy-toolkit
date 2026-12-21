@@ -122,7 +122,7 @@ go build -ldflags "-H windowsgui" -o build/deploy-toolkit-go.exe ./cmd/toolkit
 
 - 脚本会自动定位 Go 工具链（`D:\code_de\go` 或 `PATH` 中的 `go`），并补默认 `GOPATH` / `GOPROXY`。
 - 版本号取自 `mygo.json`，经 `-ldflags "-H windowsgui -X deploy-toolkit-go/internal/updater.Version=v<版本>"` 注入程序；`-H windowsgui` 用于关闭启动时的控制台窗口。
-  压缩包命名（`-windows-x64.zip`）与 `internal/updater` 的更新检查后缀一致，zip 根目录直接放 `deploy-toolkit-go.exe`。
+  压缩包命名（`-windows-x64.zip`）与 `internal/updater` 的更新检查后缀一致，zip 根目录直接放 `deploy-toolkit-go.exe`（GUI）与 `dtk.exe`（控制台 CLI，用于命令行与定时任务）。
 
 ## 数据目录与兼容
 

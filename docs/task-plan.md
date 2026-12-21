@@ -152,3 +152,5 @@
 - [x] **T-SET-03** 测试与文档：`remotebot_ui_test.go` 新增 `TestSettingsTabsAndRemoteBotModalFilter`（四页签切换、弹窗渲染、筛选无匹配/按名称过滤、关闭复位）；`interactions_test.go` 适配通知页签定位；`screens_test.go` 适配既有设置整页用例并新增 Iter 13 截图用例（4 页签、筛选弹窗、空状态、3 个机器人表单弹窗形态）；iter13 截图浅/深走查通过；显式包列表 `gofmt/vet/test` 通过后提交 `dev`。
 
 > Iter 13 截图：`build/ui-preview/iters/iter13-settings/`（`settings-tab-general|notify|integrations|service`、`settings-rbot-modal-config-filter`、`settings-tab-notify-empty`、`settings-tab-integrations-empty`、`settings-remote-bot-form-feishu|dingtalk`、`settings-remote-bot-error` 等浅/深各一张，目录被 gitignore）。
+
+> Iter 13.1 修复（2026-12-21）：「安装后台服务」失败提示「未找到 dtk.exe」——`internal/backend/service.go` 的 `findDtkExe` 改为 `findServiceExe`，直接提权当前 GUI 可执行文件执行 `service <action>`（`cmd/toolkit` 已内置 service/run 路由），不再依赖同目录 `dtk.exe`；`package.ps1` 同步构建并收集 `dtk.exe` 与 `deploy-toolkit-go.exe` 两个产物到发布目录与 zip；新增 `internal/backend/service_test.go`，重新打包 `dist/deploy-toolkit-go-v0.1.0-windows-x64.zip`。

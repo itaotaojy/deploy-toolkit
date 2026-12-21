@@ -18,7 +18,7 @@
   未显式设置的 GOPATH / GOPROXY / GOTOOLCHAIN 会给出本机默认值（D:\code\go、goproxy.cn）。
   版本号读取自 mygo.json，并通过 -ldflags "-X .../internal/updater.Version=v<版本>" 注入程序。
   产物命名与 internal/updater 的 PlatformArtifact()/PlatformAssetSuffix() 对应：
-    可执行文件 deploy-toolkit-go.exe，压缩包 deploy-toolkit-go-v<版本>-windows-x64.zip（zip 根目录直接放 exe）。
+    可执行文件 deploy-toolkit-go.exe（GUI）与 dtk.exe（控制台 CLI），压缩包 deploy-toolkit-go-v<版本>-windows-x64.zip（zip 根目录直接放两个 exe）。
 #>
 [CmdletBinding()]
 param(
@@ -109,10 +109,12 @@ if (-not $Version) { Stop2 'mygo.json 里找不到 version 字段' }
 # 与 internal/updater 的 PlatformArtifact / PlatformAssetSuffix 保持一致（Windows x64）
 $Platform   = 'windows-x64'
 $ExeName    = 'deploy-toolkit-go.exe'
+$DtkExeName = 'dtk.exe'
 $StageDir   = Join-Path $PSScriptRoot 'dist\deploy-toolkit-go'
 $DistDir    = Join-Path $PSScriptRoot 'dist'
 $ZipPath    = Join-Path $DistDir "deploy-toolkit-go-v$Version-$Platform.zip"
 $ExePath    = Join-Path $PSScriptRoot "build\$ExeName"
+$DtkExePath = Join-Path $PSScriptRoot "build\$DtkExeName"
 Ok "Version: v$Version  目标: $Platform"
 
 # ---------------------------------------------------------------- 2. 构建
@@ -121,29 +123,43 @@ if ($SkipBuild) {
 } else {
   $ldPkg = 'deploy-toolkit-go/internal/updater'
   # -H windowsgui：链接为 Windows GUI 子系统，启动 exe 时不再弹出 CMD 控制台窗口。
-  $ldflags = "-s -w -H windowsgui -X $ldPkg.Version=v$Version"
-  $buildArgs = @('build', '-trimpath', '-ldflags', $ldflags, '-o', "build\$ExeName", './cmd/toolkit')
-  Info ("go build -trimpath -ldflags `"$ldflags`" -o build\$ExeName ./cmd/toolkit")
+  $guiLdflags = "-s -w -H windowsgui -X $ldPkg.Version=v$Version"
+  $dtkLdflags = "-s -w -X $ldPkg.Version=v$Version"
+  $builds = @(
+    @{ Out = "build\$ExeName";    Args = @('build', '-trimpath', '-ldflags', $guiLdflags, '-o', "build\$ExeName", './cmd/toolkit') },
+    @{ Out = "build\$DtkExeName"; Args = @('build', '-trimpath', '-ldflags', $dtkLdflags, '-o', "build\$DtkExeName", './cmd/dtk') }
+  )
   if ($DryRun) {
+    foreach ($b in $builds) { Info ("go " + ($b.Args -join ' ')) }
     Info 'DryRun: 跳过实际构建'
   } else {
     $oldCgo = $env:CGO_ENABLED
     $env:CGO_ENABLED = '0'   # 依赖均为纯 Go（modernc sqlite / purego），无需 C 工具链
-    $eap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    & $GoExe @buildArgs
-    $ec = $LASTEXITCODE
-    $ErrorActionPreference = $eap
+    foreach ($b in $builds) {
+      Info ("go " + ($b.Args -join ' '))
+      $eap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      & $GoExe @($b.Args)
+      $ec = $LASTEXITCODE
+      $ErrorActionPreference = $eap
+      if ($ec -ne 0) {
+        $env:CGO_ENABLED = $oldCgo
+        Stop2 "go build 失败 ($($b.Out), exit $ec)"
+      }
+    }
     $env:CGO_ENABLED = $oldCgo
-    if ($ec -ne 0) { Stop2 "go build 失败 (exit $ec)" }
     Ok '构建完成'
   }
 }
 
 if ($DryRun) {
-  if (-not (Test-Path -LiteralPath $ExePath)) { Warn "DryRun: $ExePath 尚不存在（实际运行时会先构建）" }
-} elseif (-not (Test-Path -LiteralPath $ExePath)) {
-  Stop2 "找不到可执行文件：$ExePath（去掉 -SkipBuild 跑一次即可）"
+  foreach ($p in @($ExePath, $DtkExePath)) {
+    if (-not (Test-Path -LiteralPath $p)) { Warn "DryRun: $p 尚不存在（实际运行时会先构建）" }
+  }
+} else {
+  foreach ($p in @($ExePath, $DtkExePath)) {
+    if (-not (Test-Path -LiteralPath $p)) { Stop2 "找不到可执行文件：$p（去掉 -SkipBuild 跑一次即可）" }
+  }
 }
 
 # ---------------------------------------------------------------- 3. 收集产物到 dist/
@@ -153,6 +169,7 @@ if (-not $DryRun) {
   Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -Path $StageDir -ItemType Directory -Force | Out-Null
   Copy-Item -LiteralPath $ExePath -Destination $StageDir
+  Copy-Item -LiteralPath $DtkExePath -Destination $StageDir
   foreach ($f in $copyFiles) {
     $src = Join-Path $PSScriptRoot $f
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $StageDir }
@@ -164,7 +181,7 @@ if (-not $DryRun) {
   }
   Ok '产物已收集：dist\deploy-toolkit-go\'
 } else {
-  Info "DryRun: 将收集 $ExeName + $($copyFiles -join ', ') + $exampleFile（若存在）到 dist\deploy-toolkit-go\"
+  Info "DryRun: 将收集 $ExeName + $DtkExeName + $($copyFiles -join ', ') + $exampleFile（若存在）到 dist\deploy-toolkit-go\"
 }
 
 # ---------------------------------------------------------------- 4. 打压缩包
