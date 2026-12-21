@@ -61,10 +61,18 @@ type App struct {
 	queue    []func()    // 待主线程执行的任务队列
 
 	// ---------- 顶部导航与页面切换 ----------
-	navTab      int      // 顶部页签：0=部署配置 1=主机管理 2=插件 3=设置
-	settingsTab int      // 设置页子页签：0=通用与构建 1=通知 2=集成与远程 3=服务与维护
+	navTab      int      // 顶部页签：0=部署 1=主机 2=插件（旧入口，保留兼容）3=设置
+	settingsTab int      // 设置页子页签：0=通用 1=扩展 2=通知 3=集成 4=维护
 	scene       viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
 	cfgFilter   string   // 部署配置页状态筛选：""=全部 running success fail idle
+	cfgSearch   string   // 部署配置页搜索关键字（按配置名 / 项目路径过滤）
+	homeMoreOpen   bool  // 首页「⋯」更多菜单（导入 / 导出配置）
+	hostsMoreOpen  bool  // 主机页「更多」菜单（导入 / 导出主机或命令）
+	detailMoreOpen bool  // 配置页信息卡「更多」菜单（删除配置）
+	delCfgConfirm  bool  // 删除配置确认弹窗
+	taskDrawerOpen bool  // 右侧全局任务抽屉是否展开
+	runStages      map[string]map[string]int // runID -> 阶段(BUILD/UPLOAD/EXEC/HEALTH) -> 0 进行中 / 1 完成 / 2 失败
+	wizard         newConfigWizardState      // 新建配置 3 步向导状态
 
 	// ---------- 批量选择（仅界面态，主线程读写） ----------
 	selectedCfgIDs  map[string]bool // 列表模式下勾选的部署配置 ID
@@ -134,6 +142,9 @@ type App struct {
 	setPythonPath      string // 工具链：Python 路径
 	// toolProbe 最近一次「检测」的结果：kind 或 jdk:<id> -> 展示文本（受 a.mu 保护，不持久化）
 	toolProbe map[string]string
+	// 设置页 UI 折叠态（仅主线程读写）：高级设置是否展开、工具链「自定义路径」是否展开
+	setAdvOpen   bool
+	setToolsOpen bool
 	// JDK 列表（设置 → 工具链）：命名 JDK 多行编辑态，保存到 settings.jdk_list。
 	setJDKs []jdkForm
 	jdkSeq  int // 行内稳定控件 ID 分配器（仅 UI 运行期）
@@ -171,7 +182,10 @@ type App struct {
 	// ---------- 主机管理内联编辑表单 ----------
 	editingHost bool
 	hf          hostForm
-	hfShowPw    bool   // 表单：密码是否明文显示（眼睛按钮切换）
+	hostTags    []string // 主机标签库（持久化在 settings.host_tags）
+	hfTagAddOpen bool    // 表单：是否展开「新增标签」输入行
+	hfNewTag     string  // 表单：「新增标签」输入内容
+	hfShowPw    bool     // 表单：密码是否明文显示（眼睛按钮切换）
 	hfShowPh    bool   // 表单：私钥口令是否明文显示
 	hfTesting   bool   // 表单：“测试连接”是否进行中
 	hfTestDone  bool   // 表单：是否已有一次测试结果（用于展示内联结果）
@@ -454,6 +468,10 @@ func (a *App) apply(evt events.UiEvent) {
 	case events.DeployStarted:
 		// 部署/打包/重启开始：记录运行态，并让详情页切到这次运行
 		a.runStatus[e.RunID] = "running"
+		if a.runStages == nil {
+			a.runStages = map[string]map[string]int{}
+		}
+		a.runStages[e.RunID] = map[string]int{}
 		if e.ConfigID != "" {
 			a.activeRun[e.ConfigID] = e.RunID
 		}
@@ -541,7 +559,14 @@ func (a *App) apply(evt events.UiEvent) {
 		a.appendLogLocked(e.RunID, hostResultLine(e), events.LevelInfo)
 
 	case events.Stage:
-		// 阶段事件当前由日志行覆盖，界面暂不单独展示。
+		// 阶段事件：记录每个阶段的进行中 / 完成 / 失败，供「运行」页签阶段进度条展示。
+		if a.runStages == nil {
+			a.runStages = map[string]map[string]int{}
+		}
+		if a.runStages[e.RunID] == nil {
+			a.runStages[e.RunID] = map[string]int{}
+		}
+		a.runStages[e.RunID][e.Stage] = int(e.Status)
 
 	case events.TailLine:
 		// 远程日志 tail 行：按 (hostID, path) 追加
@@ -878,6 +903,11 @@ func (a *App) loadSnapshotsLocked() {
 	} else {
 		a.hosts = hosts
 	}
+	if tags, err := a.store.ListHostTags(); err != nil {
+		slog.Error("加载主机标签库失败", "err", err)
+	} else {
+		a.hostTags = tags
+	}
 	runs, err := a.store.ListRuns(100)
 	if err != nil {
 		slog.Error("加载运行记录失败", "err", err)
@@ -1004,6 +1034,8 @@ func (a *App) view(c *ui.Context) {
 			}
 			// 3) 底部 toast 提示条
 			a.toastBar(c, p)
+			// 3.1) 右侧全局任务抽屉（覆盖在内容区上方）
+			a.taskDrawer(c, p)
 		})
 		// 4) 任务结束/失败结果弹窗（全局遮罩层）
 		a.resultModal(c, p)
@@ -1013,8 +1045,11 @@ func (a *App) view(c *ui.Context) {
 		a.pluginModals(c, p)
 		// 6.1) 远程打包机器人新增/编辑弹窗（Iter 13）
 		a.remoteBotModal(c, p)
-		// 7) 托盘相关弹窗（退出确认 / 立即执行全部确认）
+		// 7) 托盘相关弹窗（退出确认 / 部署全部确认）
 		a.trayModals(c, p)
+		// 8) 删除配置确认弹窗 / 新建配置向导
+		a.delConfigModal(c, p)
+		a.newConfigWizardModal(c, p)
 	})
 }
 
@@ -1041,15 +1076,23 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 			})
 		})
 
-		// ---------- 中：主导航页签（部署配置 / 主机管理 / 插件 / 设置） ----------
+		// ---------- 中：主导航页签（部署 / 主机 / 设置；插件并入 设置 → 扩展） ----------
 		ui.Row(c.Key("nav-center")).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			labels := []string{"部署配置", "主机管理", "插件", "设置"}
+			labels := []string{"部署", "主机", "设置"}
 			prevTab := a.navTab
-			tabs := ui.TabsBase(c.Key("nav-tabs"), &a.navTab, len(labels))
+			// 内部 navTab 仍为 0=部署 1=主机 2=插件 3=设置：插件页归在「设置」高亮下。
+			idx := 0
+			switch a.navTab {
+			case 1:
+				idx = 1
+			case 2, 3:
+				idx = 2
+			}
+			tabs := ui.TabsBase(c.Key("nav-tabs"), &idx, len(labels))
 			tabs.List.Gap(4).AlignItems(ui.Center).Label("主导航").Children(func() {
 				for i, label := range labels {
 					tab := tabs.Tab(i).Padding(6, 14).Radius(8).FocusRing(false)
-					on := a.navTab == i
+					on := idx == i
 					if on {
 						tab.Background(p.AccentSoft).TextColor(p.AccentTextSoft).FontWeight(600)
 					} else {
@@ -1063,20 +1106,43 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 					})
 				}
 			})
-			// 从其它页签切回「部署配置」时，总是回到列表并刷新快照
+			switch idx {
+			case 0:
+				a.navTab = 0
+			case 1:
+				a.navTab = 1
+			case 2:
+				a.navTab = 3
+			}
+			// 从其它页签切回「部署」时，总是回到列表并刷新快照
 			if a.navTab == 0 && prevTab != 0 {
 				a.detailOpen = false
 				a.reloadSnapshots()
 			}
 		})
 
-		// ---------- 右：运行中任务提示 + 自绘窗口控制按钮 ----------
+		// ---------- 右：运行中任务胶囊（仅运行中显示，点击打开任务抽屉）+ 自绘窗口控制按钮 ----------
 		ui.Row(c.Key("topnav-right")).Width(278).Height(navBarHeight).Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
 			a.mu.Lock()
 			runningN := len(a.activeRun)
+			drawerOn := a.taskDrawerOpen
 			a.mu.Unlock()
 			if runningN > 0 {
-				chip(c, "nav-running", fmt.Sprintf("%d 个任务运行中", runningN), p.AccentTextSoft, p.AccentSoft, true)
+				pill := ui.ButtonBase(c.Key("nav-running")).Padding(4, 11).Radius(999).Gap(6).AlignItems(ui.Center).
+					Background(p.AccentSoft).Border(1, p.AccentBorder).TextColor(p.AccentTextSoft).
+					Label(fmt.Sprintf("运行中 %d", runningN)).Tooltip("查看正在运行的任务")
+				if drawerOn {
+					pill.Background(p.Accent).TextColor(p.AccentText)
+				} else if pill.Hovered() {
+					pill.Background(p.Accent.Alpha(0.22))
+				}
+				pill.Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(p.AccentTextSoft)
+					ui.Text(c, fmt.Sprintf("运行中 %d", runningN)).FontSize(12).FontWeight(600).SingleLine()
+				})
+				if pill.Clicked() {
+					a.taskDrawerOpen = !a.taskDrawerOpen
+				}
 			}
 			a.windowControls(c, p)
 		})

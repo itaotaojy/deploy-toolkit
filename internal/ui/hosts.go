@@ -37,17 +37,16 @@ func (a *App) hostsPage(c *ui.Context) {
 	ui.Column(c.Key("hosts-page")).Grow(1).FillWidth().Gap(16).Children(func() {
 		// ---------- 头部：标题 + 数量 + 新增按钮 ----------
 		ui.Row(c.Key("host-head")).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			subtitle := "管理 SSH 主机、探测状态与复用命令"
-			if len(hosts) > 0 {
-				subtitle = fmt.Sprintf("共 %d 台主机 · 管理连接凭据与命令库", len(hosts))
+			pageTitle(c, p, "host-title", "主机", "")
+			// 标题旁一行摘要：主机数量 + 最近一次探测结果（探测进行中额外显示进度条）
+			summary := fmt.Sprintf("共 %d 台主机", len(hosts))
+			if hostsTab == "hosts" && probeTotal > 0 && !probeRunning {
+				summary = fmt.Sprintf("%d 台 · 在线 %d · 异常 %d", len(hosts), probeOK, probeFail)
+			} else if hostsTab == "hosts" && probeRunning {
+				summary = fmt.Sprintf("%d 台 · 探测中 %d/%d", len(hosts), probeDone, probeTotal)
 			}
-			pageTitle(c, p, "host-title", "主机管理", subtitle)
+			ui.Text(c.Key("host-summary"), summary).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
 			ui.Box(c.Key("host-spacer")).Grow(1)
-			if hostsTab == "hosts" {
-				a.transferButtons(c, p, transferHosts)
-			} else {
-				a.transferButtons(c, p, transferCommands)
-			}
 			if hostsTab == "hosts" {
 				if appBtn(c, p, "host-probe-all", "探测全部", btnOpts{kind: btnSecondary, icon: iconWifi, disabled: probeRunning || len(hosts) == 0, tip: "并发测试全部主机的 SSH 连通性"}).Clicked() {
 					a.send(&events.ProbeAllHostsCmd{})
@@ -59,6 +58,15 @@ func (a *App) hostsPage(c *ui.Context) {
 				if appBtn(c, p, "host-new", "新增主机", opts).Clicked() {
 					a.newHostForm()
 				}
+				popoverMenu(c, p, "hosts", &a.hostsMoreOpen, []menuDef{
+					{label: "导入主机", icon: iconArrowUp, fn: func() { a.importData(transferHosts) }},
+					{label: "导出主机", icon: iconDownload, fn: func() { a.exportData(transferHosts) }},
+				}, "更多操作")
+			} else {
+				popoverMenu(c, p, "commands", &a.hostsMoreOpen, []menuDef{
+					{label: "导入命令", icon: iconArrowUp, fn: func() { a.importData(transferCommands) }},
+					{label: "导出命令", icon: iconDownload, fn: func() { a.exportData(transferCommands) }},
+				}, "更多操作")
 			}
 		})
 
@@ -90,8 +98,8 @@ func (a *App) hostsPage(c *ui.Context) {
 			return
 		}
 
-		// ---------- 批量探测状态条 ----------
-		if probeRunning || probeTotal > 0 {
+		// ---------- 批量探测进度条（仅探测进行中显示；完成后的结果见标题旁摘要） ----------
+		if probeRunning {
 			a.probeStatusBar(c, p, probeRunning, probeTotal, probeDone, probeOK, probeFail)
 		}
 
@@ -116,9 +124,9 @@ func (a *App) hostsPage(c *ui.Context) {
 	})
 }
 
-// hostBulkToolbar 主机批量选择工具栏：全选、已选数量、清空与批量删除。
+// hostBulkToolbar 主机批量选择工具栏：勾选任意主机后才出现（未勾选时不占位）。
 func (a *App) hostBulkToolbar(c *ui.Context, p appPalette, hosts []model.Host, probeRunning bool) {
-	if len(hosts) == 0 {
+	if len(hosts) == 0 || len(a.selectedHostIDs) == 0 {
 		return
 	}
 	selectable := make([]model.Host, 0, len(hosts))
@@ -433,7 +441,7 @@ func hostResultColor(p appPalette, msg string) ui.Color {
 	return p.DangerText
 }
 
-// resetHostFormState 重置编辑表单的临时 UI 状态（明文显示开关、测试连接状态）。
+// resetHostFormState 重置编辑表单的临时 UI 状态（明文显示开关、测试连接状态、新增标签输入）。
 func (a *App) resetHostFormState() {
 	a.hfShowPw = false
 	a.hfShowPh = false
@@ -442,6 +450,8 @@ func (a *App) resetHostFormState() {
 	a.hfTestOK = false
 	a.hfTestMsg = ""
 	a.hfTestSig = ""
+	a.hfTagAddOpen = false
+	a.hfNewTag = ""
 }
 
 // hostFormTestSig 把表单里参与 SSH 连接的字段拼成签名，用来判断测试结果是否已过期：
@@ -487,26 +497,187 @@ func (a *App) editHostForm(h model.Host) {
 	a.mu.Unlock()
 }
 
-// hostTagSuggestions 收集当前已有主机使用过的标签（去重、最多 6 个），用于表单里快速点选。
-func hostTagSuggestions(hosts []model.Host) []string {
+// hostAllTags 合并「标签库」与各主机正在使用的标签（以及当前表单里已填写的标签），
+// 去重（大小写不敏感）并保持顺序，用于「所有标签」完整展示（不再限制数量）。
+func hostAllTags(registry []string, hosts []model.Host, current string) []string {
 	seen := map[string]bool{}
-	out := make([]string, 0, 6)
-	for _, h := range hosts {
-		tg := strings.TrimSpace(h.Tag)
+	out := make([]string, 0, len(registry)+len(hosts)+1)
+	add := func(raw string) {
+		tg := strings.TrimSpace(raw)
 		if tg == "" {
-			continue
+			return
 		}
 		key := strings.ToLower(tg)
 		if seen[key] {
-			continue
+			return
 		}
 		seen[key] = true
 		out = append(out, tg)
-		if len(out) == 6 {
+	}
+	for _, t := range registry {
+		add(t)
+	}
+	for _, h := range hosts {
+		add(h.Tag)
+	}
+	add(current)
+	return out
+}
+
+// maxHostTagLen 标签名称的最大字符数（按 rune 计）。
+const maxHostTagLen = 24
+
+// hostTagChip 可点选的标签胶囊：点击胶囊本体选中/取消，右上角叠放一个小 × 按钮用于删除该标签。
+func hostTagChip(c *ui.Context, p appPalette, key string, tag string, active bool, onPick, onDelete func()) ui.Element {
+	// 外层容器：顶部与右侧各留 6px，给右上角探出的删除按钮留出位置。
+	outer := ui.Box(c.Key(key + "-wrap")).Padding(0, 6, 0, 0)
+	outer.Children(func() {
+		b := ui.ButtonBase(c.Key(key)).Padding(5, 12).Radius(999).AlignItems(ui.Center).Gap(6).Border(1, ui.Transparent)
+		if active {
+			b.Background(p.AccentSoft).BorderColor(p.AccentBorder).TextColor(p.AccentTextSoft)
+		} else {
+			b.Background(p.Control).BorderColor(p.Border).TextColor(p.TextSecondary)
+			if b.Pressed() {
+				b.Background(p.ControlPressed)
+			} else if b.Hovered() {
+				b.Background(p.ControlHover).BorderColor(p.BorderStrong).TextColor(p.Text)
+			}
+		}
+		b.Children(func() { ui.Text(c, tag).FontSize(12).SingleLine() })
+		if b.Clicked() {
+			onPick()
+		}
+
+		del := ui.ButtonBase(c.Key(key + "-del")).Absolute().Top(0).Right(0).Size(15, 15).Radius(8).
+			AlignItems(ui.Center).Justify(ui.Center).Background(p.Surface).Border(1, p.BorderStrong).
+			TextColor(p.TextMuted).FocusRing(false)
+		del.Label("删除标签「" + tag + "」").Tooltip("删除标签「" + tag + "」")
+		if del.Hovered() {
+			del.Background(p.DangerSoft).BorderColor(p.DangerText).TextColor(p.DangerText)
+		}
+		del.Children(func() { ui.Icon(c, iconX).FontSize(9) })
+		if del.Clicked() {
+			onDelete()
+		}
+	})
+	return outer
+}
+
+// addHostFormTag 「新增标签」输入行的确认动作：把新标签写入标签库并应用到当前主机表单。
+func (a *App) addHostFormTag() {
+	name := strings.TrimSpace(a.hfNewTag)
+	if name == "" {
+		a.toast("请输入标签名称", false)
+		return
+	}
+	if len([]rune(name)) > maxHostTagLen {
+		a.toast(fmt.Sprintf("标签名称不能超过 %d 个字符", maxHostTagLen), false)
+		return
+	}
+	if a.writeBlocked() {
+		return
+	}
+
+	a.mu.Lock()
+	registry := append([]string(nil), a.hostTags...)
+	hosts := append([]model.Host(nil), a.hosts...)
+	existing := ""
+	for _, t := range hostAllTags(registry, hosts, "") {
+		if strings.EqualFold(t, name) {
+			existing = t
 			break
 		}
 	}
-	return out
+	if existing != "" {
+		// 已有同名标签（忽略大小写）：不重复写入标签库，直接选中它。
+		a.hf.Tag = existing
+		a.hfTagAddOpen = false
+		a.hfNewTag = ""
+		a.mu.Unlock()
+		a.toast("标签「"+existing+"」已存在，已选中", true)
+		return
+	}
+	next := append(append([]string(nil), registry...), name)
+	a.mu.Unlock()
+
+	if err := a.store.SaveHostTags(next); err != nil {
+		a.toast("新增标签失败: "+err.Error(), false)
+		return
+	}
+	a.mu.Lock()
+	a.hostTags = next
+	a.hf.Tag = name
+	a.hfTagAddOpen = false
+	a.hfNewTag = ""
+	a.mu.Unlock()
+	a.toast("已新增标签「"+name+"」", true)
+}
+
+// deleteHostTag 删除标签：从标签库移除，并清空所有使用该标签的主机标签；当前表单正在使用该标签时一并清空。
+func (a *App) deleteHostTag(tag string) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return
+	}
+	if a.writeBlocked() {
+		return
+	}
+
+	a.mu.Lock()
+	registry := append([]string(nil), a.hostTags...)
+	formTag := strings.TrimSpace(a.hf.Tag)
+	a.mu.Unlock()
+
+	kept := make([]string, 0, len(registry))
+	for _, t := range registry {
+		if !strings.EqualFold(strings.TrimSpace(t), tag) {
+			kept = append(kept, t)
+		}
+	}
+	if err := a.store.SaveHostTags(kept); err != nil {
+		a.toast("删除标签失败: "+err.Error(), false)
+		return
+	}
+	affected, err := a.store.DeleteHostTag(tag)
+	if err != nil {
+		a.toast("删除标签失败: "+err.Error(), false)
+		return
+	}
+	a.mu.Lock()
+	a.hostTags = kept
+	if strings.EqualFold(formTag, tag) {
+		a.hf.Tag = ""
+	}
+	a.mu.Unlock()
+	a.post(a.reloadSnapshots)
+	if affected > 0 {
+		a.toast(fmt.Sprintf("已删除标签「%s」，并从 %d 台主机移除", tag, affected), true)
+	} else {
+		a.toast("已删除标签「"+tag+"」", true)
+	}
+}
+
+// rememberHostTag 把主机保存时填写的标签补进标签库（已存在则忽略），保证之后在「所有标签」里可选。
+func (a *App) rememberHostTag(tag string) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return
+	}
+	a.mu.Lock()
+	for _, t := range a.hostTags {
+		if strings.EqualFold(strings.TrimSpace(t), tag) {
+			a.mu.Unlock()
+			return
+		}
+	}
+	next := append(append([]string(nil), a.hostTags...), tag)
+	a.mu.Unlock()
+	if err := a.store.SaveHostTags(next); err != nil {
+		return
+	}
+	a.mu.Lock()
+	a.hostTags = next
+	a.mu.Unlock()
 }
 
 // secretInput 密码类输入框：右侧带“眼睛”按钮，点击切换明文 / 密文显示。
@@ -548,6 +719,8 @@ func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 	testOK := a.hfTestOK
 	testMsg := a.hfTestMsg
 	hostsCopy := append([]model.Host(nil), a.hosts...)
+	registryCopy := append([]string(nil), a.hostTags...)
+	tagAddOpen := a.hfTagAddOpen
 	a.mu.Unlock()
 
 	// 固定宽度列（用于端口、认证方式等短字段）
@@ -637,22 +810,45 @@ func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 			})
 			return row
 		})
-		if tags := hostTagSuggestions(hostsCopy); len(tags) > 0 {
-			ui.Row(c.Key("hf-tag-sug-row")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c.Key("hf-tag-sug-label"), "常用标签").FontSize(12).TextColor(p.TextMuted).Shrink(0)
-				for i, tg := range tags {
-					tg := tg
-					active := strings.EqualFold(strings.TrimSpace(a.hf.Tag), tg)
-					b := pillTab(c, p, "hf-tag-sug-"+strconv.Itoa(i), active)
-					b.Children(func() { ui.Text(c, tg).FontSize(12).SingleLine() })
-					if b.Clicked() {
-						// 再次点击已选中的标签 = 取消选择
-						if active {
-							a.hf.Tag = ""
-						} else {
-							a.hf.Tag = tg
-						}
+		// 所有标签：完整展示标签库与主机在用的全部标签（每个标签右上角带 × 可删除），末尾可新增标签
+		ui.Row(c.Key("hf-tag-sug-row")).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+			ui.Text(c.Key("hf-tag-sug-label"), "所有标签").FontSize(12).TextColor(p.TextMuted).Shrink(0)
+			tags := hostAllTags(registryCopy, hostsCopy, a.hf.Tag)
+			if len(tags) == 0 {
+				ui.Text(c.Key("hf-tag-sug-empty"), "暂无标签").FontSize(12).TextColor(p.TextMuted).SingleLine()
+			}
+			for i, tg := range tags {
+				tg := tg
+				active := strings.EqualFold(strings.TrimSpace(a.hf.Tag), tg)
+				hostTagChip(c, p, "hf-tag-sug-"+strconv.Itoa(i), tg, active, func() {
+					// 再次点击已选中的标签 = 取消选择
+					if active {
+						a.hf.Tag = ""
+					} else {
+						a.hf.Tag = tg
 					}
+				}, func() {
+					a.deleteHostTag(tg)
+				})
+			}
+			if !tagAddOpen {
+				if appBtn(c, p, "hf-tag-add", "新增标签", btnOpts{kind: btnGhost, small: true, icon: iconPlus, tip: "新增一个标签"}).Clicked() {
+					a.hfTagAddOpen = true
+					a.hfNewTag = ""
+				}
+			}
+		})
+		if tagAddOpen {
+			ui.Row(c.Key("hf-tag-add-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				in := ui.TextInput(c.Key("hf-newtag"), &a.hfNewTag).Placeholder("输入新标签名称，例如 prod").
+					Width(260).Padding(6, 10).Radius(8).AutoFocus()
+				in.OnSubmit(func() { a.addHostFormTag() })
+				if appBtn(c, p, "hf-newtag-ok", "添加", btnOpts{kind: btnPrimary, small: true}).Clicked() {
+					a.addHostFormTag()
+				}
+				if appBtn(c, p, "hf-newtag-cancel", "取消", btnOpts{kind: btnGhost, small: true}).Clicked() {
+					a.hfTagAddOpen = false
+					a.hfNewTag = ""
 				}
 			})
 		}
@@ -851,6 +1047,8 @@ func (a *App) saveHost() {
 		a.post(func() { a.toast("保存主机失败: "+err.Error(), false) })
 		return
 	}
+	// 手动填写的新标签同步写入标签库，之后在「所有标签」里可直接点选。
+	a.rememberHostTag(h.Tag)
 	if pw := strings.TrimSpace(hf.Password); pw != "" {
 		_ = a.store.SetPassword(id, &pw)
 	}

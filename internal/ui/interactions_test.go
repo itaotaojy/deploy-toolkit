@@ -59,7 +59,7 @@ func TestInteractions(t *testing.T) {
 	tt.Frame()
 
 	// 1) 顶部页签轨道：点击「主机管理」应切换 navTab
-	if err := tt.Click("主机管理"); err != nil {
+	if err := tt.Click("主机"); err != nil {
 		t.Fatalf("click 主机管理: %v", err)
 	}
 	tt.Frame()
@@ -68,8 +68,8 @@ func TestInteractions(t *testing.T) {
 	}
 
 	// 2) 点击「部署配置」切回，并点击视图分段控件「列表」
-	if err := tt.Click("部署配置"); err != nil {
-		t.Fatalf("click 部署配置: %v", err)
+	if err := tt.Click("部署"); err != nil {
+		t.Fatalf("click 部署: %v", err)
 	}
 	tt.Frame()
 	if app.navTab != 0 || app.detailOpen {
@@ -119,8 +119,8 @@ func TestInteractions(t *testing.T) {
 		t.Fatalf("click 历史: %v", err)
 	}
 	tt.Frame()
-	if app.detail.tab != 2 {
-		t.Fatalf("detail.tab=%d, want 2", app.detail.tab)
+	if app.detail.tab != 3 {
+		t.Fatalf("detail.tab=%d, want 3", app.detail.tab)
 	}
 
 	// 5) 返回列表 → 主机管理 → 新增主机 → 取消
@@ -131,7 +131,7 @@ func TestInteractions(t *testing.T) {
 	if app.detailOpen {
 		t.Fatalf("detailOpen=true, want false")
 	}
-	tt.Click("主机管理")
+	tt.Click("主机")
 	tt.Frame()
 	if err := tt.Click("新增主机"); err != nil {
 		t.Fatalf("click 新增主机: %v", err)
@@ -222,7 +222,7 @@ func TestResultNotification(t *testing.T) {
 		t.Fatal("notify_mode=off 时不应弹出结果弹窗")
 	}
 	app.navTab = 3
-	app.settingsTab = 1 // 系统通知卡片位于「通知」页签
+	app.settingsTab = 2 // 系统通知卡片位于「通知」页签
 	tt.Frame()
 	if !tt.HasText("系统通知") || !tt.HasText("Windows 弹窗") || !tt.HasText("发送测试弹窗") {
 		t.Fatalf("设置页缺少系统通知卡片；文本: %v", tt.Texts())
@@ -387,29 +387,28 @@ func TestDetailHeaderAndLogIsolation(t *testing.T) {
 	if tt.HasText("产物目录") {
 		t.Fatalf("头卡不应再出现「产物目录」；文本: %v", tt.Texts())
 	}
-	// 处于其他页签并展开配置面板时，点击「部署过程 →」应回到部署日志
+	// 处于其他页签时，点击「运行」页签应回到部署日志（头卡已移除「部署过程 →」链接）
 	app.detail.tab = 1
 	app.detail.logCfgOpen = true
 	tt.Frame()
-	if err := tt.Click("部署过程 →"); err != nil {
-		t.Fatalf("click 部署过程 →: %v", err)
+	if err := tt.Click("运行"); err != nil {
+		t.Fatalf("click 运行: %v", err)
 	}
+	tt.Frame()
+	if app.detail.tab != 0 {
+		t.Fatalf("tab=%d, want 0", app.detail.tab)
+	}
+	// 直接切到「部署过程」：收起日志配置并显示当前 run 的日志
+	app.detail.tab = 2
+	app.detail.logCfgOpen = true
+	tt.Frame()
+	app.viewDeployLog()
 	tt.Frame()
 	if app.detail.tab != 0 || app.detail.logView != 0 || app.detail.logCfgOpen {
 		t.Fatalf("tab=%d logView=%d logCfgOpen=%v, want 0/0/false", app.detail.tab, app.detail.logView, app.detail.logCfgOpen)
 	}
 	if !tt.HasText("[10:00:01] BETA 部署日志") {
 		t.Fatalf("部署过程未显示 beta 日志；文本: %v", tt.Texts())
-	}
-	// 点击最新日志条本身也能跳转到部署过程
-	app.detail.tab = 2
-	tt.Frame()
-	if err := tt.Click("部署过程 →"); err != nil {
-		t.Fatalf("click 部署过程 → (2): %v", err)
-	}
-	tt.Frame()
-	if app.detail.tab != 0 {
-		t.Fatalf("tab=%d, want 0", app.detail.tab)
 	}
 
 	// 操作栏「上传」：展开内联目标主机面板，确认后发送 UploadOnlyCmd（带勾选目标）
@@ -545,7 +544,7 @@ func TestHostEditorForm(t *testing.T) {
 	tt.SetDark(false)
 	tt.Frame()
 
-	if err := tt.Click("主机管理"); err != nil {
+	if err := tt.Click("主机"); err != nil {
 		t.Fatalf("click 主机管理: %v", err)
 	}
 	tt.Frame()
@@ -645,5 +644,140 @@ func TestHostEditorForm(t *testing.T) {
 	tt.Frame()
 	if tt.HasText("测试通过") {
 		t.Fatal("修改表单后旧测试结果应隐藏")
+	}
+}
+
+// TestHostTagsManage 验证主机表单的标签区：展示全部标签（不截断为 6 个）、可新增标签、
+// 每个标签右上角的 × 可删除标签（同时从主机与标签库移除）。
+func TestHostTagsManage(t *testing.T) {
+	app := newInteractionApp(t)
+	for i := 1; i <= 8; i++ {
+		tg := "tag" + string(rune('0'+i))
+		if err := app.store.UpsertHost(&model.Host{
+			ID: "h-" + tg, Name: "node-" + tg, Host: "10.0.1." + string(rune('0'+i)),
+			Port: 22, Username: "root", AuthType: "password", Tag: tg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app.reloadSnapshots()
+
+	tt := ui.NewTester(app.view, 1360, 960)
+	tt.SetDark(false)
+	tt.Frame()
+	if err := tt.Click("主机"); err != nil {
+		t.Fatalf("click 主机管理: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("新增主机"); err != nil {
+		t.Fatalf("click 新增主机: %v", err)
+	}
+	tt.Frame()
+
+	// 1) 「常用标签」改为「所有标签」，且 8 个主机标签 + prod 全部展示
+	if !tt.HasText("所有标签") || tt.HasText("常用标签") {
+		t.Fatalf("标签区标题应为「所有标签」；texts=%v", tt.Texts())
+	}
+	for _, tg := range []string{"prod", "tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"} {
+		if !tt.HasText(tg) {
+			t.Fatalf("所有标签应包含 %q；texts=%v", tg, tt.Texts())
+		}
+	}
+
+	// 2) 新增标签：展开输入行 → 输入 staging → 添加：写入标签库并应用到当前表单
+	if err := tt.Click("新增标签"); err != nil {
+		t.Fatalf("click 新增标签: %v", err)
+	}
+	tt.Frame()
+	if !app.hfTagAddOpen {
+		t.Fatal("点击新增标签后应展开输入行")
+	}
+	app.mu.Lock()
+	app.hfNewTag = "staging"
+	app.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("添加"); err != nil {
+		t.Fatalf("click 添加: %v", err)
+	}
+	tt.Frame()
+	if app.hf.Tag != "staging" {
+		t.Fatalf("新增后 hf.Tag=%q, want staging", app.hf.Tag)
+	}
+	if app.hfTagAddOpen {
+		t.Fatal("添加成功后输入行应收起")
+	}
+	stored, err := app.store.ListHostTags()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tg := range stored {
+		if tg == "staging" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("标签库应已持久化 staging；got=%v", stored)
+	}
+	if !tt.HasText("staging") {
+		t.Fatalf("所有标签应展示新增的 staging；texts=%v", tt.Texts())
+	}
+
+	// 3) 新增重名标签（大小写不敏感）：不重复入库，直接选中已有写法
+	if err := tt.Click("新增标签"); err != nil {
+		t.Fatalf("click 新增标签(重复): %v", err)
+	}
+	tt.Frame()
+	app.mu.Lock()
+	app.hfNewTag = "PROD"
+	app.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("添加"); err != nil {
+		t.Fatalf("click 添加(重复): %v", err)
+	}
+	tt.Frame()
+	if app.hf.Tag != "prod" {
+		t.Fatalf("重名标签应选中已有写法 prod；got hf.Tag=%q", app.hf.Tag)
+	}
+	stored, _ = app.store.ListHostTags()
+	for _, tg := range stored {
+		if tg == "PROD" {
+			t.Fatalf("重名标签不应写入标签库；got=%v", stored)
+		}
+	}
+
+	// 4) 删除标签：点标签右上角的 ×，从标签库与主机上移除，并清空当前表单引用
+	if err := tt.Click("删除标签「staging」"); err != nil {
+		t.Fatalf("click 删除标签 staging: %v", err)
+	}
+	tt.Frame()
+	if app.hf.Tag == "staging" {
+		t.Fatal("删除当前表单使用的标签后 hf.Tag 应清空")
+	}
+	stored, _ = app.store.ListHostTags()
+	for _, tg := range stored {
+		if tg == "staging" {
+			t.Fatalf("staging 应从标签库移除；got=%v", stored)
+		}
+	}
+	tt.Frame()
+	if _, ok := tt.Find("staging"); ok {
+		t.Fatalf("staging 删除后不应再展示为标签；texts=%v", tt.Texts())
+	}
+
+	// 删除主机在用的标签 tag1：对应主机 tag 字段被清空
+	if err := tt.Click("删除标签「tag1」"); err != nil {
+		t.Fatalf("click 删除标签 tag1: %v", err)
+	}
+	tt.Frame()
+	tt.Frame() // 执行 post(reloadSnapshots) 后刷新快照
+	hosts, err := app.store.ListHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hosts {
+		if h.ID == "h-tag1" && h.Tag != "" {
+			t.Fatalf("删除标签后 h-tag1 的 Tag=%q, want empty", h.Tag)
+		}
 	}
 }

@@ -190,9 +190,9 @@ func (a *App) theme(c *ui.Context) (*ui.Theme, appPalette) {
 
 // ---------- 通用样式辅助 ----------
 
-// card 卡片外观：表面色 + 1px 描边 + 12px 圆角 + 极轻阴影。
+// card 卡片外观：表面色 + 1px 描边 + 10px 圆角 + 极轻阴影。
 func (p appPalette) card(e ui.Element) ui.Element {
-	return e.Background(p.Surface).Border(1, p.Border).Radius(12).Shadow(0, 1, 2, 0, p.Shadow)
+	return e.Background(p.Surface).Border(1, p.Border).Radius(10).Shadow(0, 1, 2, 0, p.Shadow)
 }
 
 // cardInteractive 可悬停的卡片。
@@ -345,6 +345,24 @@ func statusStyle(p appPalette, status string) (string, ui.Color, ui.Color, bool)
 	default:
 		return "未运行", p.TextMuted, p.NeutralSoft, false
 	}
+}
+
+// statusIndicator 统一状态表达：6px 圆点 + 文字；只有「失败」保留柔和红底，便于第一眼看到。
+func statusIndicator(c *ui.Context, p appPalette, key any, status, override string) ui.Element {
+	label, fg, bg, _ := statusStyle(p, status)
+	if override != "" {
+		label = override
+	}
+	isFail := status == "fail" || status == "failed"
+	r := ui.Row(c.Key(key)).Gap(6).AlignItems(ui.Center).Shrink(0)
+	if isFail {
+		r.Padding(2, 8).Radius(999).Background(bg)
+	}
+	r.Children(func() {
+		ui.Box(c).Size(6, 6).Radius(3).Background(fg)
+		ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
+	})
+	return r
 }
 
 // statusColors 卡片头像等元素使用的前景 / 底色组合。

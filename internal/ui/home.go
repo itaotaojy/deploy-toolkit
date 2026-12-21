@@ -4,6 +4,7 @@ package ui
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -34,6 +35,7 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 	configs := append([]model.DeployConfig(nil), a.configs...)
 	runs := append([]model.DeployRun(nil), a.runs...)
 	filter := a.cfgFilter
+	search := strings.ToLower(strings.TrimSpace(a.cfgSearch))
 	a.mu.Unlock()
 
 	// 统计各状态数量，并过滤出当前筛选条件下的配置
@@ -55,6 +57,11 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 			key = "idle"
 		}
 		if filter == "" || filter == key {
+			if search != "" &&
+				!strings.Contains(strings.ToLower(it.cfg.Name), search) &&
+				!strings.Contains(strings.ToLower(it.cfg.ProjectDir), search) {
+				continue
+			}
 			filtered = append(filtered, it)
 		}
 	}
@@ -63,22 +70,38 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 		// ---------- 头部工具栏（单行）：标题 + 状态筛选胶囊 + 卡片/列表切换 ----------
 		// 标题区与筛选条合并为同一行，减少顶部层级、给卡片区留出更多空间。
 		ui.Row(c.Key("home-head")).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			pageTitle(c, p, "home-title", "部署配置", "管理本机项目的构建与远程部署流程")
+			pageTitle(c, p, "home-title", "部署", "")
 			if len(configs) > 0 {
 				ui.Box(c.Key("home-head-sep")).Width(1).Height(30).Background(p.Border)
 				a.filterBar(c, p, counts, len(configs))
 			}
 			ui.Box(c.Key("home-head-spacer")).Grow(1)
-			if appBtn(c, p, "home-new-config", "新增配置", btnOpts{kind: btnPrimary, icon: iconPlus, tip: "新建一条部署配置"}).Clicked() {
+			if len(configs) >= 8 {
+				ui.TextInput(c.Key("cfg-search"), &a.cfgSearch).Placeholder("搜索配置…").Width(170).Padding(6, 10).Radius(8)
+			}
+			if appBtn(c, p, "home-new-config", "新建配置", btnOpts{kind: btnPrimary, icon: iconPlus, tip: "新建一条部署配置"}).Clicked() {
 				a.openNewConfig()
 			}
-			a.transferButtons(c, p, transferConfigs)
+			popoverMenu(c, p, "configs", &a.homeMoreOpen, []menuDef{
+				{label: "导入配置", icon: iconArrowUp, fn: func() { a.importData(transferConfigs) }},
+				{label: "导出配置", icon: iconDownload, fn: func() { a.exportData(transferConfigs) }},
+			}, "更多操作")
 			a.viewSwitch(c, p)
 		})
 
 		// ---------- 空状态 ----------
 		if len(configs) == 0 {
-			emptyState(c, p, "home-empty", iconPackage, "暂无部署配置", "点击右上角「新增配置」创建，或通过 JSON / .deploy.yml 导入。")
+			ui.Column(c.Key("home-empty-wrap")).Grow(1).FillWidth().Gap(12).Children(func() {
+				emptyState(c, p, "home-empty", iconPackage, "还没有部署配置", "新建配置开始第一次部署，或导入已有配置。")
+				ui.Row(c.Key("home-empty-actions")).FillWidth().Justify(ui.Center).Gap(8).Children(func() {
+					if appBtn(c, p, "home-empty-new", "新建配置", btnOpts{kind: btnPrimary, icon: iconPlus}).Clicked() {
+						a.openNewConfig()
+					}
+					if appBtn(c, p, "home-empty-import", "导入配置", btnOpts{kind: btnSecondary, icon: iconArrowUp}).Clicked() {
+						a.importData(transferConfigs)
+					}
+				})
+			})
 			return
 		}
 
@@ -239,8 +262,8 @@ func (a *App) configGridCard(c *ui.Context, p appPalette, it homeItem) {
 				a.detailLink(c, p, "gcard-name-"+cfg.ID, cfg.Name, 15, cfg)
 				ui.Text(c.Key("gcard-sub-"+cfg.ID), buildSummary(cfg)).FontSize(12).TextColor(p.TextMuted).SingleLine()
 			})
-			label, sfg, sbg, dot := statusStyle(p, status)
-			chip(c, "gcard-badge-"+cfg.ID, label, sfg, sbg, dot)
+			// 状态：圆点 + 文字（统一状态表达）
+			statusIndicator(c, p, "gcard-badge-"+cfg.ID, status, "")
 		})
 
 		ui.Box(c.Key("gcard-gap1-" + cfg.ID)).Height(12)
@@ -299,7 +322,6 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 	cfg, status := it.cfg, it.status
 	running := status == "running"
 	fg, bg := statusColors(p, status)
-	label, sfg, sbg, dot := statusStyle(p, status)
 
 	row := p.cardInteractive(ui.Row(c.Key("cfg-"+cfg.ID))).Padding(12, 16).Gap(12).AlignItems(ui.Center)
 	row.Children(func() {
@@ -328,9 +350,9 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 			})
 		})
 
-		// 固定状态列，保证多行列表状态胶囊对齐。
+		// 固定状态列，保证多行列表状态对齐。
 		ui.Row(c.Key("cfg-status-" + cfg.ID)).Width(88).Justify(ui.Center).Children(func() {
-			chip(c, "cfg-badge-"+cfg.ID, label, sfg, sbg, dot)
+			statusIndicator(c, p, "cfg-badge-"+cfg.ID, status, "")
 		})
 
 		// 固定操作区：主操作突出，次要操作弱化，详情作为右侧链接。
@@ -356,8 +378,11 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 	})
 }
 
-// homeListToolbar 列表模式批量选择工具栏：全选、已选数量、清空与批量删除。
+// homeListToolbar 列表模式批量选择工具栏：仅在勾选了配置后出现（未勾选时不占位）。
 func (a *App) homeListToolbar(c *ui.Context, p appPalette, filtered []homeItem) {
+	if len(a.selectedCfgIDs) == 0 {
+		return
+	}
 	selectable := make([]homeItem, 0, len(filtered))
 	for _, it := range filtered {
 		if it.status != "running" {
@@ -452,11 +477,7 @@ func (a *App) configRunState(cfgID string, runs []model.DeployRun, _ bool) (runI
 // status: "running" | "success" | "fail" | ""；override 非空时直接作为显示文本。
 func (a *App) statusBadge(c *ui.Context, key, status, override string) {
 	p := paletteFor(c.Theme().Dark)
-	label, fg, bg, dot := statusStyle(p, status)
-	if override != "" {
-		label = override
-	}
-	_ = chip(c, key, label, fg, bg, dot)
+	statusIndicator(c, p, key, status, override)
 }
 
 // shortID 取 ID 前 8 位用于界面展示（完整 ID 太长）。

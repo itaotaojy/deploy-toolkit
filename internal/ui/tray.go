@@ -50,7 +50,7 @@ func buildTrayMenuSpec(paused bool) []trayMenuSpec {
 	return []trayMenuSpec{
 		{Action: trayActShow, Label: "打开主窗口"},
 		{Action: trayActTogglePause, Label: "暂停定时任务", Checkbox: true, Checked: paused},
-		{Action: trayActRunAll, Label: "立即执行全部…", SepAfter: true},
+		{Action: trayActRunAll, Label: "部署全部…", SepAfter: true},
 		{Action: trayActQuit, Label: "退出"},
 	}
 }

@@ -89,7 +89,7 @@ func (a *App) serviceBanner(c *ui.Context, p appPalette) {
 			FontSize(12.5).TextColor(p.AccentTextSoft).SingleLine().Grow(1)
 		if appBtn(c, p, "svc-banner-go", "查看服务设置", btnOpts{kind: btnGhost, small: true}).Clicked() {
 			a.navTab = 3
-			a.settingsTab = 3 // 后台服务位于「服务与维护」页签
+			a.settingsTab = 4 // 后台服务位于「设置 → 维护」页签
 			a.svcModal = ""
 		}
 	})

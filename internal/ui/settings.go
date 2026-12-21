@@ -29,14 +29,14 @@ type updateState struct {
 	donePath    string               // 下载成功后的文件路径（已解压）
 }
 
-// settingsTabLabels 设置页 4 个子页签（Iter 13 改版）。
-var settingsTabLabels = []string{"通用与构建", "通知", "集成与远程", "服务与维护"}
+// settingsTabLabels 设置页 5 个子页签：每页只放一类事。
+var settingsTabLabels = []string{"通用", "扩展", "通知", "集成", "维护"}
 
 // settingsWideMinWidth 宽屏阈值：窗口宽度达到该值时，设置卡片按两列自适应排布，
 // 避免宽屏下内容只占左侧固定宽度、右侧留下大片空白。
 const settingsWideMinWidth float32 = 1400
 
-// settingsPage 设置页：顶部子页签 + 按域渲染卡片（Iter 13 改版，避免单页纵向堆叠）。
+// settingsPage 设置页：顶部子页签 + 按域渲染卡片（通用 / 扩展 / 通知 / 集成 / 维护）。
 // 版式：标题与页签固定并铺满可用宽度；内容区独立滚动，宽屏自动切换为双列卡片布局。
 func (a *App) settingsPage(c *ui.Context) {
 	t := c.Theme()
@@ -52,7 +52,7 @@ func (a *App) settingsPage(c *ui.Context) {
 		// 固定头部：页面标题 + 子页签栏（与内容区同宽）
 		head := ui.Column(c.Key("settings-head")).FillWidth().Gap(12)
 		head.Children(func() {
-			pageTitle(c, p, "set-title", "设置", "按功能域分为四组：通用与构建、通知、集成与远程、服务与维护")
+			pageTitle(c, p, "set-title", "设置", "")
 			a.settingsTabs(c, p)
 		})
 
@@ -61,6 +61,9 @@ func (a *App) settingsPage(c *ui.Context) {
 			wrap.Children(func() {
 				switch a.settingsTab {
 				case 1:
+					// ========== 扩展：插件（原「插件」一级页并入这里） ==========
+					a.pluginsContent(c, p)
+				case 2:
 					// ========== 通知 ==========
 					if wide {
 						a.settingsTwoCol(c, "set-cols-notify",
@@ -78,8 +81,8 @@ func (a *App) settingsPage(c *ui.Context) {
 						a.notifyPolicyCard(c, p)
 						a.notifyLogsCard(c, p)
 					}
-				case 2:
-					// ========== 集成与远程 ==========
+				case 3:
+					// ========== 集成 ==========
 					if wide {
 						a.settingsTwoCol(c, "set-cols-integrations",
 							func() {
@@ -94,8 +97,8 @@ func (a *App) settingsPage(c *ui.Context) {
 						a.remoteBotCard(c, p)
 						a.remoteLogsCard(c, p)
 					}
-				case 3:
-					// ========== 服务与维护 ==========
+				case 4:
+					// ========== 维护 ==========
 					if wide {
 						a.settingsTwoCol(c, "set-cols-service",
 							func() {
@@ -113,21 +116,27 @@ func (a *App) settingsPage(c *ui.Context) {
 						a.appLogCard(c, p)
 					}
 				default:
-					// ========== 通用与构建 ==========
+					// ========== 通用：外观 + 工具链 + 高级设置（折叠） ==========
 					if wide {
 						a.settingsTwoCol(c, "set-cols-general",
 							func() {
 								a.appearanceCard(c, p)
-								a.settingsBaseForm(c, p)
+								a.toolchainCard(c, p)
 							},
 							func() {
-								a.toolchainCard(c, p)
+								a.advancedSettingsCard(c, p)
 							})
 					} else {
 						a.appearanceCard(c, p)
-						a.settingsBaseForm(c, p)
 						a.toolchainCard(c, p)
+						a.advancedSettingsCard(c, p)
 					}
+					ui.Row(c.Key("set-save-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Box(c.Key("set-save-sp")).Grow(1)
+						if appBtn(c, p, "set-save", "保存设置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
+							a.saveSettings()
+						}
+					})
 				}
 			})
 		})
@@ -171,12 +180,21 @@ func (a *App) settingsTabs(c *ui.Context, p appPalette) {
 	})
 }
 
-// settingsBaseForm 通用与构建页签的「基础设置」卡片。
-func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
-	form := p.card(ui.Column(c.Key("set-form"))).FillWidth().Padding(18, 20).Gap(16)
-	form.Children(func() {
-		sectionTitle(c, p, "set-sec-base", "基础设置", "远程执行与日志策略", iconSliders)
+// advancedSettingsCard 通用页签的「高级设置」卡片：默认折叠，展开后是执行超时、日志保留等低频项。
+func (a *App) advancedSettingsCard(c *ui.Context, p appPalette) {
+	card := p.card(ui.Column(c.Key("set-form"))).FillWidth().Padding(16, 18).Gap(10)
+	card.Children(func() {
+		ui.Collapsible(c.Key("set-adv-collapsible"), "高级设置", &a.setAdvOpen, func() {
+			ui.Column(c.Key("set-adv-body")).FillWidth().Gap(14).Padding(6, 0, 0, 0).Children(func() {
+				a.settingsBaseForm(c, p)
+			})
+		})
+	})
+}
 
+// settingsBaseForm 「高级设置」内容：执行超时、日志保留、远程环境前缀与远程 Shell 选项。
+func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
+	ui.Column(c.Key("set-base-col")).FillWidth().Gap(14).Children(func() {
 		// 第一行：执行超时 / 运行日志保留天数
 		ui.Row(c.Key("set-row1")).FillWidth().Gap(16).Children(func() {
 			formCol(c, p, "set-f-timeout", "执行超时（秒）", "单次部署命令的最长等待时间，范围 1–3600", func() ui.Element {
@@ -203,17 +221,6 @@ func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
 			settingToggleRow(c, p, "set-insecure", "跳过主机密钥校验",
 				"关闭时校验远程主机指纹，可防止中间人攻击；仅在可信任的内网调试时临时开启", "不推荐", &a.setInsecure)
 		})
-
-		ui.Box(c.Key("set-div2")).FillWidth().Height(1).Background(p.Border)
-
-		// 底部操作区：提示 + 保存按钮
-		ui.Row(c.Key("set-actions")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c.Key("set-hint"), "修改后点击右侧按钮保存生效").FontSize(12).TextColor(p.TextMuted)
-			ui.Box(c.Key("set-actions-sp")).Grow(1)
-			if appBtn(c, p, "set-save", "保存设置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
-				a.saveSettings()
-			}
-		})
 	})
 }
 
@@ -232,7 +239,7 @@ func (a *App) appearanceCard(c *ui.Context, p appPalette) {
 	card := p.card(ui.Column(c.Key("set-appearance"))).FillWidth().Padding(14, 20)
 	card.Children(func() {
 		ui.Row(c.Key("set-appearance-row")).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
-			sectionTitle(c, p, "set-sec-appearance", "外观主题", "选择界面明暗配色，点击立即生效", iconPalette).Grow(1)
+			sectionTitle(c, p, "set-sec-appearance", "外观主题", "点击立即生效", iconPalette).Grow(1)
 			seg := ui.SegmentedBase(c.Key("theme-seg"), &idx, len(prefs))
 			seg.Track.Gap(2).Padding(3).Radius(10).Background(p.Inset).Border(1, p.Border).Label("外观主题").Shrink(0).Children(func() {
 				for i, label := range labels {

@@ -387,36 +387,36 @@ func TestSettingsTabsAndRemoteBotModalFilter(t *testing.T) {
 		t.Fatalf("click 设置: %v", err)
 	}
 	tt.Frame()
-	if app.settingsTab != 0 || !tt.HasText("外观主题") || !tt.HasText("基础设置") {
-		t.Fatalf("默认应展示「通用与构建」页签: tab=%d texts=%v", app.settingsTab, tt.Texts())
+	if app.settingsTab != 0 || !tt.HasText("外观主题") || !tt.HasText("高级设置") {
+		t.Fatalf("默认应展示「通用」页签: tab=%d texts=%v", app.settingsTab, tt.Texts())
 	}
 
 	if err := tt.Click("通知"); err != nil {
 		t.Fatalf("click 通知: %v", err)
 	}
 	tt.Frame()
-	if app.settingsTab != 1 || !tt.HasText("系统通知") || tt.HasText("外观主题") {
+	if app.settingsTab != 2 || !tt.HasText("系统通知") || tt.HasText("外观主题") {
 		t.Fatalf("应切到「通知」页签且不显示通用卡片: tab=%d", app.settingsTab)
 	}
 
-	if err := tt.Click("集成与远程"); err != nil {
-		t.Fatalf("click 集成与远程: %v", err)
+	if err := tt.Click("集成"); err != nil {
+		t.Fatalf("click 集成: %v", err)
 	}
 	tt.Frame()
-	if app.settingsTab != 2 || !tt.HasText("远程打包机器人") || !tt.HasText("入站回调") || tt.HasText("外观主题") {
-		t.Fatalf("应切到「集成与远程」页签: tab=%d", app.settingsTab)
+	if app.settingsTab != 3 || !tt.HasText("远程打包机器人") || !tt.HasText("入站回调") || tt.HasText("外观主题") {
+		t.Fatalf("应切到「集成」页签: tab=%d", app.settingsTab)
 	}
 
-	if err := tt.Click("服务与维护"); err != nil {
-		t.Fatalf("click 服务与维护: %v", err)
+	if err := tt.Click("维护"); err != nil {
+		t.Fatalf("click 维护: %v", err)
 	}
 	tt.Frame()
-	if app.settingsTab != 3 || !tt.HasText("后台服务") || tt.HasText("外观主题") {
-		t.Fatalf("应切到「服务与维护」页签: tab=%d", app.settingsTab)
+	if app.settingsTab != 4 || !tt.HasText("后台服务") || tt.HasText("外观主题") {
+		t.Fatalf("应切到「维护」页签: tab=%d", app.settingsTab)
 	}
 
 	// 打开机器人表单弹窗，应走模态弹窗而不是内联撑长页面
-	app.settingsTab = 2
+	app.settingsTab = 3
 	app.remoteBotsLoaded = true
 	app.newRemoteBotForm("feishu")
 	tt.Frame()

@@ -59,7 +59,7 @@ func (a *App) closeBehaviorCard(c *ui.Context, p appPalette) {
 				ui.Text(c, text).FontSize(11.5).TextColor(p.TextMuted).LineHeight(1.5).Grow(1)
 			})
 		}
-		hint("close-hint-tray", "选择「最小化到托盘」后，点击窗口关闭按钮或按 Alt+F4 只隐藏主窗口：任务栏按钮消失，托盘图标常驻通知区域，定时任务与运行中任务继续执行；点击托盘图标可打开主窗口、暂停定时任务、立即执行全部或退出。")
+		hint("close-hint-tray", "选择「最小化到托盘」后，点击窗口关闭按钮或按 Alt+F4 只隐藏主窗口：任务栏按钮消失，托盘图标常驻通知区域，定时任务与运行中任务继续执行；点击托盘图标可打开主窗口、暂停定时任务、部署全部或退出。")
 		hint("close-hint-quit", "选择「退出应用」且当前有任务运行中时，会先弹出退出确认（取消 / 最小化到托盘 / 仍然退出）；托盘不可用时关闭窗口直接退出。")
 	})
 
@@ -180,7 +180,7 @@ func (a *App) trayRunAllModal(c *ui.Context, p appPalette, open *bool) {
 					ui.Icon(c, iconPlay).FontSize(17).TextColor(p.AccentTextSoft)
 				})
 				ui.Column(c.Key("tray-runall-titles")).Gap(2).Grow(1).Children(func() {
-					ui.Text(c.Key("tray-runall-title"), "立即执行全部定时任务").FontSize(16.5).Bold().TextColor(p.Text)
+					ui.Text(c.Key("tray-runall-title"), "部署全部定时任务").FontSize(16.5).Bold().TextColor(p.Text)
 					ui.Text(c.Key("tray-runall-sub"), fmt.Sprintf("将对 %d 个启用定时任务的配置立即触发一次部署", total)).FontSize(12).TextColor(p.TextMuted)
 				})
 			})

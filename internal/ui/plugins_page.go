@@ -68,20 +68,25 @@ func pluginTierColors(p appPalette, tier string) (fg, bg ui.Color) {
 	}
 }
 
-// pluginsPage 插件页主视图。
-func (a *App) pluginsPage(c *ui.Context, t *ui.Theme) {
+// pluginsContent 插件主体内容（工具条 + 已安装 + 插件市场），由「设置 → 扩展」复用。
+func (a *App) pluginsContent(c *ui.Context, p appPalette) {
 	a.ensurePluginData()
-	p := paletteFor(t.Dark)
+	ui.Column(c.Key("plugins-content")).FillWidth().Gap(14).Children(func() {
+		a.pluginsToolbar(c, p)
+		if a.pluginInstalledErr != "" {
+			ui.Text(c.Key("plg-inst-err"), "读取已安装插件失败："+a.pluginInstalledErr).FontSize(12).TextColor(p.DangerText)
+		}
+		a.pluginsInstalledSection(c, p)
+		a.pluginsMarketSection(c, p)
+	})
+}
 
+// pluginsPage 插件页主视图（独立入口；「设置 → 扩展」页签同样展示 pluginsContent）。
+func (a *App) pluginsPage(c *ui.Context, t *ui.Theme) {
+	p := paletteFor(t.Dark)
 	ui.Scroll(c.Key("plugins-scroll")).Grow(1).FillWidth().Children(func() {
 		ui.Column(c.Key("plugins-col")).FillWidth().Gap(14).Padding(0, 2, 12, 0).Children(func() {
-			pageTitle(c, p, "plugins-title", "插件", "为部署流水线安装额外能力：构建、通知、测试等插件")
-			a.pluginsToolbar(c, p)
-			if a.pluginInstalledErr != "" {
-				ui.Text(c.Key("plg-inst-err"), "读取已安装插件失败："+a.pluginInstalledErr).FontSize(12).TextColor(p.DangerText)
-			}
-			a.pluginsInstalledSection(c, p)
-			a.pluginsMarketSection(c, p)
+			a.pluginsContent(c, p)
 		})
 	})
 }

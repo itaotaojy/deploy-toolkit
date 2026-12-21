@@ -235,6 +235,9 @@ func (a *App) detailLogsTab(c *ui.Context, t *ui.Theme) {
 	p := paletteFor(t.Dark)
 	ui.Column(c.Key("detail-logs")).Grow(1).FillWidth().Gap(10).Children(func() {
 		a.logSubTabs(c, p)
+		if !a.detail.logCfgOpen && a.detail.logView == 0 {
+			a.detailStageBar(c, p)
+		}
 		if a.detail.logCfgOpen {
 			ui.Scroll(c.Key("log-cfg-scroll")).Grow(1).FillWidth().Children(func() {
 				ui.Column(c.Key("log-cfg-wrap")).FillWidth().Padding(0, 0, 10, 0).Children(func() {

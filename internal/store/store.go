@@ -378,6 +378,70 @@ func (s *Store) DeleteHost(id string) error {
 	return nil
 }
 
+// ---------- host tags（主机标签库） ----------
+
+const settingHostTags = "host_tags"
+
+// ListHostTags 读取标签库（settings.host_tags，JSON 字符串数组）：去空、去重（大小写不敏感）并保持顺序。
+func (s *Store) ListHostTags() ([]string, error) {
+	raw, err := s.GetSetting(settingHostTags)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+		slog.Warn("解析 host_tags 失败，按空标签库处理", "err", err)
+		return nil, nil
+	}
+	return normalizeHostTags(tags), nil
+}
+
+// SaveHostTags 保存标签库（去空、去重、大小写不敏感，保留首次出现的写法）。
+func (s *Store) SaveHostTags(tags []string) error {
+	b, err := json.Marshal(normalizeHostTags(tags))
+	if err != nil {
+		return fmt.Errorf("序列化标签库失败: %w", err)
+	}
+	return s.SetSetting(settingHostTags, string(b))
+}
+
+// DeleteHostTag 清空所有使用该标签（大小写不敏感）的主机标签，返回受影响的主机数。
+func (s *Store) DeleteHostTag(tag string) (int64, error) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`UPDATE hosts SET tag='' WHERE lower(trim(tag))=lower(?)`, tag)
+	if err != nil {
+		slog.Error("delete_host_tag 失败", "tag", tag, "err", err)
+		return 0, fmt.Errorf("删除标签失败: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// normalizeHostTags 去空白、去重（大小写不敏感，保留首次出现的写法）并保持原顺序。
+func normalizeHostTags(tags []string) []string {
+	seen := make(map[string]bool, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		k := strings.ToLower(t)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, t)
+	}
+	return out
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }

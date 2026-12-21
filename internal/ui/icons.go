@@ -47,6 +47,7 @@ var (
 	iconClock     = mustIcon(`<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`)
 	iconAlert     = mustIcon(`<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>`)
 	iconPlug      = mustIcon(`<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>`)
+	iconX         = mustIcon(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`)
 
 	// 窗口控制按钮（最小化 / 最大化 / 还原 / 关闭）
 	iconWinMin     = mustIcon(`<path d="M5 12h14"/>`)

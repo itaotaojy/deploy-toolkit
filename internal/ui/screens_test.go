@@ -529,6 +529,16 @@ func TestScreens(t *testing.T) {
 			app.resetHostFormState()
 			app.editingHost = true
 		})
+		shot("hosts-edit-tag-add-"+mode.suffix, mode.dark, func() {
+			app.navTab = 1
+			app.hostsTab = "hosts"
+			app.probeRunning, app.probeTotal, app.probeDone, app.probeOK, app.probeFail = false, 0, 0, 0, 0
+			app.hf = hostForm{Name: "web-prod-01", Addr: "145.170.38.218", Port: "22", Username: "root", AuthType: "password", Password: "demo-pass"}
+			app.resetHostFormState()
+			app.hfTagAddOpen = true
+			app.hfNewTag = "staging"
+			app.editingHost = true
+		})
 		shot("hosts-edit-key-"+mode.suffix, mode.dark, func() {
 			app.navTab = 1
 			app.hostsTab = "hosts"
@@ -574,7 +584,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 1700, func() {
 			app.navTab = 3
-			app.settingsTab = 1
+			app.settingsTab = 2
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
 			app.notifyLogsFilter = ""
@@ -582,7 +592,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-notify-empty-"+mode.suffix, mode.dark, 1360, 1400, func() {
 			app.navTab = 3
-			app.settingsTab = 1
+			app.settingsTab = 2
 			app.notifyChLoaded = true
 			app.notifyChannels = nil
 			app.notifyChErr = ""
@@ -591,7 +601,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-notify-form-"+mode.suffix, mode.dark, 1360, 1600, func() {
 			app.navTab = 3
-			app.settingsTab = 1
+			app.settingsTab = 2
 			app.notifyChLoaded = false
 			app.notifyConfirmDel = ""
 			app.openNotifyForm(nil)
@@ -1019,7 +1029,22 @@ func TestScreens(t *testing.T) {
 		shotSize("detail-new-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 0
 			app.openNewConfig()
+			app.wizard.dir = app.configs[0].ProjectDir
+			app.wizard.name = "cmdb"
+			app.wizard.detType = "maven"
+			app.wizard.detLabel = "已识别为 Maven 项目（pom.xml）"
+			app.wizard.detGoal = "clean package"
 		})
+		app.wizard = newConfigWizardState{} // 向导弹窗用例结束，后续截图不应被遮罩覆盖
+		shotSize("detail-new-wizard-hosts-"+mode.suffix, mode.dark, 1360, 900, func() {
+			app.navTab = 0
+			app.openNewConfig()
+			app.wizard.dir = app.configs[0].ProjectDir
+			app.wizard.name = "cmdb"
+			app.wizard.step = 1
+			app.wizard.detType = "maven"
+		})
+		app.wizard = newConfigWizardState{}
 		shotSize("detail-picker-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
@@ -1040,17 +1065,17 @@ func TestScreens(t *testing.T) {
 		shot("detail-history-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
-			app.detail.tab = 2
+			app.detail.tab = 3
 		})
 		shot("detail-sched-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
-			app.detail.tab = 3
+			app.detail.tab = 2
 		})
 		shotSize("detail-notify-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])
-			app.detail.tab = 4
+			app.detail.tab = 2
 		})
 		shot("detail-logs-picker-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
@@ -1154,7 +1179,7 @@ func TestScreens(t *testing.T) {
 		})
 		shot("settings-remote-bot-form-feishu-"+mode.suffix, mode.dark, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1187,7 +1212,7 @@ func TestScreens(t *testing.T) {
 		})
 		shot("settings-remote-bot-form-dingtalk-"+mode.suffix, mode.dark, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1211,7 +1236,7 @@ func TestScreens(t *testing.T) {
 		})
 		shot("settings-remote-bot-error-"+mode.suffix, mode.dark, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1322,7 +1347,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-tab-notify-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 3
-			app.settingsTab = 1
+			app.settingsTab = 2
 			app.closeRemoteBotForm()
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
@@ -1330,7 +1355,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-tab-integrations-"+mode.suffix, mode.dark, 1360, 1600, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = false // 默认收起「外网回调（高级）」
@@ -1340,7 +1365,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-tab-integrations-inbound-open-"+mode.suffix, mode.dark, 1360, 1900, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
@@ -1361,7 +1386,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-tab-service-"+mode.suffix, mode.dark, 1360, 1500, func() {
 			app.navTab = 3
-			app.settingsTab = 3
+			app.settingsTab = 4
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 		})
@@ -1380,7 +1405,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-wide-notify-"+mode.suffix, mode.dark, 1740, 980, func() {
 			app.navTab = 3
-			app.settingsTab = 1
+			app.settingsTab = 2
 			app.closeRemoteBotForm()
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
@@ -1388,7 +1413,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-wide-integrations-"+mode.suffix, mode.dark, 1740, 980, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = false
@@ -1398,13 +1423,13 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-wide-service-"+mode.suffix, mode.dark, 1740, 980, func() {
 			app.navTab = 3
-			app.settingsTab = 3
+			app.settingsTab = 4
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 		})
 		shot("settings-rbot-modal-config-filter-"+mode.suffix, mode.dark, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1419,7 +1444,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-tab-notify-empty-"+mode.suffix, mode.dark, 1360, 1100, func() {
 			app.navTab = 3
-			app.settingsTab = 1
+			app.settingsTab = 2
 			app.closeRemoteBotForm()
 			app.notifyChLoaded = true
 			app.notifyChannels = nil
@@ -1429,7 +1454,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotSize("settings-tab-integrations-empty-"+mode.suffix, mode.dark, 1360, 1100, func() {
 			app.navTab = 3
-			app.settingsTab = 2
+			app.settingsTab = 3
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true

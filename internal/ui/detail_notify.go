@@ -168,17 +168,16 @@ func sampleNotifyEvent(cfgName, event string) notify.Event {
 	return ev
 }
 
-// detailNotifyTab 配置详情「通知」页签。
-func (a *App) detailNotifyTab(c *ui.Context, t *ui.Theme, p appPalette) {
+// detailNotifyContent 配置「自动化」页签中的通知规则区（卡片，不含外层滚动）。
+func (a *App) detailNotifyContent(c *ui.Context, p appPalette) {
 	cfgID := a.detail.cfg.ID
 	if a.detail.notifyRules == nil || a.detail.notifyRulesFor != cfgID {
 		a.loadDetailNotifyRules(cfgID)
 	}
 	channels, _ := a.store.ListNotifyChannels()
 
-	ui.Scroll(c.Key("dnotify-scroll")).Grow(1).FillWidth().Children(func() {
-		ui.Column(c.Key("dnotify")).Gap(14).MaxWidth(1080).FillWidth().Children(func() {
-			if a.detail.notifyRulesErr != "" {
+	ui.Column(c.Key("dnotify")).FillWidth().Gap(14).Children(func() {
+		if a.detail.notifyRulesErr != "" {
 				errRow := p.inset(ui.Row(c.Key("dnotify-err-row"))).FillWidth().Padding(8, 12).Background(p.DangerSoft).Border(1, p.Danger.Alpha(0.3)).AlignItems(ui.Center).Gap(8)
 				errRow.Children(func() {
 					ui.Text(c.Key("dnotify-err"), "读取通知规则失败："+a.detail.notifyRulesErr).FontSize(12.5).TextColor(p.DangerText).Grow(1)
@@ -213,7 +212,7 @@ func (a *App) detailNotifyTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						ui.Text(c.Key("dnotify-noch-d"), "先在设置页添加钉钉、企业微信、飞书机器人或自定义 Webhook，再回来配置规则").FontSize(12).TextColor(p.TextMuted).SingleLine()
 						if appBtn(c, p, "dnotify-go-settings", "去设置页配置", btnOpts{kind: btnPrimary, icon: iconSliders, small: true}).Clicked() {
 							a.navTab = 3
-							a.settingsTab = 1 // 通知渠道位于「通知」页签
+							a.settingsTab = 2 // 通知渠道位于「设置 → 通知」页签
 							a.invalidate()
 						}
 					})
@@ -240,9 +239,8 @@ func (a *App) detailNotifyTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						}
 					}
 				})
+				})
 			})
-		})
-	})
 }
 
 // detailNotifyRuleRow 单个事件的规则行（编辑态直接写回 detail.notifyRules）。

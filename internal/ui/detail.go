@@ -28,8 +28,12 @@ import (
 type detailState struct {
 	cfg model.DeployConfig // 当前详情页对应的配置（保存后会同步更新）
 
-	tab  int        // 当前页签：0=日志 1=配置详情 2=历史 3=定时任务 4=通知
-	form configForm // “配置详情”页签的可编辑表单
+	tab  int        // 当前页签：0=运行 1=配置 2=自动化 3=历史
+	form configForm // 「配置」页签的可编辑表单
+
+	// ---------- 「配置」页签：分组与未保存追踪 ----------
+	advOpen       bool   // 「高级设置」折叠区是否展开
+	dirtyBaseline string // 进入/保存时记录的编辑态签名，用于判断是否有未保存修改
 
 	// 从存储加载的关联数据
 	entries    []model.ArtifactEntry // 产物品目（只读展示）
@@ -81,9 +85,12 @@ type detailState struct {
 	selAnchor time.Time // 选区最后一次变化的时间（用于防抖）
 	selHint   string    // 工具栏提示，例如“已复制 42 字符”
 
-	// ---------- 定时任务页签状态 ----------
-	newCron         string // 新增任务的 cron 表达式
-	newSchedEnabled bool   // 新增任务是否启用
+	// ---------- 自动化页签状态（定时任务 + 日志源 + 通知规则） ----------
+	newCron        string // 自定义 Cron 表达式
+	newCronPreset  int    // 0=每天 1=每周 2=每小时 3=自定义
+	newCronTime    string // 每天/每周/每小时预设的时间 HH:MM
+	newCronWeekday int    // 每周预设的星期下标（0=周日）
+	newSchedEnabled bool  // 新增任务是否启用
 
 	// ---------- 通知页签状态 ----------
 	notifyRules    map[string]notifyRuleEdit // 事件 -> 可编辑规则（事件列表见 notify.AllEvents）
@@ -199,10 +206,11 @@ func (a *App) openDetail(cfg model.DeployConfig) {
 	a.detailOpen = true
 	a.detail = detailState{
 		cfg:             cfg,
-		tab:             0, // 默认先看日志页签
+		tab:             0, // 默认先看「运行」页签
 		form:            configToForm(cfg),
 		autoScroll:      true,
 		newSchedEnabled: true,
+		newCronTime:     "03:00",
 	}
 	a.initBuildOpts()
 	a.loadDetailGitBranch(cfg.ProjectDir)
@@ -213,19 +221,26 @@ func (a *App) openDetail(cfg model.DeployConfig) {
 
 	// 选定日志页要展示的运行：仅限当前配置自身的运行（优先正在运行的，否则最近一次）
 	a.ensureDeployRun()
+	// 进入页面时记录编辑态基线：未做任何编辑不显示保存条
+	a.detail.dirtyBaseline = a.detailDirtySignature()
 }
 
-// openNewConfig 打开空白配置详情页，默认停留在“配置详情”页签供用户填写。
-func (a *App) openNewConfig() {
-	blank := model.DeployConfig{
-		ID:          uuid.NewString(),
-		BuildType:   "maven",
-		MaxParallel: 1,
-		CreatedAt:   model.Now(),
-		UpdatedAt:   model.Now(),
-	}
-	a.openDetail(blank)
-	a.detail.tab = 1
+// detailDirtySignature 当前「配置」页签编辑态签名，用于判断是否存在未保存修改。
+func (a *App) detailDirtySignature() string {
+	return fmt.Sprintf("%#v|%#v|%#v|%s|%s", a.detail.form, a.detail.editEntries, a.detail.buildOpts, a.detail.javaJDK, a.detail.javaLang)
+}
+
+// detailConfigDirty 「配置」页签是否有未保存修改。
+func (a *App) detailConfigDirty() bool {
+	return a.detail.dirtyBaseline != "" && a.detailDirtySignature() != a.detail.dirtyBaseline
+}
+
+// discardDetailChanges 放弃「配置」页签未保存的修改，恢复到已保存状态。
+func (a *App) discardDetailChanges() {
+	a.detail.form = configToForm(a.detail.cfg)
+	a.initBuildOpts()
+	a.loadEntryForms()
+	a.detail.dirtyBaseline = a.detailDirtySignature()
 }
 
 // configSavedInSnapshot 判断配置是否已落库（列表快照中存在），用于禁用未保存配置的复制操作。
@@ -616,11 +631,9 @@ func (a *App) detailPage(c *ui.Context, t *ui.Theme) {
 		case 1:
 			a.detailConfigTab(c, t, p)
 		case 2:
-			a.detailHistoryTab(c, t, p)
+			a.detailAutomationTab(c, t, p)
 		case 3:
-			a.detailSchedulesTab(c, t, p)
-		case 4:
-			a.detailNotifyTab(c, t, p)
+			a.detailHistoryTab(c, t, p)
 		default:
 			a.detailLogsTab(c, t)
 		}
@@ -672,9 +685,8 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 			if appBtn(c, p, "dh-clone", "复制配置", btnOpts{kind: btnGhost, small: true, icon: iconCopy, disabled: !canClone, tip: cloneTip}).Clicked() {
 				a.cloneCurrentConfig()
 			}
-			if appBtn(c, p, "dh-viewlog", "部署过程 →", btnOpts{kind: btnGhost, small: true, tip: "查看当前配置的部署过程日志（与当前 run 对应）"}).Clicked() {
-				a.viewDeployLog()
-			}
+			// 「更多」：仅放删除配置（危险项）
+			a.detailMoreMenu(c, p, cfg)
 		})
 
 		ui.Box(c.Key("dh-divider")).FillWidth().Height(1).Background(p.Divider)
@@ -989,10 +1001,10 @@ func (a *App) detailRunStatus(cfgID, runID string) string {
 	return ""
 }
 
-// detailTabs 详情页的五个页签：日志 / 配置详情 / 历史 / 定时任务 / 通知。
+// detailTabs 配置页的四个页签：运行 / 配置 / 自动化 / 历史。
 // 采用下划线式页签（选中项加粗 + 底部强调色指示条），与操作按钮明显区分。
 func (a *App) detailTabs(c *ui.Context, t *ui.Theme, p appPalette) {
-	labels := []string{"日志", "配置详情", "历史", "定时任务", "通知"}
+	labels := []string{"运行", "配置", "自动化", "历史"}
 	tabs := ui.TabsBase(c.Key("detail-tabs"), &a.detail.tab, len(labels))
 	tabs.List.Gap(4).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		for i, label := range labels {
@@ -1338,6 +1350,8 @@ func (a *App) saveDetailConfig() {
 	a.initTargetSelection()
 	a.detail.form = configToForm(a.detail.cfg)
 	a.initBuildOpts()
+	a.loadEntryForms()
+	a.detail.dirtyBaseline = a.detailDirtySignature()
 	a.loadDetailGitBranch(a.detail.cfg.ProjectDir)
 	a.toast("配置已保存", true)
 }
@@ -1353,46 +1367,54 @@ func (a *App) detailField(c *ui.Context, t *ui.Theme, label string, build func()
 	})
 }
 
-// detailConfigTab “配置详情”页签：可编辑主配置字段 + 只读展示产物品目。
+// detailConfigTab 「配置」页签：基础 / 构建与部署 / 高级设置（折叠）+ 底部浮动保存条。
 func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 	f := &a.detail.form
 	cfg := a.detail.cfg
+	dirty := a.detailConfigDirty()
 
-	ui.Scroll(c.Key("detail-config-scroll")).Grow(1).FillWidth().Children(func() {
-		ui.Column(c.Key("detail-config-col")).FillWidth().Gap(14).Padding(0, 2, 12, 0).Children(func() {
-			// ===== 基础信息卡片 =====
-			basic := p.card(ui.Column(c.Key("dc-basic"))).FillWidth().Gap(12).Padding(18, 20)
-			basic.Children(func() {
-				sectionTitle(c, p, "dc-basic-head", "基础信息", "名称、项目目录与构建方式（按技术栈动态显示选项）", iconSliders)
-				a.detailField(c, t, "名称", func() ui.Element {
-					return ui.TextInput(c.Key("dc-name"), &f.Name).FillWidth()
-				})
-				a.detailField(c, t, "项目目录", func() ui.Element {
-					return ui.Row(c.Key("dc-dir-row")).Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.TextInput(c.Key("dc-dir"), &f.ProjectDir).Placeholder("本地项目根目录，例如 D:\\code\\my-app").Grow(1)
-						if appBtn(c, p, "dc-dir-browse", "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从文件夹选择项目目录（选择后自动识别技术栈）"}).Clicked() {
-							a.browseProjectDir(f)
-						}
-						if appBtn(c, p, "dc-dir-open", "打开", btnOpts{kind: btnSecondary, small: true, icon: iconExternal, disabled: strings.TrimSpace(f.ProjectDir) == "", tip: "在资源管理器中打开当前填写的项目目录"}).Clicked() {
-							a.openDetailProjectDir(f.ProjectDir)
-						}
-						if appBtn(c, p, "dc-dir-detect", "重新识别", btnOpts{kind: btnSecondary, small: true, tip: "扫描项目目录及最多 3 层子目录，识别 Gradle/Go/NPM/Python/Maven 并填入建议值"}).Clicked() {
-							a.detectProject()
-						}
+	// 待删除的条目 / 目标主机先记录，整帧渲染完再统一过滤，避免在渲染循环里直接缩容切片导致下标越界。
+	var dropEntryIDs []string
+	dropTargetHosts := map[string]map[string]bool{}
+
+	ui.Column(c.Key("detail-config-wrap")).Grow(1).FillWidth().Gap(10).Children(func() {
+		ui.Scroll(c.Key("detail-config-scroll")).Grow(1).FillWidth().Children(func() {
+			ui.Column(c.Key("detail-config-col")).FillWidth().Gap(14).Padding(0, 2, 12, 0).Children(func() {
+				// ===== 基础 =====
+				basic := p.card(ui.Column(c.Key("dc-basic"))).FillWidth().Gap(12).Padding(16, 18)
+				basic.Children(func() {
+					sectionTitle(c, p, "dc-basic-head", "基础", "", iconSliders)
+					a.detailField(c, t, "名称", func() ui.Element {
+						return ui.TextInput(c.Key("dc-name"), &f.Name).FillWidth()
+					})
+					a.detailField(c, t, "项目目录", func() ui.Element {
+						return ui.Row(c.Key("dc-dir-row")).Gap(10).AlignItems(ui.Center).Children(func() {
+							ui.TextInput(c.Key("dc-dir"), &f.ProjectDir).Placeholder("本地项目根目录，例如 D:\\code\\my-app").Grow(1)
+							if appBtn(c, p, "dc-dir-browse", "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从文件夹选择项目目录（选择后自动识别技术栈）"}).Clicked() {
+								a.browseProjectDir(f)
+							}
+							if appBtn(c, p, "dc-dir-open", "打开", btnOpts{kind: btnSecondary, small: true, icon: iconExternal, disabled: strings.TrimSpace(f.ProjectDir) == "", tip: "在资源管理器中打开当前填写的项目目录"}).Clicked() {
+								a.openDetailProjectDir(f.ProjectDir)
+							}
+							if appBtn(c, p, "dc-dir-detect", "重新识别", btnOpts{kind: btnSecondary, small: true, tip: "扫描项目目录及最多 3 层子目录，识别 Gradle/Go/NPM/Python/Maven 并填入建议值"}).Clicked() {
+								a.detectProject()
+							}
+						})
 					})
 				})
-				a.detailGitSection(c, t, p)
-				a.detailBuildSection(c, t, p)
-			})
 
-			// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====
-			// 待删除的条目 / 目标主机先记录，整帧渲染完再统一过滤，避免在渲染循环里直接缩容切片导致下标越界。
-			var dropEntryIDs []string
-			dropTargetHosts := map[string]map[string]bool{}
-			targetsCard := p.card(ui.Column(c.Key("dc-entries"))).FillWidth().Gap(12).Padding(18, 20)
-			targetsCard.Children(func() {
-				sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录；执行动作前还能再勾选本次要操作的目标", iconServer)
-				hosts := a.snapshotHosts()
+				// ===== 构建与部署 =====
+				buildDeploy := p.card(ui.Column(c.Key("dc-build-deploy"))).FillWidth().Gap(12).Padding(16, 18)
+				buildDeploy.Children(func() {
+					sectionTitle(c, p, "dc-bd-head", "构建与部署", "", iconPackage)
+					a.detailBuildSection(c, t, p)
+					ui.Box(c.Key("dc-targets-div")).FillWidth().Height(1).Background(p.Divider)
+
+				// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====
+				targetsCard := ui.Column(c.Key("dc-entries")).FillWidth().Gap(12)
+				targetsCard.Children(func() {
+					sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录", iconServer)
+					hosts := a.snapshotHosts()
 				if len(a.detail.editEntries) == 0 {
 					ui.Text(c.Key("dc-entries-empty"), "该配置还没有产物与目标主机，点击下方「新增产物」添加。").FontSize(12.5).TextColor(p.TextMuted)
 				}
@@ -1578,23 +1600,41 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						a.detail.editEntries = append(a.detail.editEntries, entryForm{ID: uuid.NewString(), Enabled: true, CommandPick: commandPick("", a.savedCommands)})
 					}
 				})
-				ui.Text(c.Key("dc-targets-hint"), "提示：保存配置后生效；动作按钮执行时还可勾选本次操作的目标。").FontSize(11.5).TextColor(p.TextMuted)
-			})
+				ui.Text(c.Key("dc-targets-hint"), "保存配置后生效；执行动作时还可勾选本次操作的目标。").FontSize(11.5).TextColor(p.TextMuted)
+				})
+				})
 
-			// 应用待删除：先过滤条目，再按条目过滤目标主机
-			a.applyEntryDrops(dropEntryIDs, dropTargetHosts)
+				// ===== 高级设置（折叠：Git 拉取与分支 / 插件步骤） =====
+				advanced := p.card(ui.Column(c.Key("dc-advanced"))).FillWidth().Padding(12, 16)
+				advanced.Children(func() {
+					ui.Collapsible(c.Key("dc-advanced-collapsible"), "高级设置：Git 拉取与分支 / 插件步骤", &a.detail.advOpen, func() {
+						ui.Column(c.Key("dc-advanced-body")).FillWidth().Gap(12).Padding(6, 0, 0, 0).Children(func() {
+							a.detailGitSection(c, t, p)
+							a.detailPluginStepsCard(c, p)
+						})
+					})
+				})
 
-			// ===== 插件步骤（构建后执行） =====
-			a.detailPluginStepsCard(c, p)
-
-			// ===== 底部保存区（与顶部操作栏的「保存配置」等效） =====
-			ui.Row(c.Key("dc-footer")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-				if appBtn(c, p, "dc-save", "保存配置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
-					a.saveDetailConfig()
-				}
-				ui.Text(c.Key("dc-updated"), "最后更新: "+cfg.UpdatedAt).FontSize(12).TextColor(p.TextMuted)
+				// 应用待删除：先过滤条目，再按条目过滤目标主机
+				a.applyEntryDrops(dropEntryIDs, dropTargetHosts)
 			})
 		})
+
+		// ===== 底部浮动保存条：仅在存在未保存修改时出现 =====
+		if dirty {
+			bar := ui.Row(c.Key("dc-save-bar")).FillWidth().AlignItems(ui.Center).Gap(10).Padding(10, 14).Radius(10).
+				Background(p.Surface).Border(1, p.Border).Shadow(0, 4, 14, 0, p.Shadow)
+			bar.Children(func() {
+				ui.Box(c.Key("dc-save-dot")).Size(6, 6).Radius(3).Background(p.Accent)
+				ui.Text(c.Key("dc-save-text"), "有未保存的修改").FontSize(12.5).TextColor(p.Text).Grow(1)
+				if appBtn(c, p, "dc-discard", "放弃", btnOpts{kind: btnGhost, small: true}).Clicked() {
+					a.discardDetailChanges()
+				}
+				if appBtn(c, p, "dc-save", "保存配置", btnOpts{kind: btnPrimary, small: true, icon: iconSave}).Clicked() {
+					a.saveDetailConfig()
+				}
+			})
+		}
 	})
 }
 
@@ -1772,71 +1812,186 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 	})
 }
 
-// ---------- “定时任务”页签 ----------
+// ---------- 「自动化」页签中的定时任务区 ----------
 
-// detailSchedulesTab “定时任务”页签：列出该配置的 cron 任务，支持新增 / 启停 / 删除。
+// cronWeekdayLabels 每周预设的星期选项（下标即 cron 周字段 0=周日）。
+var cronWeekdayLabels = []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+
+// detailSchedulesContent 定时任务区：预设（每天/每周/每小时/自定义）+ 已有一行一条。
 // 每次修改后都会发送 ReloadSchedulesCmd 让后台调度器重建任务表。
-func (a *App) detailSchedulesTab(c *ui.Context, t *ui.Theme, p appPalette) {
+func (a *App) detailSchedulesContent(c *ui.Context, t *ui.Theme, p appPalette) {
 	cfg := a.detail.cfg
+	if a.detail.newCronTime == "" {
+		a.detail.newCronTime = "03:00"
+	}
 
-	ui.Scroll(c.Key("detail-sched-scroll")).Grow(1).FillWidth().Children(func() {
-		ui.Column(c.Key("detail-sched-col")).FillWidth().Gap(12).Padding(0, 2, 12, 0).Children(func() {
-			// ---- 新增表单卡片 ----
-			addCard := p.card(ui.Column(c.Key("sched-add-card"))).FillWidth().Gap(12).Padding(18, 20)
-			addCard.Children(func() {
-				sectionTitle(c, p, "sched-add-head", "新增定时任务", "Cron 使用 6 段格式：秒 分 时 日 月 周，例如 0 0 3 * * * 表示每天 03:00:00 自动部署", iconPlus)
-				ui.Row(c.Key("sched-add-row")).AlignItems(ui.Center).Gap(12).Children(func() {
-					ui.TextInput(c.Key("sched-cron"), &a.detail.newCron).Placeholder("0 0 3 * * *").Width(280).Font("monospace").Padding(7, 10).Radius(8)
-					ui.Checkbox(c.Key("sched-enabled"), &a.detail.newSchedEnabled, "启用")
-					ui.Box(c.Key("sched-add-sp")).Grow(1)
-					if appBtn(c, p, "sched-add-btn", "添加定时任务", btnOpts{kind: btnPrimary, icon: iconPlus}).Clicked() {
-						a.addSchedule()
+	ui.Column(c.Key("detail-sched-col")).FillWidth().Gap(12).Children(func() {
+		// ---- 新增表单卡片 ----
+		addCard := p.card(ui.Column(c.Key("sched-add-card"))).FillWidth().Gap(12).Padding(16, 18)
+		addCard.Children(func() {
+			sectionTitle(c, p, "sched-add-head", "定时任务", "", iconPlus)
+			ui.Row(c.Key("sched-add-row")).AlignItems(ui.Center).Gap(12).Wrap().Children(func() {
+				presets := []string{"每天", "每周", "每小时", "自定义"}
+				for i, label := range presets {
+					i, label := i, label
+					active := a.detail.newCronPreset == i
+					btn := ui.ButtonBase(c.Key("sched-preset-"+strconv.Itoa(i))).Padding(5, 12).Radius(8).
+						Border(1, p.Border).Background(p.Control).TextColor(p.TextSecondary).FontSize(12.5)
+					if active {
+						btn.Background(p.AccentSoft).BorderColor(p.AccentBorder).TextColor(p.AccentTextSoft).FontWeight(600)
+					} else if btn.Hovered() {
+						btn.Background(p.ControlHover)
 					}
-				})
+					btn.Children(func() { ui.Text(c, label).FontSize(12.5).SingleLine() })
+					if btn.Clicked() {
+						a.detail.newCronPreset = i
+					}
+				}
+				switch a.detail.newCronPreset {
+				case 0, 1:
+					ui.TextInput(c.Key("sched-time"), &a.detail.newCronTime).Placeholder("HH:MM").Width(100).Padding(7, 10).Radius(8)
+					ui.Text(c.Key("sched-time-hint"), "时间（24 小时制）").FontSize(11.5).TextColor(p.TextMuted)
+					if a.detail.newCronPreset == 1 {
+						cur := cronWeekdayLabel(a.detail.newCronWeekday)
+						next := cur
+						ui.Select(c.Key("sched-weekday"), &next, cronWeekdayLabels).Width(110)
+						if next != cur {
+							for i, l := range cronWeekdayLabels {
+								if l == next {
+									a.detail.newCronWeekday = i
+									break
+								}
+							}
+						}
+					}
+				case 2:
+					ui.TextInput(c.Key("sched-time"), &a.detail.newCronTime).Placeholder("HH:MM，取分钟").Width(140).Padding(7, 10).Radius(8)
+					ui.Text(c.Key("sched-time-hint"), "每小时的第几分执行").FontSize(11.5).TextColor(p.TextMuted)
+				default:
+					ui.TextInput(c.Key("sched-cron"), &a.detail.newCron).Placeholder("0 0 3 * * *").Width(240).Font("monospace").Padding(7, 10).Radius(8)
+					ui.Text(c.Key("sched-cron-hint"), "6 段：秒 分 时 日 月 周").FontSize(11.5).TextColor(p.TextMuted)
+				}
+				ui.Checkbox(c.Key("sched-enabled"), &a.detail.newSchedEnabled, "启用")
+				ui.Box(c.Key("sched-add-sp")).Grow(1)
+				if appBtn(c, p, "sched-add-btn", "添加定时任务", btnOpts{kind: btnPrimary, small: true, icon: iconPlus}).Clicked() {
+					a.addSchedule()
+				}
 			})
-
-			// ---- 已有任务列表 ----
-			count := 0
-			for _, sch := range a.detail.schedules {
-				if sch.ConfigID != cfg.ID {
-					continue
-				}
-				count++
-				sch := sch // 拷贝一份供闭包使用
-				last := sch.LastRunAt
-				if last == "" {
-					last = "从未执行"
-				}
-				row := p.cardInteractive(ui.Row(c.Key("sched-"+sch.ID))).FillWidth().Padding(12, 16).Gap(12).AlignItems(ui.Center)
-				row.Children(func() {
-					cronBox := ui.Row(c.Key("sched-cron-box-"+sch.ID)).Padding(4, 10).Radius(8).Background(p.Control).Border(1, p.Border).AlignItems(ui.Center)
-					cronBox.Children(func() {
-						ui.Text(c.Key("sched-cron-"+sch.ID), sch.Cron).Font("monospace").FontSize(12.5).TextColor(p.Text).Width(170)
-					})
-					if sch.Enabled {
-						a.statusBadge(c, "sched-st-"+sch.ID, "success", "启用")
-					} else {
-						a.statusBadge(c, "sched-st-"+sch.ID, "", "已停用")
-					}
-					ui.Text(c.Key("sched-last-"+sch.ID), "上次执行: "+last).FontSize(12).TextColor(p.TextMuted).Grow(1).SingleLine()
-					// 启停切换
-					toggleLabel := "停用"
-					if !sch.Enabled {
-						toggleLabel = "启用"
-					}
-					if appBtn(c, p, "sched-toggle-"+sch.ID, toggleLabel, btnOpts{kind: btnSecondary, small: true}).Clicked() {
-						a.toggleSchedule(sch)
-					}
-					if appBtn(c, p, "sched-del-"+sch.ID, "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
-						a.deleteSchedule(sch)
-					}
-				})
-			}
-			if count == 0 {
-				ui.Text(c.Key("sched-empty"), "该配置还没有定时任务，可在上方添加第一条定时任务。").FontSize(12.5).TextColor(p.TextMuted).Padding(4, 2)
+			if preview, err := a.detailNewCron(); err == nil && preview != "" {
+				ui.Text(c.Key("sched-preview"), "将添加："+cronToHuman(preview)+"  （"+preview+"）").FontSize(11.5).TextColor(p.TextMuted)
 			}
 		})
+
+		// ---- 已有任务列表（一行一条） ----
+		count := 0
+		for _, sch := range a.detail.schedules {
+			if sch.ConfigID != cfg.ID {
+				continue
+			}
+			count++
+			sch := sch // 拷贝一份供闭包使用
+			last := sch.LastRunAt
+			if last == "" {
+				last = "从未执行"
+			}
+			row := p.cardInteractive(ui.Row(c.Key("sched-"+sch.ID))).FillWidth().Padding(10, 14).Gap(12).AlignItems(ui.Center)
+			row.Children(func() {
+				ui.Text(c.Key("sched-human-"+sch.ID), cronToHuman(sch.Cron)).FontSize(13).FontWeight(600).TextColor(p.Text).Shrink(0)
+				ui.Text(c.Key("sched-cron-"+sch.ID), sch.Cron).Font("monospace").FontSize(11.5).TextColor(p.TextMuted).Shrink(0).Tooltip("Cron 表达式")
+				if sch.Enabled {
+					statusIndicator(c, p, "sched-st-"+sch.ID, "success", "启用")
+				} else {
+					statusIndicator(c, p, "sched-st-"+sch.ID, "", "已停用")
+				}
+				ui.Text(c.Key("sched-last-"+sch.ID), "上次执行: "+last).FontSize(12).TextColor(p.TextMuted).Grow(1).SingleLine()
+				// 启停切换
+				toggleLabel := "停用"
+				if !sch.Enabled {
+					toggleLabel = "启用"
+				}
+				if appBtn(c, p, "sched-toggle-"+sch.ID, toggleLabel, btnOpts{kind: btnSecondary, small: true}).Clicked() {
+					a.toggleSchedule(sch)
+				}
+				if appBtn(c, p, "sched-del-"+sch.ID, "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
+					a.deleteSchedule(sch)
+				}
+			})
+		}
+		if count == 0 {
+			ui.Text(c.Key("sched-empty"), "该配置还没有定时任务，可在上方添加第一条。").FontSize(12.5).TextColor(p.TextMuted).Padding(4, 2)
+		}
 	})
+}
+
+func cronWeekdayLabel(i int) string {
+	if i < 0 || i >= len(cronWeekdayLabels) {
+		return cronWeekdayLabels[0]
+	}
+	return cronWeekdayLabels[i]
+}
+
+// detailNewCron 按当前新增表单（预设或自定义）生成 Cron 表达式；自定义时返回用户输入。
+func (a *App) detailNewCron() (string, error) {
+	switch a.detail.newCronPreset {
+	case 0, 1, 2:
+		raw := strings.TrimSpace(a.detail.newCronTime)
+		parts := strings.Split(raw, ":")
+		if len(parts) != 2 {
+			return "", fmt.Errorf("时间格式需为 HH:MM")
+		}
+		h, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		m, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+			return "", fmt.Errorf("时间格式需为 HH:MM（00:00–23:59）")
+		}
+		switch a.detail.newCronPreset {
+		case 0:
+			return fmt.Sprintf("0 %d %d * * *", m, h), nil
+		case 1:
+			return fmt.Sprintf("0 %d %d * * %d", m, h, a.detail.newCronWeekday), nil
+		default:
+			return fmt.Sprintf("0 %d * * * *", m), nil
+		}
+	default:
+		return strings.TrimSpace(a.detail.newCron), nil
+	}
+}
+
+// cronToHuman 把常见 6 段 Cron 翻译为「每天 03:00」「每周一 09:30」「每小时第 15 分」等可读文案；无法识别时原样返回。
+func cronToHuman(expr string) string {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 6 {
+		return strings.TrimSpace(expr)
+	}
+	sec, min, hour, dom, mon, dow := fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]
+	if !(sec == "0" || sec == "*") || mon != "*" {
+		return strings.TrimSpace(expr)
+	}
+	m, errM := strconv.Atoi(min)
+	if errM != nil || m < 0 || m > 59 {
+		return strings.TrimSpace(expr)
+	}
+	if hour == "*" && dom == "*" && dow == "*" {
+		if m == 0 {
+			return "每小时整点"
+		}
+		return fmt.Sprintf("每小时第 %d 分", m)
+	}
+	h, errH := strconv.Atoi(hour)
+	if errH != nil || h < 0 || h > 23 || dom != "*" {
+		return strings.TrimSpace(expr)
+	}
+	if dow == "*" {
+		return fmt.Sprintf("每天 %02d:%02d", h, m)
+	}
+	wd, errW := strconv.Atoi(dow)
+	if errW != nil || wd < 0 || wd > 7 {
+		return strings.TrimSpace(expr)
+	}
+	if wd == 7 {
+		wd = 0
+	}
+	return fmt.Sprintf("每%s %02d:%02d", cronWeekdayLabel(wd), h, m)
 }
 
 // addSchedule 校验并新增一条定时任务。
@@ -1844,7 +1999,11 @@ func (a *App) addSchedule() {
 	if a.writeBlocked() {
 		return
 	}
-	cronExpr := strings.TrimSpace(a.detail.newCron)
+	cronExpr, cerr := a.detailNewCron()
+	if cerr != nil {
+		a.toast(cerr.Error(), false)
+		return
+	}
 	if cronExpr == "" {
 		a.toast("请填写 Cron 表达式", false)
 		return

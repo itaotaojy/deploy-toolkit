@@ -12,7 +12,7 @@ import (
 
 // TestBuildTrayMenuSpec 托盘菜单描述：项顺序、复选项与分隔线符合设计。
 func TestBuildTrayMenuSpec(t *testing.T) {
-	wantLabels := []string{"打开主窗口", "暂停定时任务", "立即执行全部…", "退出"}
+	wantLabels := []string{"打开主窗口", "暂停定时任务", "部署全部…", "退出"}
 	wantActions := []trayAction{trayActShow, trayActTogglePause, trayActRunAll, trayActQuit}
 	for _, paused := range []bool{false, true} {
 		spec := buildTrayMenuSpec(paused)

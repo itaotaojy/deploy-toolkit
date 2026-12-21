@@ -22,6 +22,52 @@ const (
 	transferCommands dataTransferKind = "commands"
 )
 
+// popoverMenu 渲染「⋯ / 更多」按钮并挂一个下拉菜单；items 中每项为（文案, 图标, 回调）。
+// 菜单面板由 ui.PopoverBase 绘制在浮层里，点击外部 / Esc 自动关闭。
+func popoverMenu(c *ui.Context, p appPalette, key string, open *bool, items []menuDef, tip string) ui.Element {
+	anchor := appBtn(c, p, "more-btn-"+key, "更多", btnOpts{kind: btnGhost, small: true, tip: tip})
+	ui.PopoverBase(c, anchor, open, func(panel ui.Element) {
+		panel.Background(p.Surface).Border(1, p.Border).Radius(10).Shadow(0, 6, 18, 0, p.Shadow).Padding(6).Gap(2).MinWidth(150)
+		panel.Children(func() {
+			for _, it := range items {
+				it := it
+				b := ui.ButtonBase(c.Key("menu-item-" + key + "-" + it.label)).Padding(6, 10).Radius(6).Gap(8).
+					AlignItems(ui.Center).FillWidth().Background(ui.Transparent).TextColor(p.Text)
+				if b.Pressed() {
+					b.Background(p.ControlPressed)
+				} else if b.Hovered() {
+					b.Background(p.ControlHover)
+				}
+				if it.danger {
+					b.TextColor(p.DangerText)
+					if b.Hovered() {
+						b.Background(p.DangerSoft)
+					}
+				}
+				b.Children(func() {
+					if it.icon != nil {
+						ui.Icon(c, it.icon).FontSize(13)
+					}
+					ui.Text(c, it.label).FontSize(12.5).SingleLine().Grow(1)
+				})
+				if b.Clicked() {
+					*open = false
+					it.fn()
+				}
+			}
+		})
+	})
+	return anchor
+}
+
+// menuDef 下拉菜单一项。
+type menuDef struct {
+	label  string
+	icon   *ui.SVG
+	danger bool
+	fn     func()
+}
+
 // transferButtons 在对应页面渲染“导入 / 导出”两个小按钮。
 func (a *App) transferButtons(c *ui.Context, p appPalette, kind dataTransferKind) {
 	labels := map[dataTransferKind]struct{ importLabel, exportLabel string }{
