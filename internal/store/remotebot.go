@@ -420,6 +420,26 @@ func (s *Store) FindIMCommandLogByRun(runID string) (*model.IMCommandLog, error)
 	return &l, nil
 }
 
+// ListPendingIMCommandLogs 返回仍处于 accepted 状态的指令记录（用于应用重启后恢复/标记中断）。
+func (s *Store) ListPendingIMCommandLogs() ([]model.IMCommandLog, error) {
+	rows, err := s.db.Query(`SELECT id,bot_id,bot_name,provider,chat_id,chat_type,sender_id,sender_name,message_id,event_id,raw_text,command,args,config_id,run_id,branch,status,error,reply,created_at,finished_at
+		FROM im_command_logs WHERE status='accepted' ORDER BY created_at, rowid LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.IMCommandLog
+	for rows.Next() {
+		var l model.IMCommandLog
+		if err := rows.Scan(&l.ID, &l.BotID, &l.BotName, &l.Provider, &l.ChatID, &l.ChatType, &l.SenderID, &l.SenderName, &l.MessageID, &l.EventID,
+			&l.RawText, &l.Command, &l.Args, &l.ConfigID, &l.RunID, &l.Branch, &l.Status, &l.Error, &l.Reply, &l.CreatedAt, &l.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 // ClaimIMEvent 原子去重：首次见到返回 true；7 天前的旧记录先清理。
 func (s *Store) ClaimIMEvent(provider, key string) (bool, error) {
 	if key == "" {

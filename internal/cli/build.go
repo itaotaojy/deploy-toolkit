@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"deploy-toolkit-go/internal/build"
 )
@@ -27,7 +30,7 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	case "-h", "--help", "help":
 		fmt.Fprintln(stdout, `用法：dtk build <子命令> [选项]
 
-  detect [--dir D]        识别项目技术栈（Maven/Gradle/NPM/Go/Python），输出 JSON（与 GUI 识别一致）
+  detect [--dir D]        识别项目技术栈（Maven/Gradle/NPM/Go/Python）并附带 Git 仓库/当前分支信息，输出 JSON（与 GUI 识别一致）
   toolchains [--json] [--data-dir D]
                           探测本机工具链（Maven/Gradle/Go/Node/Python）并输出版本
 
@@ -74,10 +77,54 @@ func cmdBuildDetect(args []string, stdout, stderr io.Writer) int {
 		"dir":        abs,
 		"count":      len(cands),
 		"candidates": cands,
+		"git":        detectGitInfo(abs),
 	}
 	data, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Fprintln(stdout, string(data))
 	return 0
+}
+
+// detectGitInfo 探测目录所属 Git 仓库与当前分支/提交（设计 5.5 预留项）。
+// 未安装 git、非 Git 仓库等情况不视为命令失败，仅返回 isRepo=false 与原因。
+type gitDetectInfo struct {
+	IsRepo bool   `json:"isRepo"`
+	Root   string `json:"root,omitempty"`
+	Branch string `json:"branch,omitempty"`
+	Commit string `json:"commit,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func detectGitInfo(dir string) gitDetectInfo {
+	run := func(args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	inside, err := run("rev-parse", "--is-inside-work-tree")
+	if err != nil {
+		if _, lookErr := exec.LookPath("git"); lookErr != nil {
+			return gitDetectInfo{IsRepo: false, Error: "未安装 git 或不在 PATH 中"}
+		}
+		return gitDetectInfo{IsRepo: false}
+	}
+	if inside != "true" {
+		return gitDetectInfo{IsRepo: false}
+	}
+	info := gitDetectInfo{IsRepo: true}
+	if root, err := run("rev-parse", "--show-toplevel"); err == nil {
+		info.Root = filepath.ToSlash(root)
+	}
+	if branch, err := run("symbolic-ref", "--short", "-q", "HEAD"); err == nil && branch != "" {
+		info.Branch = branch
+	} else if name, err := run("rev-parse", "--abbrev-ref", "HEAD"); err == nil && name != "" {
+		info.Branch = name // 分离头指针时为 HEAD
+	}
+	if commit, err := run("rev-parse", "--short", "HEAD"); err == nil {
+		info.Commit = commit
+	}
+	return info
 }
 
 func cmdBuildToolchains(args []string, stdout, stderr io.Writer) int {

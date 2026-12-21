@@ -1,7 +1,7 @@
 # 远程打包机器人功能设计（飞书 / 钉钉）
 
 > 版本：v1.1（2026-12-21，移除微信/企业微信远程打包；新增 Git 拉取与切分支）
-> 状态：已实现（Iter 12，2026-12-21；Iter 12.1 补齐 P1 指令与体验细节）——实现记录见 `docs/ui-design.md` 10.8 节与 `docs/task-plan.md` Iter 12 / 12.1
+> 状态：已实现（Iter 12，2026-12-21；Iter 12.1 补齐 P1 指令与体验细节；Iter 12.2 补齐飞书卡片长连接回调、重启恢复、已删除配置标记与 `dtk bot` CLI）——实现记录见 `docs/ui-design.md` 10.8 节与 `docs/task-plan.md` Iter 12 / 12.1 / 12.2
 >
 > Iter 12.1 补充：「取消 / 日志 / 重新打包」已实现（`取消` 不受用户 10 秒限流限制；`日志` 返回最近 20 行且脱敏；`重新打包` 复用打包流程并支持可选分支）；仓库内新增 `StopRun` 回调；列表「测试」不再重载全部机器人；`buildOnly` 接入 Git 同步与项目目录锁；`gitsync` 增加 `.git/index.lock` 预检与 stderr 末尾摘要。`dtk bot` CLI 仍为后续项。
 > 关联：`docs/ui-design.md` 第 10 节、`docs/task-plan.md` Iter 12
@@ -156,7 +156,7 @@ type Provider interface {
 运行 ID：r-8f3a2c
 耗时：1 分 42 秒
 摘要：构建成功，产物 app.jar 已上传 2 台主机
-[查看日志]  [重新打包]  （P1，需配置对外地址或平台卡片回调）
+[查看日志]  [重新打包]  （Iter 12.2：飞书经长连接接收 card.action.trigger 回调，无需公网地址；钉钉本期不支持，见 provider_dingtalk.go 注释）
 ```
 
 失败时 `❌ 打包失败` 并附失败阶段（Git 同步 / 构建 / 部署）、错误摘要（最后 10 行日志，脱敏、截断 ≤1000 字）；取消时 `⏹ 已取消`。Git 同步失败时摘要明确给出原因（如「工作区有未提交修改：2 个文件」）。
@@ -185,7 +185,8 @@ type Provider interface {
 5. 解析配置/别名并校验配置授权；校验分支合法性及配置是否允许指定分支；检查该配置是否有 running 运行记录，有则拒绝（不排队）。
 6. 复用现有手动运行入口创建 `running` 记录并启动流水线：传入 `RunOptions{Branch, Trigger: feishu_bot|dingtalk_bot}`；写 `im_command_logs` 关联 `run_id` 与分支。
 7. 立即回复受理消息；Manager 订阅运行结束事件（与 `finalizeRun` 同一完成点），根据 `run_id` 查指令记录，向来源 `chat_id` 回复结果卡片。
-8. 桌面/服务重启恢复：已连接机器人自动重连；未完成的指令记录标记 `interrupted`，下次查询状态时按 run 实际状态展示。
+8. 桌面/服务重启恢复（Iter 12.2）：已连接机器人自动重连；启动后扫描仍为 `accepted` 的指令记录——关联 run 已结束的按实际状态补全并补发结果，关联 run 仍为 `running` 或记录缺失的结束运行并标记 `interrupted`；关联配置被删除的授权行在表单中标记「配置已删除」。
+9. 卡片快捷按钮（Iter 12.2，飞书）：结果卡片携带 `[查看日志]` / `[重新打包]` 按钮（`dtk_action` / `config_id` / `run_id` 写入按钮 value），飞书长连接回调 `card.action.trigger` 到达后校验操作者/配置授权，3 秒内返回 toast 并异步发送日志或触发重新打包。钉钉仅支持文字指令。
 
 ### 3.4 并发与幂等
 

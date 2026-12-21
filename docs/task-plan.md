@@ -135,3 +135,12 @@
 - [x] **T-R-11** UI 细节：机器人表单 Secret 密文输入与眼睛显隐；`ReloadRemoteBotsCmd` 增加 `Reconnect` 语义——列表「测试」只测试不重载其他机器人，保存并测试/重试连接只重连该机器人；补充 UI 单测；文档同步并提交 dev。
 
 > Iter 12.1 遗留（P1，未纳入）：`dtk bot` CLI。
+
+### Iter 12.2：远程机器人遗留补齐（已完成，2026-12-21）
+
+- [x] **T-R-12** 飞书结果卡片快捷按钮与长连接回调：`ReplyMessage.Actions` 渲染为飞书卡片 `action` 按钮（`[查看日志]` / `[重新打包]`），经飞书 WebSocket 长连接订阅 `card.action.trigger` 接收 `card.action.trigger` 回调，无需公网 IP/对外地址；Manager 在 3 秒内返回 toast，异步发送日志/触发重新打包并写指令记录（`command=logs` / `rebuild`），无权限/配置已删除/未知动作返回错误 toast。钉钉本期不支持，已在 `provider.go`/`provider_dingtalk.go` 注释写明原因与后续方案，发送结果卡片时忽略按钮。
+- [x] **T-R-13** 重启恢复：`Store.ListPendingIMCommandLogs` + `Manager.recoverPendingLogs`，应用启动后扫描仍为 `accepted` 的指令记录——运行中或丢失的标记 `interrupted`（运行中的跑批尽力结束为失败），已结束的按 run 状态补全 `completed_ok/completed_fail/cancelled` 并补发结果；机器人表单对已删除配置的授权行标记「配置已删除」，列表副标题显示「含 N 个已删除配置」且不计入可触发配置数，取消勾选保存即清理。
+- [x] **T-R-14** CLI 补齐：新增 `dtk bot list|enable|disable|test|logs`（支持 `--json` / `--data-dir` / `--status` / `--bot` / `--limit`）；`dtk build detect` 输出 `git` 字段（`isRepo` / `root` / `branch` / `commit`，非仓库或未安装 git 不报错）。
+- [x] **T-R-15** 测试与文档：`iter122_test.go`（飞书卡片 JSON/按钮值归一化、Manager 卡片动作与权限、重启恢复）、`cli/bot_test.go`、`remotebot_ui_test.go` 已删除配置标记；`docs/ui-design.md` 10.8、`docs/remote-build-bot-design.md` 状态同步；显式包列表 `gofmt/vet/test` 通过后提交 `dev`。
+
+> 手工验收项：飞书开放平台「事件与回调 → 回调配置」选择「使用长连接接收回调」并订阅 `card.action.trigger`，使用真实应用凭据点击结果卡片按钮验证；钉钉仍使用文字指令。

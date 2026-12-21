@@ -22,6 +22,54 @@ func TestSplitAllowEntries(t *testing.T) {
 	}
 }
 
+func TestRemoteBotDeletedConfigMarker(t *testing.T) {
+	app := newInteractionApp(t)
+	if err := app.store.UpsertConfig(&model.DeployConfig{ID: "keep-cfg", Name: "保留配置"}); err != nil {
+		t.Fatal(err)
+	}
+	bot := &model.IMBot{ID: "b-delcfg", Provider: "feishu", Name: "旧机器人", Enabled: true, AllowedUsers: []string{"ou_1"}}
+	if err := app.store.SaveIMBot(bot, map[string]string{"app_id": "cli_abc", "app_secret": "sec"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.store.SaveIMBotConfigs(bot.ID, []model.IMBotConfig{
+		{BotID: bot.ID, ConfigID: "keep-cfg", Alias: "keep", Enabled: true},
+		{BotID: bot.ID, ConfigID: "deleted-cfg", Enabled: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.loadRemoteBots()
+	fresh, err := app.store.GetIMBot(bot.ID)
+	if err != nil || fresh == nil {
+		t.Fatalf("GetIMBot: %v", err)
+	}
+	app.openEditRemoteBot(*fresh)
+	var deletedIdx = -1
+	for i := range app.remoteBotForm.ConfigRows {
+		r := app.remoteBotForm.ConfigRows[i]
+		switch r.ConfigID {
+		case "deleted-cfg":
+			deletedIdx = i
+			if !r.Deleted || !r.Selected || r.Name != "" {
+				t.Errorf("deleted row = %+v", r)
+			}
+		case "keep-cfg":
+			if r.Deleted || !r.Selected {
+				t.Errorf("keep row = %+v", r)
+			}
+		}
+	}
+	if deletedIdx < 0 {
+		t.Fatalf("编辑表单应保留已删除配置的授权行: %+v", app.remoteBotForm.ConfigRows)
+	}
+	// 取消勾选已删除配置并保存 -> 授权行被清理
+	app.remoteBotForm.ConfigRows[deletedIdx].Selected = false
+	app.saveRemoteBotForm(false)
+	auths, _ := app.store.ListIMBotConfigs(bot.ID)
+	if len(auths) != 1 || auths[0].ConfigID != "keep-cfg" {
+		t.Errorf("auths after cleanup = %+v (formOpen=%v errs=%v toast=%q)", auths, app.remoteBotFormOpen, app.remoteBotFormErrs, app.toastText)
+	}
+}
+
 func TestSaveRemoteBotFormValidationAndPersist(t *testing.T) {
 	app := newInteractionApp(t)
 	app.remoteBotsLoaded = true

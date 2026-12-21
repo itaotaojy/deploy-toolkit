@@ -294,6 +294,7 @@ type remoteBotForm struct {
 type remoteBotCfgRow struct {
 	ConfigID       string
 	Name           string
+	Deleted        bool // 授权配置已被删除（仅编辑旧机器人时出现，用于提示并可取消勾选）
 	GitEnabled     bool
 	GitAllowBranch bool
 	Selected       bool

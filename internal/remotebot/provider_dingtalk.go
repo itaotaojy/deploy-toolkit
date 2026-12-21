@@ -21,6 +21,7 @@ import (
 const defaultDingTalkAPIBaseURL = "https://api.dingtalk.com"
 
 // DingTalkProvider 钉钉企业内部机器人 Stream 模式适配器。
+// 仅实现消息收发；卡片回调快捷按钮本期不支持（原因见 SendReply 注释），未实现 CardActionReceiver。
 type DingTalkProvider struct {
 	bot     model.IMBot
 	secrets map[string]string
@@ -213,6 +214,13 @@ func (p *DingTalkProvider) TestConnection(ctx context.Context) error {
 }
 
 // SendReply 优先使用 sessionWebhook 回复；失效时降级为开放平台机器人消息接口。
+//
+// 注意：钉钉暂不支持结果卡片上的回调快捷按钮（ReplyMessage.Actions 会被忽略）：
+// 钉钉普通 markdown / ActionCard(URL 跳转) 消息无法携带回传交互按钮，要实现需要改用
+// 「互动卡片」：在钉钉卡片平台创建并发布卡片模板、按钮事件设为「回传请求」、
+// 回调方式选 Stream（callbackType=STREAM），并在本适配器的 StreamClient 上注册
+// /v1.0/card/instances/callback 回调后响应点击。本期先只做飞书长连接卡片回调，钉钉保持
+// 文字指令（日志 <配置> / 重新打包 <配置>）作为替代，后续迭代再补齐。
 func (p *DingTalkProvider) SendReply(ctx context.Context, to IncomingMessage, msg ReplyMessage) error {
 	if strings.TrimSpace(to.ReplyCtx) != "" {
 		if err := p.sendViaWebhook(ctx, to.ReplyCtx, msg); err == nil {

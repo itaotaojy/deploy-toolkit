@@ -92,13 +92,125 @@ func (m *Manager) emit(e events.UiEvent) {
 	}
 }
 
-// Start 启动所有已启用的机器人，并清理过期的去重/日志数据。
+// Start 启动所有已启用的机器人，清理过期数据，并恢复上次进程遗留的 accepted 指令记录。
+// 恢复扫描在启动机器人之前同步完成，避免刚受理的新指令被误判为重启遗留；补发通知在连接建立后异步进行。
 func (m *Manager) Start() {
 	if m.Store == nil {
 		return
 	}
 	go m.Store.CleanupIMData()
+	notices := m.recoverPendingLogs()
 	m.Reload()
+	if len(notices) > 0 {
+		go m.sendRecoveryNotices(notices)
+	}
+}
+
+// recoveryNotice 是重启恢复后需要向原会话补发的结果通知。
+type recoveryNotice struct {
+	log   model.IMCommandLog
+	reply ReplyMessage
+}
+
+// sendRecoveryNotices 在机器人连接建立后尽力补发恢复通知；发送失败仅记日志。
+func (m *Manager) sendRecoveryNotices(notices []recoveryNotice) {
+	for _, n := range notices {
+		rt := m.runtimeFor(n.log.BotID)
+		if rt == nil {
+			continue
+		}
+		to := IncomingMessage{Provider: n.log.Provider, ChatID: n.log.ChatID, ChatType: n.log.ChatType, SenderID: n.log.SenderID, SenderName: n.log.SenderName, MessageID: n.log.MessageID, EventID: n.log.EventID, Addressed: true}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		m.sendReply(ctx, rt, to, n.reply)
+		cancel()
+	}
+}
+
+// recoverPendingLogs 应用重启后扫描仍处于 accepted 的指令记录：
+//   - 关联运行已结束（成功/失败/取消）：补全指令记录状态，并尽力向原会话补发结果；
+//   - 关联运行仍标记 running 或记录丢失：进程重启后不可能还有活跃构建，标记为 interrupted 并尽力通知。
+func (m *Manager) recoverPendingLogs() []recoveryNotice {
+	logs, err := m.Store.ListPendingIMCommandLogs()
+	if err != nil {
+		slog.Warn("扫描待恢复远程指令记录失败", "err", err)
+		return nil
+	}
+	var notices []recoveryNotice
+	for i := range logs {
+		l := logs[i]
+		status := "interrupted"
+		errMsg := ""
+		reply := ReplyMessage{Title: "⚠️ 打包任务已中断", Text: "应用重启导致上次打包任务状态丢失，请重新发送「打包 配置名」。", Tone: "error"}
+		if strings.TrimSpace(l.RunID) != "" {
+			if run, rerr := m.Store.GetRun(l.RunID); rerr == nil && run != nil {
+				cfg := m.configByID(l.ConfigID)
+				display := "未知配置"
+				if cfg != nil {
+					display = cfg.Name
+					if acs, _ := m.Store.ListIMBotConfigs(l.BotID); len(acs) > 0 {
+						for _, ac := range acs {
+							if ac.ConfigID == cfg.ID && ac.Alias != "" {
+								display = ac.Alias
+								break
+							}
+						}
+					}
+				}
+				switch run.Status {
+				case "running":
+					// 进程刚启动，不可能还有存活的构建任务：结束该运行并标记中断。
+					_ = m.Store.FinishRun(run.ID, false, "应用重启，任务已中断")
+					errMsg = "应用重启，任务已中断"
+					reply = ReplyMessage{Title: fmt.Sprintf("⚠️ 打包已中断：%s", display), Text: fmt.Sprintf("⚠️ 打包已中断：%s\n应用重启，运行 ID：%s 的任务已中断，请重新发送「打包 配置名」。", display, run.ID), Tone: "error"}
+				default:
+					ok := run.Status == "success"
+					status = "completed_fail"
+					if ok {
+						status = "completed_ok"
+					}
+					if isCancelledResult(run.Summary) {
+						status = "cancelled"
+					}
+					duration := formatDuration(run.StartedAt, run.FinishedAt, m.now())
+					title := fmt.Sprintf("❌ 打包失败：%s", display)
+					tone := "error"
+					if status == "completed_ok" {
+						title = fmt.Sprintf("✅ 打包成功：%s", display)
+						tone = "success"
+					} else if status == "cancelled" {
+						title = fmt.Sprintf("⏹ 已取消：%s", display)
+					}
+					body := title + "\n" + resultDetail(run.Branch, run.CommitSHA, run.ID, duration, run.Summary)
+					reply = ReplyMessage{Title: title, Text: body, Tone: tone}
+					if !ok && status != "cancelled" {
+						errMsg = truncate(strings.TrimSpace(run.Summary), 500)
+					}
+				}
+			} else {
+				errMsg = "关联的运行记录不存在"
+				reply = ReplyMessage{Title: "⚠️ 打包任务已中断", Text: fmt.Sprintf("找不到运行 ID：%s 的记录（应用可能已重启），请重新发送「打包 配置名」。", l.RunID), Tone: "error"}
+			}
+		} else {
+			errMsg = "未关联运行记录"
+		}
+		_ = m.Store.UpdateIMCommandLog(l.ID, status, l.RunID, errMsg, reply.Text, model.Now())
+		notices = append(notices, recoveryNotice{log: l, reply: reply})
+	}
+	return notices
+}
+
+func (m *Manager) configByID(configID string) *model.DeployConfig {
+	cfgs, err := m.Store.ListConfigs()
+	if err != nil {
+		return nil
+	}
+	for i := range cfgs {
+		if cfgs[i].ID == configID {
+			c := cfgs[i]
+			return &c
+		}
+	}
+	return nil
 }
 
 // Reload 按最新配置重启全部机器人（停掉旧的，再启动已启用的）。
@@ -234,6 +346,12 @@ func (m *Manager) startBot(bot model.IMBot) {
 		m.emit(events.RemoteBotStatus{BotID: bot.ID, Status: status, LastError: errMsg, LastConnectedAt: connectedAt})
 	}
 	rt.provider = factory(bot, secrets, m.options())
+	// 支持卡片快捷按钮回调的平台（当前仅飞书长连接）注册处理器；钉钉未实现该接口。
+	if recv, ok := rt.provider.(CardActionReceiver); ok {
+		recv.SetCardActionHandler(func(req CardActionRequest) CardActionResponse {
+			return m.handleCardAction(bot.ID, req)
+		})
+	}
 	m.mu.Lock()
 	m.running[bot.ID] = rt
 	m.mu.Unlock()
@@ -680,33 +798,34 @@ func commandArgs(raw string) string {
 	return strings.TrimSpace(rest)
 }
 
-func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) {
+// handleBuild 处理「打包」与「重新打包」指令；返回是否已成功受理并触发流水线。
+func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingMessage, raw string, cmd Command) bool {
 	bot := rt.bot
 	if !m.checkAccess(ctx, rt, msg, cmd) {
-		return
+		return false
 	}
 	if !m.allowRate(bot.ID, msg.SenderID) {
 		m.replyRejected(ctx, rt, msg, cmd, "", "", "指令过于频繁，请 10 秒后再试。")
-		return
+		return false
 	}
 	ac, cfg, errMsg := m.resolveConfig(bot, cmd.ConfigArg)
 	if errMsg != "" {
 		m.replyRejected(ctx, rt, msg, cmd, "", "", errMsg)
-		return
+		return false
 	}
 	branch := ""
 	if cmd.BranchSpecified {
 		if err := gitsync.ValidateBranch(cmd.Branch); err != nil {
 			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, "分支名不合法，请使用如 main、release/1.2 的分支名。")
-			return
+			return false
 		}
 		if !cfg.GitEnabled {
 			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」未启用 Git 同步，不支持指定分支。", cmd.ConfigArg))
-			return
+			return false
 		}
 		if !cfg.GitAllowBranchOverride {
 			m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」不允许通过指令指定分支，请直接发送「打包 配置名」使用默认分支。", cmd.ConfigArg))
-			return
+			return false
 		}
 		branch = cmd.Branch
 	}
@@ -715,7 +834,7 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 		for _, r := range runs {
 			if r.Status == "running" {
 				m.replyRejected(ctx, rt, msg, cmd, "", cfg.ID, fmt.Sprintf("配置「%s」正在运行（运行 ID：%s），请等待完成后再试。", cmd.ConfigArg, r.ID))
-				return
+				return false
 			}
 		}
 	}
@@ -734,17 +853,17 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 	}
 	if m.Trigger == nil {
 		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, "机器人暂时不可用，请稍后重试或查看应用日志。")
-		return
+		return false
 	}
 	runID, err := m.Trigger(cfg.ID, branch, bot.Provider+"_bot")
 	if err != nil {
 		msgErr := "触发打包失败：" + err.Error()
 		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, msgErr)
-		return
+		return false
 	}
 	if runID == "" {
 		m.replyRejected(ctx, rt, msg, cmd, l.ID, cfg.ID, "机器人暂时不可用，请稍后重试或查看应用日志。")
-		return
+		return false
 	}
 	// 先登记 pending，防止极快完成的运行在记录补齐 run_id 前触发 OnRunFinished。
 	m.mu.Lock()
@@ -770,6 +889,7 @@ func (m *Manager) handleBuild(ctx context.Context, rt *botRuntime, msg IncomingM
 	_ = m.Store.UpdateIMCommandLog(l.ID, "accepted", runID, "", ack, "")
 	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "已受理打包", Text: ack, Tone: "info"})
 	m.emit(events.DeployStarted{RunID: runID, ConfigID: cfg.ID})
+	return true
 }
 
 // handleCancel 处理「取消 <配置或别名>」：中止该配置当前运行中的任务。
@@ -837,10 +957,17 @@ func (m *Manager) handleLogs(ctx context.Context, rt *botRuntime, msg IncomingMe
 	if ac.Alias != "" {
 		display = ac.Alias
 	}
+	m.sendReply(ctx, rt, msg, m.buildLogsReply(&cfg, display))
+}
+
+// buildLogsReply 构造最近一次运行的日志尾部回复（命令行与卡片按钮共用）。
+func (m *Manager) buildLogsReply(cfg *model.DeployConfig, display string) ReplyMessage {
+	if cfg == nil {
+		return ReplyMessage{Title: "运行日志", Text: "配置不存在。", Tone: "error"}
+	}
 	runs, _ := m.Store.ListRunsByConfig(cfg.ID, 1)
 	if len(runs) == 0 {
-		m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: fmt.Sprintf("配置「%s」暂无运行记录。", cfg.Name), Tone: "info"})
-		return
+		return ReplyMessage{Title: "运行日志 · " + display, Text: fmt.Sprintf("配置「%s」暂无运行记录。", cfg.Name), Tone: "info"}
 	}
 	r := runs[0]
 	head := []string{
@@ -856,8 +983,7 @@ func (m *Manager) handleLogs(ctx context.Context, rt *botRuntime, msg IncomingMe
 	head = append(head, "运行 ID："+r.ID, "开始："+r.StartedAt)
 	if strings.TrimSpace(r.LogPath) == "" {
 		head = append(head, "", "日志：日志文件不存在或已被清理。")
-		m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"})
-		return
+		return ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"}
 	}
 	tail, err := readLogTail(r.LogPath, 20)
 	if err != nil || strings.TrimSpace(tail) == "" {
@@ -866,11 +992,95 @@ func (m *Manager) handleLogs(ctx context.Context, rt *botRuntime, msg IncomingMe
 			reason = "读取日志失败：" + sanitizeErr(err.Error())
 		}
 		head = append(head, "", "日志："+reason)
-		m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"})
-		return
+		return ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"}
 	}
 	head = append(head, "", "日志尾部（最近 20 行）：", "```\n"+tail+"\n```")
-	m.sendReply(ctx, rt, msg, ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"})
+	return ReplyMessage{Title: "运行日志 · " + display, Text: strings.Join(head, "\n"), Tone: "info"}
+}
+
+// handleCardAction 处理飞书结果卡片上的快捷按钮点击（card.action.trigger 长连接回调）。
+// 飞书要求 3 秒内响应，因此这里只做权限校验并立即返回 toast，实际发消息/触发流水线放到 goroutine。
+func (m *Manager) handleCardAction(botID string, req CardActionRequest) CardActionResponse {
+	fail := func(msg string) CardActionResponse { return CardActionResponse{Toast: msg, ToastType: "error"} }
+	rt := m.runtimeFor(botID)
+	if rt == nil {
+		return fail("机器人未连接，请稍后重试")
+	}
+	bot := rt.bot
+	if !bot.AllowAll && !containsFold(bot.AllowedUsers, req.OpenID) && !containsFold(bot.AllowedChats, req.ChatID) {
+		return fail("你还没有权限操作该机器人")
+	}
+	cfg, alias, ok := m.authorizedConfigByID(bot, req.ConfigID)
+	if !ok {
+		return fail("该配置已删除或未授权给本机器人")
+	}
+	display := cfg.Name
+	if alias != "" {
+		display = alias
+	}
+	chatType := "p2p"
+	if containsFold(bot.AllowedChats, req.ChatID) {
+		chatType = "group"
+	}
+	switch req.Action {
+	case "logs":
+		msg := IncomingMessage{Provider: bot.Provider, ChatID: req.ChatID, ChatType: chatType, SenderID: req.OpenID, SenderName: req.OpenID, MessageID: req.MessageID, EventID: req.MessageID, Text: "[卡片] 查看日志 " + display, Addressed: true}
+		reply := m.buildLogsReply(cfg, display)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			l := logBase(bot, msg)
+			l.Command, l.ConfigID, l.Status, l.Reply, l.FinishedAt = "logs", cfg.ID, "completed_ok", reply.Text, model.Now()
+			if req.RunID != "" {
+				l.RunID = req.RunID
+			}
+			if err := m.Store.InsertIMCommandLog(l); err != nil {
+				slog.Warn("写入远程指令记录失败", "err", err)
+			}
+			m.sendReply(ctx, rt, msg, reply)
+		}()
+		return CardActionResponse{Toast: "已发送最新运行日志", ToastType: "success"}
+	case "rebuild":
+		raw := "重新打包 " + cfg.Name
+		msg := IncomingMessage{Provider: bot.Provider, ChatID: req.ChatID, ChatType: chatType, SenderID: req.OpenID, SenderName: req.OpenID, MessageID: req.MessageID, EventID: req.MessageID, Text: raw, Addressed: true}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			m.handleBuild(ctx, rt, msg, raw, Command{Name: "rebuild", ConfigArg: cfg.Name})
+		}()
+		return CardActionResponse{Toast: "已提交重新打包，请查看会话回复", ToastType: "success"}
+	default:
+		return fail("暂不支持该操作")
+	}
+}
+
+// authorizedConfigByID 按配置 ID 校验机器人授权并返回配置与别名。
+func (m *Manager) authorizedConfigByID(bot model.IMBot, configID string) (*model.DeployConfig, string, bool) {
+	acList, err := m.Store.ListIMBotConfigs(bot.ID)
+	if err != nil {
+		return nil, "", false
+	}
+	alias, allowed := "", false
+	for _, ac := range acList {
+		if ac.ConfigID == configID && ac.Enabled {
+			alias, allowed = ac.Alias, true
+			break
+		}
+	}
+	if !allowed {
+		return nil, "", false
+	}
+	cfgs, err := m.Store.ListConfigs()
+	if err != nil {
+		return nil, "", false
+	}
+	for i := range cfgs {
+		if cfgs[i].ID == configID {
+			c := cfgs[i]
+			return &c, alias, true
+		}
+	}
+	return nil, "", false
 }
 
 // OnRunFinished 流水线完成回调：回复来源会话并更新指令记录。
@@ -951,6 +1161,13 @@ func (m *Manager) OnRunFinished(runID string, ok bool, config *model.DeployConfi
 	default:
 		title := fmt.Sprintf("❌ 打包失败：%s（配置：%s）", display, configName)
 		reply = ReplyMessage{Title: title, Text: title + "\n" + resultDetail(branch, commit, runID, duration, result), Tone: "error"}
+	}
+	// 结果卡片快捷按钮：飞书渲染为长连接回调按钮；钉钉忽略（不支持，见 ReplyAction 注释）。
+	if config != nil && config.ID != "" {
+		reply.Actions = []ReplyAction{
+			{Key: "logs", Label: "查看日志", ConfigID: config.ID, RunID: runID},
+			{Key: "rebuild", Label: "重新打包", ConfigID: config.ID, RunID: runID},
+		}
 	}
 	errMsg := ""
 	if status != "completed_ok" {

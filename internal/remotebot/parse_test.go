@@ -269,11 +269,16 @@ func TestDingTalkNormalize(t *testing.T) {
 // ---------- Manager ----------
 
 type fakeProvider struct {
-	mu      sync.Mutex
-	onMsg   func(IncomingMessage)
-	onStat  func(status, errMsg string)
-	replies chan ReplyMessage
-	stopped bool
+	mu            sync.Mutex
+	onMsg         func(IncomingMessage)
+	onStat        func(status, errMsg string)
+	replies       chan ReplyMessage
+	stopped       bool
+	actionHandler func(CardActionRequest) CardActionResponse
+}
+
+func (f *fakeProvider) SetCardActionHandler(h func(CardActionRequest) CardActionResponse) {
+	f.actionHandler = h
 }
 
 func (f *fakeProvider) Start(_ context.Context, onMessage func(IncomingMessage), onStatus func(status, errMsg string)) error {
@@ -355,6 +360,9 @@ func TestManagerBuildFlow(t *testing.T) {
 	done := waitReply(t, fake.replies)
 	if !strings.Contains(done.Text, "打包成功") || !strings.Contains(done.Text, "release/1.2") || !strings.Contains(done.Text, "a1b2c3d") {
 		t.Errorf("done = %+v", done)
+	}
+	if len(done.Actions) != 2 || done.Actions[0].Key != "logs" || done.Actions[1].Key != "rebuild" || done.Actions[0].ConfigID != "c1" || done.Actions[0].RunID != runID {
+		t.Errorf("done actions = %+v", done.Actions)
 	}
 	logs, _ = s.ListIMCommandLogs("ok", 10)
 	if len(logs) != 1 || logs[0].Status != "completed_ok" || logs[0].RunID != runID {

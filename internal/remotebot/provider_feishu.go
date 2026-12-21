@@ -14,6 +14,7 @@ import (
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkdispatcher "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
@@ -32,6 +33,8 @@ type FeishuProvider struct {
 	cli      *larkws.Client
 	token    string
 	tokenExp time.Time
+	actionMu sync.Mutex
+	onAction func(CardActionRequest) CardActionResponse
 }
 
 // NewFeishuProvider 创建飞书适配器。
@@ -53,6 +56,21 @@ func (p *FeishuProvider) httpClient() *http.Client {
 func (p *FeishuProvider) appID() string     { return strings.TrimSpace(p.secrets["app_id"]) }
 func (p *FeishuProvider) appSecret() string { return strings.TrimSpace(p.secrets["app_secret"]) }
 
+// SetCardActionHandler 注册卡片按钮回调处理器（card.action.trigger 长连接回调）。
+// 需要在飞书开发者后台「事件与回调 → 回调配置」选择「使用长连接接收回调」并订阅 card.action.trigger；
+// 否则点击按钮不会被推送到本机（也不需要公网回调地址）。
+func (p *FeishuProvider) SetCardActionHandler(handler func(CardActionRequest) CardActionResponse) {
+	p.actionMu.Lock()
+	p.onAction = handler
+	p.actionMu.Unlock()
+}
+
+func (p *FeishuProvider) cardActionHandler() func(CardActionRequest) CardActionResponse {
+	p.actionMu.Lock()
+	defer p.actionMu.Unlock()
+	return p.onAction
+}
+
 // Start 建立飞书长连接；连接状态通过 onStatus 回调。
 func (p *FeishuProvider) Start(ctx context.Context, onMessage func(IncomingMessage), onStatus func(status, errMsg string)) error {
 	appID, appSecret := p.appID(), p.appSecret()
@@ -64,6 +82,27 @@ func (p *FeishuProvider) Start(ctx context.Context, onMessage func(IncomingMessa
 			onMessage(msg)
 		}
 		return nil
+	})
+	// 卡片快捷按钮回调：与消息事件共用同一条长连接（无需公网地址）。
+	// 钉钉不实现该能力（互动卡片模板 + Stream 回调，本期不做）。
+	dispatcher.OnP2CardActionTrigger(func(ctx context.Context, ev *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
+		req, ok := NormalizeFeishuCardAction(ev)
+		if !ok {
+			return &larkcallback.CardActionTriggerResponse{Toast: &larkcallback.Toast{Type: "error", Content: "暂不支持该操作"}}, nil
+		}
+		req.BotID, req.Provider = p.bot.ID, "feishu"
+		var resp CardActionResponse
+		if h := p.cardActionHandler(); h != nil {
+			resp = h(req)
+		}
+		ttype := strings.TrimSpace(resp.ToastType)
+		if ttype == "" {
+			ttype = "info"
+		}
+		if resp.Toast == "" {
+			resp.Toast = "已处理"
+		}
+		return &larkcallback.CardActionTriggerResponse{Toast: &larkcallback.Toast{Type: ttype, Content: resp.Toast}}, nil
 	})
 	cli := larkws.NewClient(appID, appSecret,
 		larkws.WithEventHandler(dispatcher),
@@ -199,6 +238,46 @@ func NormalizeFeishuEvent(ev *larkim.P2MessageReceiveV1) (IncomingMessage, bool)
 	}, true
 }
 
+// NormalizeFeishuCardAction 解析飞书 card.action.trigger 回调为统一的按钮动作请求。
+// 按钮 value 约定：{"dtk_action":"logs|rebuild","config_id":"...","run_id":"..."}。
+func NormalizeFeishuCardAction(ev *larkcallback.CardActionTriggerEvent) (CardActionRequest, bool) {
+	if ev == nil || ev.Event == nil || ev.Event.Action == nil || ev.Event.Operator == nil {
+		return CardActionRequest{}, false
+	}
+	val := ev.Event.Action.Value
+	str := func(k string) string {
+		if val == nil {
+			return ""
+		}
+		switch v := val[k].(type) {
+		case string:
+			return strings.TrimSpace(v)
+		case fmt.Stringer:
+			return strings.TrimSpace(v.String())
+		default:
+			return ""
+		}
+	}
+	action := strings.ToLower(str("dtk_action"))
+	if action != "logs" && action != "rebuild" {
+		return CardActionRequest{}, false
+	}
+	req := CardActionRequest{
+		OpenID:   strings.TrimSpace(ev.Event.Operator.OpenID),
+		Action:   action,
+		ConfigID: str("config_id"),
+		RunID:    str("run_id"),
+	}
+	if ev.Event.Context != nil {
+		req.MessageID = strings.TrimSpace(ev.Event.Context.OpenMessageID)
+		req.ChatID = strings.TrimSpace(ev.Event.Context.OpenChatID)
+	}
+	if req.OpenID == "" || req.ConfigID == "" {
+		return CardActionRequest{}, false
+	}
+	return req, true
+}
+
 func (p *FeishuProvider) tenantToken(ctx context.Context, force bool) (string, error) {
 	p.mu.Lock()
 	if !force && p.token != "" && time.Now().Before(p.tokenExp) {
@@ -313,14 +392,38 @@ func feishuCard(msg ReplyMessage) map[string]any {
 	if title == "" {
 		title = "远程打包机器人"
 	}
+	elements := []map[string]any{
+		{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": msg.Text}},
+	}
+	// 快捷操作按钮：仅通过飞书开放平台应用发送的卡片支持请求回调交互；
+	// 点击后飞书通过长连接推送 card.action.trigger（需在开发者后台选择长连接接收回调并订阅该回调）。
+	if len(msg.Actions) > 0 {
+		buttons := make([]map[string]any, 0, len(msg.Actions))
+		for _, act := range msg.Actions {
+			if act.Key == "" || act.Label == "" || act.ConfigID == "" {
+				continue
+			}
+			bt := "default"
+			if act.Key == "rebuild" {
+				bt = "primary"
+			}
+			buttons = append(buttons, map[string]any{
+				"tag":   "button",
+				"type":  bt,
+				"text":  map[string]any{"tag": "plain_text", "content": act.Label},
+				"value": map[string]any{"dtk_action": act.Key, "config_id": act.ConfigID, "run_id": act.RunID},
+			})
+		}
+		if len(buttons) > 0 {
+			elements = append(elements, map[string]any{"tag": "action", "actions": buttons})
+		}
+	}
 	return map[string]any{
-		"config": map[string]any{"wide_screen_mode": true},
+		"config": map[string]any{"wide_screen_mode": true, "update_multi": true},
 		"header": map[string]any{
 			"template": template,
 			"title":    map[string]any{"tag": "plain_text", "content": title},
 		},
-		"elements": []map[string]any{
-			{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": msg.Text}},
-		},
+		"elements": elements,
 	}
 }

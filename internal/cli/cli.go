@@ -40,6 +40,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return cmdNotify(args[1:], stdout, stderr)
 	case "build":
 		return cmdBuild(args[1:], stdout, stderr)
+	case "bot":
+		return cmdBot(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -79,7 +81,9 @@ func usage(w io.Writer) {
   notify <子命令>
                   通知管理：channels/rules/logs/test（dtk notify help 查看详细用法）
   build <子命令>
-                  构建辅助：detect/toolchains（dtk build help 查看详细用法）`)
+                  构建辅助：detect/toolchains（dtk build help 查看详细用法）
+  bot <子命令>
+                  远程打包机器人：list/enable/disable/test/logs（dtk bot help 查看详细用法）`)
 }
 
 func cmdService(args []string, stdout, stderr io.Writer) int {

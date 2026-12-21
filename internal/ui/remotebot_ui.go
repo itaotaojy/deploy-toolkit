@@ -43,6 +43,7 @@ func (a *App) loadRemoteBots() {
 		return
 	}
 	a.remoteBots = bots
+	a.loadRemoteBotConfigs()
 	if a.remoteBotTesting == nil {
 		a.remoteBotTesting = map[string]bool{}
 	}
@@ -104,7 +105,7 @@ func (a *App) openEditRemoteBot(bot model.IMBot) {
 			existingAuth[ac.ConfigID] = ac
 		}
 	}
-	rows := make([]remoteBotCfgRow, 0, len(cfgs))
+	rows := make([]remoteBotCfgRow, 0, len(cfgs)+len(existingAuth))
 	for _, c := range cfgs {
 		row := remoteBotCfgRow{ConfigID: c.ID, Name: c.Name, GitEnabled: c.GitEnabled, GitAllowBranch: c.GitAllowBranchOverride}
 		if ac, ok := existingAuth[c.ID]; ok {
@@ -112,6 +113,22 @@ func (a *App) openEditRemoteBot(bot model.IMBot) {
 			row.Alias = ac.Alias
 		}
 		rows = append(rows, row)
+	}
+	// 配置被删除后，授权行仍保留并标记「配置已删除」，方便用户查看并取消勾选清理。
+	seen := map[string]bool{}
+	for _, c := range cfgs {
+		seen[c.ID] = true
+	}
+	var deletedIDs []string
+	for id := range existingAuth {
+		if !seen[id] {
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+	sort.Strings(deletedIDs)
+	for _, id := range deletedIDs {
+		ac := existingAuth[id]
+		rows = append(rows, remoteBotCfgRow{ConfigID: id, Deleted: true, Selected: ac.Enabled, Alias: ac.Alias})
 	}
 	allowLines := append(append([]string{}, bot.AllowedUsers...), bot.AllowedChats...)
 	meta := bot.ConfigMeta
@@ -305,10 +322,18 @@ func (a *App) remoteBotCard(c *ui.Context, p appPalette) {
 						// 副标题行
 						ui.Row(c.Key("rbot-row-sub-" + bot.ID)).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 							auths, _ := a.store.ListIMBotConfigs(bot.ID)
-							nCfg := 0
+							exists := map[string]bool{}
+							for _, c := range a.remoteBotCfgList {
+								exists[c.ID] = true
+							}
+							nCfg, nDel := 0, 0
 							for _, ac := range auths {
 								if ac.Enabled {
-									nCfg++
+									if exists[ac.ConfigID] {
+										nCfg++
+									} else {
+										nDel++
+									}
 								}
 							}
 							sub := fmt.Sprintf("可触发 %d 个配置 · 允许 %d 人 / %d 群", nCfg, len(bot.AllowedUsers), len(bot.AllowedChats))
@@ -316,6 +341,9 @@ func (a *App) remoteBotCard(c *ui.Context, p appPalette) {
 								sub = fmt.Sprintf("可触发 %d 个配置 · 允许所有人/群", nCfg)
 							}
 							ui.Text(c.Key("rbot-sub-"+bot.ID), sub).FontSize(12).TextColor(p.TextMuted).SingleLine().Shrink(0)
+							if nDel > 0 {
+								chip(c, "rbot-chip-delcfg-"+bot.ID, fmt.Sprintf("含 %d 个已删除配置", nDel), p.DangerText, p.DangerSoft, false)
+							}
 							if bot.AllowAll {
 								chip(c, "rbot-chip-all-"+bot.ID, "允许所有人/群", p.WarningText, p.WarningSoft, false)
 							}
@@ -564,11 +592,22 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 					}
 					ui.Column(c.Key("rbot-cfg-row-"+row.ConfigID)).FillWidth().Gap(4).Padding(4, 0).Children(func() {
 						ui.Row(c.Key("rbot-cfg-main-" + row.ConfigID)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Checkbox(c.Key("rbot-cfg-"+row.ConfigID), &row.Selected, row.Name).Disabled(readonly)
-							ui.Text(c.Key("rbot-cfg-name-"+row.ConfigID), "配置名："+row.Name).FontSize(11.5).TextColor(p.TextMuted).Grow(1).SingleLine()
+							label := row.Name
+							if row.Deleted {
+								label = "已删除的配置"
+							}
+							ui.Checkbox(c.Key("rbot-cfg-"+row.ConfigID), &row.Selected, label).Disabled(readonly)
+							if row.Deleted {
+								ui.Text(c.Key("rbot-cfg-name-"+row.ConfigID), "配置 ID："+row.ConfigID).FontSize(11.5).TextColor(p.TextMuted).Grow(1).SingleLine().Tooltip("原配置已删除，勾选保留仅作为记录，不会触发打包；取消勾选并保存可清理该授权行。")
+								chip(c, "rbot-cfg-deleted-"+row.ConfigID, "配置已删除", p.DangerText, p.DangerSoft, false)
+							} else {
+								ui.Text(c.Key("rbot-cfg-name-"+row.ConfigID), "配置名："+row.Name).FontSize(11.5).TextColor(p.TextMuted).Grow(1).SingleLine()
+							}
 							ui.Text(c.Key("rbot-cfg-alias-l-"+row.ConfigID), "别名").FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
 							ui.TextInput(c.Key("rbot-alias-"+row.ConfigID), &row.Alias).Placeholder("留空直接使用配置名").Width(170).Padding(5, 8).Radius(7).FontSize(12).Disabled(readonly)
-							if row.GitEnabled && row.GitAllowBranch {
+							if row.Deleted {
+								// 已删除配置不展示分支能力标签
+							} else if row.GitEnabled && row.GitAllowBranch {
 								chip(c, "rbot-cfg-chip-"+row.ConfigID, "可指定分支", p.AccentTextSoft, p.AccentSoft, false)
 							} else {
 								chip(c, "rbot-cfg-chip-"+row.ConfigID, "仅默认分支", p.TextSecondary, p.NeutralSoft, false)
