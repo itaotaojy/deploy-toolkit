@@ -181,11 +181,9 @@ func (m *Manifest) Validate() error {
 		}
 	}
 	switch m.RuntimeValue() {
-	case RuntimeStdio:
-	case RuntimeContainer:
-		return fmt.Errorf("暂不支持 container 运行时（规划于 P2）")
+	case RuntimeStdio, RuntimeContainer:
 	default:
-		return fmt.Errorf("runtime 非法：%q（仅支持 stdio-jsonrpc）", m.Runtime)
+		return fmt.Errorf("runtime 非法：%q（仅支持 stdio-jsonrpc / container）", m.Runtime)
 	}
 	if m.Inputs == nil {
 		return fmt.Errorf("inputs 必填（可写 inputs: {type: object, properties: {}}）")

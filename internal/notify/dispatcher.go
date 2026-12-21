@@ -34,12 +34,35 @@ type Dispatcher struct {
 	inflight map[string]bool
 	onChange func()
 
-	// 可在测试中调整
-	maxAttempts int
-	retryDelays []time.Duration
-	sendTimeout time.Duration
-	rate        *rateLimiter
-	now         func() time.Time
+	/*
+		可在测试中调整
+	*/
+	maxAttempts    int
+	retryDelays    []time.Duration
+	sendTimeout    time.Duration
+	rate           *rateLimiter
+	now            func() time.Time
+	pluginNotifier PluginNotifier // plugin:<name> 渠道发送器（由 backend 注入）
+}
+
+// SetPluginNotifier 注入插件通知发送器（plugin:<name> 渠道使用）。
+func (d *Dispatcher) SetPluginNotifier(fn PluginNotifier) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.pluginNotifier = fn
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) pluginSender() PluginNotifier {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	fn := d.pluginNotifier
+	d.mu.Unlock()
+	return fn
 }
 
 // NewDispatcher 创建分发器（需调用 Start 才会开始发送）。
@@ -298,7 +321,7 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 		}
 		return firstErr
 	}
-	if err != nil || ch == nil || secErr != nil || strings.TrimSpace(rawURL) == "" {
+	if err != nil || ch == nil || secErr != nil || (strings.TrimSpace(rawURL) == "" && !IsPluginKind(ch.Kind)) {
 		msg := "渠道已删除或地址不可用"
 		if secErr != nil {
 			msg = "读取渠道失败：" + secErr.Error()
@@ -326,7 +349,7 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 		}
 		attempts++
 		ctx, cancel := context.WithTimeout(context.Background(), d.sendTimeout)
-		res, sendErr := SendChannel(ctx, target, title, body)
+		res, sendErr := Send(ctx, target, title, body, d.pluginSender())
 		cancel()
 		if sendErr == nil {
 			if uerr := updateAll("success", attempts, ""); uerr != nil {

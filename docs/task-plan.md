@@ -90,7 +90,7 @@
 - [x] **T-P-05** 插件页接线（`plugins` 表、索引缓存）+ 流水线插件步骤执行与未安装提示。
 - [x] **T-P-06** CLI：`dtk plugin init/dev/pack/publish/update-index/search/info/install/list/upgrade/remove/enable/disable/rollback`。
 - [x] **T-P-07** 示例插件 `docker-build` 与端到端验收。
-- [ ] **T-P-08**（P2）容器运行时、`notifier` 插件接入通知渠道。
+- [x] **T-P-08**（P2）容器运行时、`notifier` 插件接入通知渠道（Iter 9：`runtime: container` 用本机 Docker 构建 `dtk-plugin-<name>:<version>` 并以 `--network none|bridge` + 权限挂载运行；通知渠道新增 `plugin:<name>` 类型，经 `notifier` 插件 `RunStep` 发送）。
 
 ---
 
@@ -106,4 +106,4 @@
 | Iter 6（已完成） | P1 托盘与退出：T-S-08 | 设置页「关闭窗口行为」卡片、退出确认/立即执行全部弹窗截图（浅/深）走查通过；`tray_test`（菜单/ToolTip/图标/关闭策略/暂停持久化/立即执行跳过运行中/退出确认）与 `scheduler_test`（暂停跳过、恢复触发、Reload 保持）通过 |
 | Iter 7（已完成） | P1 通知增强：T-N-09 | 设置页「发送策略」卡片（正常/错误态）与通知记录「已暂缓」截图走查通过；`notify` 单测覆盖静默窗口解析（跨午夜/边界/非法）、暂缓+到期合并、去重、令牌桶排队、渠道截断字节上限；`notify_policy_ui_test` 覆盖保存/校验/规范化/清空 |
 | Iter 8（已完成） | P2 接收能力：T-N-10 | 设置页「入站回调」卡片（启用/错误/未启用态）与通知记录「入站通知」截图走查通过；`inbound` 单测覆盖 HMAC 验签/时间戳窗口/参数校验、action token 一次性/过期/有效期上限/白名单、cancel_run→`StopRun`、redeploy→重新触发原配置、view_log→日志路径+`OpenRunLog`、Reload 启停与切端口；`inbound_ui_test` 覆盖懒加载/校验/保存/密钥生成与折叠/状态文案/事件接线 |
-| 后续（P2） | T-P-08 容器运行时/notifier 插件 | 未开始 |
+| Iter 9（已完成） | P2 扩展：T-P-08 | 插件详情/确认弹窗「容器运行时」chip 与说明、通知渠道插件列表与表单（浅/深）走查通过；`plugin` 单测用假 docker 验证 inspect/build/run 参数（network none/bridge、fs-read ro / fs-write rw 挂载）、构建失败与缺 Dockerfile 校验；`notify` 单测覆盖 plugin 渠道 inputs 合并（JSON/URL/secret/title/text/message/format/at_all）、非法参数与未注入发送器错误、Dispatcher 路由；`notify_plugin_ui_test` 覆盖选项过滤、表单校验与保存、测试发送执行器 |

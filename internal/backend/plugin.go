@@ -3,12 +3,56 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"deploy-toolkit-go/internal/events"
+	"deploy-toolkit-go/internal/notify"
 	"deploy-toolkit-go/internal/plugin"
 	"deploy-toolkit-go/internal/updater"
 )
+
+// pluginNotify 执行 plugin:<name> 通知渠道：解析已安装 notifier 插件并 RunStep。
+func (b *Backend) pluginNotify(ctx context.Context, req notify.PluginNotifyRequest) error {
+	mgr := b.pluginManager()
+	res, err := mgr.ResolveForRun(req.Plugin, "")
+	if err != nil {
+		return err
+	}
+	if res.Kind != "notifier" {
+		return fmt.Errorf("插件 %s 不是通知类插件（kind=%s）", req.Plugin, res.Kind)
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	secrets := map[string]string{}
+	if req.Secret != "" {
+		secrets["secret"] = req.Secret
+	}
+	_, err = mgr.RunStep(ctx, plugin.RunRequest{
+		PluginName: req.Plugin,
+		Inputs:     req.Inputs,
+		Secrets:    secrets,
+		Env:        map[string]string{"DTK_NOTIFY_FORMAT": "channel"},
+		Timeout:    timeout,
+		Log: func(line string, level int) {
+			switch level {
+			case plugin.LogError:
+				slog.Error("插件通知", "plugin", req.Plugin, "msg", line)
+			case plugin.LogWarn:
+				slog.Warn("插件通知", "plugin", req.Plugin, "msg", line)
+			default:
+				slog.Info("插件通知", "plugin", req.Plugin, "msg", line)
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("插件 %s 通知失败：%v", req.Plugin, err)
+	}
+	return nil
+}
 
 // pluginManager 构造插件管理器（索引源优先取设置项 plugin_registry，其次环境变量/默认地址）。
 func (b *Backend) pluginManager() *plugin.Manager {

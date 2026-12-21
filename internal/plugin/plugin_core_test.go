@@ -136,7 +136,7 @@ func TestManifestValidate(t *testing.T) {
 		{"unknown permission", func(m *Manifest) { m.Permissions = []string{"root"} }, "permissions"},
 		{"nil permissions", func(m *Manifest) { m.Permissions = nil }, "permissions"},
 		{"duplicate permission", func(m *Manifest) { m.Permissions = []string{"exec", "exec"} }, "permissions"},
-		{"container runtime", func(m *Manifest) { m.Runtime = RuntimeContainer }, "container"},
+		{"unknown runtime", func(m *Manifest) { m.Runtime = "wasm" }, "runtime"},
 		{"bad protocolVersion", func(m *Manifest) { m.ProtocolVersion = 2 }, "protocolVersion"},
 		{"bad minToolkitVersion", func(m *Manifest) { m.MinToolkitVersion = "abc" }, "minToolkitVersion"},
 		{"bad entrypoint key", func(m *Manifest) { m.Entrypoint = map[string]string{"plan9-amd64": "bin/x"} }, "entrypoint"},
@@ -164,6 +164,12 @@ func TestManifestValidate(t *testing.T) {
 	}
 	if !IsValidName("docker-build") || IsValidName("-bad") || !IsReservedName("shell") {
 		t.Fatal("name helpers mismatch")
+	}
+	// container 运行时通过清单校验（P2）
+	c := testManifest("container-demo", "1.0.0")
+	c.Runtime = RuntimeContainer
+	if err := c.Validate(); err != nil {
+		t.Fatalf("container runtime manifest rejected: %v", err)
 	}
 }
 

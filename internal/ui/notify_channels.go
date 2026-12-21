@@ -4,6 +4,7 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"deploy-toolkit-go/internal/model"
 	"deploy-toolkit-go/internal/notify"
+	"deploy-toolkit-go/internal/plugin"
 )
 
 // notifyChannelForm 新增 / 编辑通知渠道的表单字段（仅主线程读写）。
@@ -40,6 +42,9 @@ func notifyKindLabel(kind string) string {
 			return notifyKindLabels[i]
 		}
 	}
+	if name := model.NotifyKindPluginName(kind); name != "" {
+		return model.NotifyKindLabel(kind)
+	}
 	return notifyKindLabels[len(notifyKindLabels)-1]
 }
 
@@ -49,7 +54,38 @@ func notifyKindValue(label string) string {
 			return notifyKindValues[i]
 		}
 	}
+	if j := strings.Index(label, "插件："); j >= 0 {
+		if name := strings.TrimSpace(label[j+len("插件："):]); name != "" {
+			return model.NotifyKindPluginPrefix + name
+		}
+	}
+	if strings.HasPrefix(label, model.NotifyKindPluginPrefix) {
+		return label
+	}
 	return model.NotifyKindWebhook
+}
+
+// notifyKindSelectOptions 类型下拉选项：内置 4 种 + 已安装且启用的 notifier 插件（插件：<name>）。
+func (a *App) notifyKindSelectOptions() []string {
+	opts := append([]string{}, notifyKindLabels...)
+	seen := map[string]bool{}
+	a.ensurePluginData()
+	for _, ip := range a.pluginInstalled {
+		name := ip.Record.Name
+		if name == "" || !ip.Enabled {
+			continue
+		}
+		kind := ip.Record.Kind
+		if kind == "" && ip.Manifest != nil {
+			kind = ip.Manifest.Kind
+		}
+		if kind != "notifier" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		opts = append(opts, model.NotifyKindLabel(model.NotifyKindPluginPrefix+name))
+	}
+	return opts
 }
 
 func notifyFmtLabel(format string) string {
@@ -75,11 +111,25 @@ func notifyKindGlyph(kind string) string {
 	case model.NotifyKindFeishu:
 		return "飞"
 	default:
+		if notify.IsPluginKind(kind) {
+			return "插"
+		}
 		return "W"
 	}
 }
 
+// notifyURLFieldLabel 地址/参数输入框标题：插件渠道为「插件参数」，其余为「消息地址」。
+func notifyURLFieldLabel(kind string) string {
+	if notify.IsPluginKind(kind) {
+		return "插件参数"
+	}
+	return "消息地址"
+}
+
 func notifyURLHint(kind string) string {
+	if notify.IsPluginKind(kind) {
+		return "可留空，或填写 JSON 对象 / URL"
+	}
 	switch kind {
 	case model.NotifyKindDingTalk:
 		return "钉钉群 → 群设置 → 机器人 → 自定义机器人，复制 Webhook 地址"
@@ -180,6 +230,24 @@ func (a *App) validateNotifyForm(f notifyChannelForm) (field, msg string) {
 		}
 	}
 	rawURL := strings.TrimSpace(f.URL)
+	kind := notifyKindValue(f.Kind)
+	if a.notifyFormEditID != "" {
+		for _, ch := range a.notifyChannels {
+			if ch.ID == a.notifyFormEditID {
+				kind = ch.Kind
+				break
+			}
+		}
+	}
+	if notify.IsPluginKind(kind) {
+		if rawURL != "" && strings.HasPrefix(rawURL, "{") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(rawURL), &obj); err != nil || obj == nil {
+				return "url", "插件参数需为合法 JSON 对象"
+			}
+		}
+		return "", ""
+	}
 	if rawURL == "" && a.notifyFormEditID == "" {
 		return "url", "请输入消息地址"
 	}
@@ -219,7 +287,7 @@ func (a *App) saveNotifyForm() (string, bool) {
 		Name:      strings.TrimSpace(f.Name),
 		Kind:      kind,
 		MsgFormat: notifyFmtValue(f.Format),
-		AtAll:     f.AtAll && kind != model.NotifyKindWebhook,
+		AtAll:     f.AtAll && kind != model.NotifyKindWebhook && !notify.IsPluginKind(kind),
 		Enabled:   f.Enabled,
 	}
 	if ch.ID != "" {
@@ -244,6 +312,29 @@ func (a *App) saveNotifyForm() (string, bool) {
 	return savedID, true
 }
 
+// notifyPluginSender 构造 UI 测试发送用的插件通知执行器（逻辑与 backend.pluginNotify 一致）。
+func (a *App) notifyPluginSender() notify.PluginNotifier {
+	return func(ctx context.Context, req notify.PluginNotifyRequest) error {
+		mgr := a.pluginManager()
+		res, err := mgr.ResolveForRun(req.Plugin, "")
+		if err != nil {
+			return err
+		}
+		if res.Kind != "notifier" {
+			return fmt.Errorf("插件 %s 不是通知类插件（kind=%s）", req.Plugin, res.Kind)
+		}
+		if _, err := mgr.RunStep(ctx, plugin.RunRequest{
+			PluginName: req.Plugin,
+			Inputs:     req.Inputs,
+			Secrets:    map[string]string{"secret": req.Secret},
+			Timeout:    15 * time.Second,
+		}); err != nil {
+			return fmt.Errorf("插件 %s 通知失败：%v", req.Plugin, err)
+		}
+		return nil
+	}
+}
+
 // startNotifyTest 后台发送一条测试消息，完成后经主线程 toast 反馈。
 func (a *App) startNotifyTest(ch model.NotifyChannel) {
 	if a.notifyTesting[ch.ID] {
@@ -261,10 +352,10 @@ func (a *App) startNotifyTest(ch model.NotifyChannel) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		text := "这是一条来自 Deploy Toolkit 的测试消息。\n渠道：" + name + "\n时间：" + time.Now().Format("2006-01-02 15:04:05")
-		res, err := notify.SendChannel(ctx, notify.Channel{
+		res, err := notify.Send(ctx, notify.Channel{
 			ID: id, Name: name, Kind: ch.Kind, URL: rawURL, Secret: secret,
 			MsgFormat: ch.MsgFormat, AtAll: ch.AtAll,
-		}, "【Deploy Toolkit】测试通知", text)
+		}, "【Deploy Toolkit】测试通知", text, a.notifyPluginSender())
 		if err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				err = errors.New("请求超时（10 秒）")
@@ -272,7 +363,11 @@ func (a *App) startNotifyTest(ch model.NotifyChannel) {
 			a.post(func() { a.toast("测试失败："+err.Error(), false) })
 			return
 		}
-		a.post(func() { a.toast(fmt.Sprintf("测试消息已发送（%s HTTP %d）", res.Provider, res.Status), true) })
+		msg := fmt.Sprintf("测试消息已发送（%s HTTP %d）", res.Provider, res.Status)
+		if notify.IsPluginKind(ch.Kind) {
+			msg = fmt.Sprintf("测试通知已发送（%s · %d）", res.Provider, res.Status)
+		}
+		a.post(func() { a.toast(msg, true) })
 	}()
 }
 
@@ -338,7 +433,7 @@ func (a *App) notifyChannelsCard(c *ui.Context, p appPalette) {
 			a.notifyChannelFormView(c, p)
 		}
 
-		ui.Text(c.Key("nch-foot"), "测试消息将直接发送到对应群机器人；地址与加签密钥使用本机主密钥加密保存。").
+		ui.Text(c.Key("nch-foot"), "测试消息将直接发送到对应渠道；消息地址 / 插件参数与密钥使用本机主密钥加密保存。").
 			FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 	})
 }
@@ -366,7 +461,11 @@ func (a *App) notifyChannelRow(c *ui.Context, p appPalette, ch model.NotifyChann
 			})
 			sub := ch.URLMask
 			if ch.HasSecret {
-				sub += " · 已加签"
+				if notify.IsPluginKind(ch.Kind) {
+					sub += " · 已配置密钥"
+				} else {
+					sub += " · 已加签"
+				}
 			}
 			ui.Text(c.Key("nch-url-"+ch.ID), sub).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine().Tooltip(ch.URLMask)
 		})
@@ -482,13 +581,15 @@ func (a *App) notifyChannelFormView(c *ui.Context, p appPalette) {
 				opts := notifyKindLabels
 				if editing {
 					opts = []string{f.Kind}
+				} else {
+					opts = a.notifyKindSelectOptions()
 				}
 				if editing {
 					sel := ui.Select(c.Key("nch-in-kind"), &f.Kind, opts).Width(200)
 					sel.Disabled(true)
 					return sel
 				}
-				return ui.Select(c.Key("nch-in-kind"), &f.Kind, opts).Width(200)
+				return ui.Select(c.Key("nch-in-kind"), &f.Kind, opts).Width(220)
 			})
 			formCol(c, p, "nch-f-fmt", "消息格式", "", func() ui.Element {
 				return ui.Select(c.Key("nch-in-fmt"), &f.Format, notifyFmtLabels).Width(140)
@@ -496,15 +597,23 @@ func (a *App) notifyChannelFormView(c *ui.Context, p appPalette) {
 		})
 		errText("nch-err-name", "name")
 
-		// 第二行：消息地址
-		formCol(c, p, "nch-f-url", "消息地址", notifyURLHint(kind), func() ui.Element {
+		// 第二行：消息地址 / 插件参数
+		pluginKind := notify.IsPluginKind(kind)
+		formCol(c, p, "nch-f-url", notifyURLFieldLabel(kind), notifyURLHint(kind), func() ui.Element {
 			placeholder := "https://..."
+			if pluginKind {
+				placeholder = `{"webhook_url":"https://…"}（可留空）`
+			}
 			if editing && editCh != nil {
 				placeholder = "留空保持不变（当前：" + editCh.URLMask + "）"
 			}
 			return ui.TextInput(c.Key("nch-in-url"), &f.URL).Placeholder(placeholder).FillWidth().Padding(7, 10).Radius(8)
 		})
 		errText("nch-err-url", "url")
+		if pluginKind {
+			ui.Text(c.Key("nch-in-plugin-hint"), "插件参数会作为 inputs 传给插件；另会自动附带 title、text、message、format 与密钥（secret）。").
+				FontSize(11.5).TextColor(p.TextMuted).LineHeight(1.4)
+		}
 		if !showErr("url") {
 			if warn := notifyURLWarning(kind, f.URL); warn != "" {
 				ui.Text(c.Key("nch-warn-url"), "提示："+warn).FontSize(11.5).TextColor(p.WarningText).SingleLine()
@@ -513,11 +622,22 @@ func (a *App) notifyChannelFormView(c *ui.Context, p appPalette) {
 
 		// 第三行：加签密钥（企业微信不展示）
 		if kind != model.NotifyKindWeCom {
+			secretLabel := "加签密钥（可选）"
+			secretHint := "钉钉 / 飞书机器人开启「加签」后填写；留空表示不加签"
+			secretPlaceholder := "SEC..."
+			if pluginKind {
+				secretLabel = "密钥 / 令牌（可选）"
+				secretHint = "可选；作为 secret 传入插件 inputs，加密保存"
+				secretPlaceholder = "sk-..."
+			}
 			ui.Row(c.Key("nch-form-row3")).FillWidth().Gap(12).AlignItems(ui.End).Children(func() {
-				col := formCol(c, p, "nch-f-secret", "加签密钥（可选）", "钉钉 / 飞书机器人开启「加签」后填写；留空表示不加签", func() ui.Element {
-					placeholder := "SEC..."
+				col := formCol(c, p, "nch-f-secret", secretLabel, secretHint, func() ui.Element {
+					placeholder := secretPlaceholder
 					if editing && editCh != nil && editCh.HasSecret {
 						placeholder = "留空保持不变（已配置加签密钥）"
+						if pluginKind {
+							placeholder = "留空保持不变（已配置密钥）"
+						}
 					}
 					return ui.TextInput(c.Key("nch-in-secret"), &f.Secret).Placeholder(placeholder).FillWidth().Padding(7, 10).Radius(8)
 				})
@@ -531,7 +651,7 @@ func (a *App) notifyChannelFormView(c *ui.Context, p appPalette) {
 		// 第四行：开关
 		ui.Row(c.Key("nch-form-row4")).FillWidth().AlignItems(ui.Center).Gap(20).Children(func() {
 			ui.Checkbox(c.Key("nch-cb-enabled"), &f.Enabled, "启用渠道")
-			if kind != model.NotifyKindWebhook {
+			if kind != model.NotifyKindWebhook && !pluginKind {
 				ui.Checkbox(c.Key("nch-cb-atall"), &f.AtAll, "消息中 @所有人")
 			}
 		})

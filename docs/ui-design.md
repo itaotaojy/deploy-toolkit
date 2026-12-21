@@ -645,6 +645,44 @@
 | `detail-plugin-steps` | 配置详情「插件步骤」正常行（可运行，可添加/删除） |
 | `detail-plugin-steps-missing` | 配置详情「插件步骤」未安装行（红色 chip + 安装按钮） |
 
+### 6.7 容器运行时与 notifier 插件渠道（T-P-08，Iter 9 定稿）
+
+**1）插件详情 / 安装确认弹窗：容器运行时展示**
+
+- 详情弹窗头部 chips 在 `插件类型` 之后，当 `manifest.runtime == "container"` 时追加一枚 chip「容器运行时」（`p.AccentTextSoft / p.AccentSoft`，key `plg-detail-runtime`）。
+- 详情弹窗权限区之后新增一行说明（key `plg-detail-runtime-note`，12px `p.TextMuted`，可换行）：
+  `容器运行时：首次执行时用本机 Docker 构建镜像 dtk-plugin-<name>:<version>；未声明 network 权限时以 --network none 运行，声明 fs-read / fs-write 时以只读 / 读写方式挂载插件目录。`
+- 安装确认弹窗 `plg-confirm-note` 内，在「非沙箱」提示之后按运行时追加一行（key `plg-confirm-runtime`）：
+  - `stdio-jsonrpc`（默认）：「运行时：stdio 子进程（直接在本机执行入口程序）。」
+  - `container`：「运行时：容器（Docker）。首次执行时在本机构建镜像，需已安装并启动 Docker；未声明 network 权限时容器无网络。」
+  - 容器模式下 `plg-confirm-sandbox` 文案改为：「插件容器由本机 Docker 运行；未声明 network 权限时使用 --network none 隔离网络，请确认来源可信。」
+- 其余字段（tier、kind、权限 chips、inputs、README、sha256、签名状态、覆盖重装）保持不变。
+
+**2）设置页「通知渠道」：插件类型 `plugin:<name>`**
+
+- 类型下拉选项 = 内置 4 种（钉钉机器人 / 企业微信机器人 / 飞书机器人 / 自定义 Webhook）+ 已安装且启用的 `kind=notifier` 插件，选项文案「插件：<name>」，存储值 `plugin:<name>`。进入设置页懒加载已安装插件列表（复用 `ensurePluginData`）；编辑一个已保存但插件当前未安装/已禁用的 `plugin:<name>` 渠道时，下拉保留该项并标注「（未安装）」。
+- 选中插件类型后的表单字段：
+  - 「名称」：同现有规则（必填、≤40 字、不重名）。
+  - 「类型」：Select，选项如上。
+  - 「插件参数」（复用 `nch-in-url` 输入框，label 由「消息地址」切换为「插件参数」）：占位 `{"webhook_url":"https://…"}（可留空）`；非必填；校验规则：以 `{` 开头时必须为合法 JSON 对象，否则允许视为 URL / 原始字符串。字段下方有两行说明：字段 hint（key `nch-url-hint`，11.5px `p.TextMuted`）「可留空，或填写 JSON 对象 / URL」；输入框下方说明行（key `nch-in-plugin-hint`，11.5px `p.TextMuted`）：
+    `插件参数会作为 inputs 传给插件；另会自动附带 title、text、message、format 与密钥（secret）。`
+  - 「密钥 / 令牌（可选）」：同现有加签密钥输入（可清除），保存时加密存储，发送时作为 `secret` 传入插件 inputs。
+  - 「启用」开关保留；「@所有人」在插件类型下隐藏（与 Webhook 一致，不传 at_all）。
+- 渠道列表行：
+  - glyph 使用「插」；类型 chip 显示「插件：<name>」；地址列展示已保存的插件参数掩码（JSON 或 URL）。
+  - 测试发送走插件执行器，成功 toast：`测试通知已发送（插件：<name> · 200）`；插件未安装 / 已禁用 / 非 notifier / 执行失败时 toast `测试失败：<原因>`。
+- 通知发送流程（部署结束、入站通知、暂缓合并等）对 `plugin:<name>` 渠道自动路由到插件发送器，失败按现有重试与记录规则处理，发送记录 provider 显示「插件：<name>」。
+- 校验提示（11.5px `p.Danger`）：插件参数 JSON 非法时 `插件参数需为合法 JSON 对象`；未选择任何插件类型但表单为插件模式（不可能发生，选项受控）。
+
+**3）Iter 9 截图用例（浅/深各一张）**
+
+| 用例 key | 覆盖内容 |
+|---|---|
+| `plugins-detail-container` | 插件详情弹窗：容器运行时 chip + 运行时说明（含 network 权限） |
+| `plugins-install-confirm-container` | 安装确认弹窗：容器运行时说明 + 权限 chips |
+| `settings-notify-plugin-list` | 通知渠道列表含 `plugin:slack`、`plugin:telegram` 两行插件渠道（glyph 插、chip「插件：slack」） |
+| `settings-notify-plugin-form` | 新增渠道内联表单选择「插件：slack」：插件参数输入 + hint + 密钥/令牌 + 启用开关 |
+
 ---
 
 ## 7. 全局反馈与状态约定
@@ -700,6 +738,10 @@
 | `settings-inbound-error` | 入站回调卡片：端口 `99999` 非法 + 红色错误行 | ✅ Iter 8 已实现 |
 | `settings-inbound-disabled` | 入站回调卡片：未启用 + 已配置密钥折叠态 + 示例块 | ✅ Iter 8 已实现 |
 | `notify-logs-inbound` | 通知记录列表含「入站通知」事件 chip 的入站消息行 | ✅ Iter 8 已实现 |
+| `plugins-detail-container` | 插件详情弹窗：容器运行时 chip + 运行时说明（含 network / fs-read 权限） | ✅ Iter 9 已实现 |
+| `plugins-install-confirm-container` | 安装确认弹窗：容器运行时说明 + 权限 chips | ✅ Iter 9 已实现 |
+| `settings-notify-plugin-list` | 通知渠道列表含 `plugin:slack`、`plugin:telegram` 两行插件渠道（glyph「插」、chip「插件：…」、已配置密钥） | ✅ Iter 9 已实现 |
+| `settings-notify-plugin-form` | 新增渠道内联表单选择「插件：slack」：插件参数 + hint、密钥/令牌、启用开关、保存并测试 | ✅ Iter 9 已实现 |
 
 深色/浅色主题均需截图核对（`TestScreens` 已按 dark/light 分别输出）。
 

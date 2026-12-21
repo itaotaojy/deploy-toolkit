@@ -210,6 +210,9 @@ func (a *App) pluginDetailModal(c *ui.Context, p appPalette) {
 						ui.Text(c.Key("plg-detail-name"), info.Name).FontSize(17).Bold().TextColor(p.Text).SingleLine()
 						chip(c, "plg-detail-tier", plugin.TierText(info.Tier), tfg, tbg, false)
 						chip(c, "plg-detail-kind", plugin.KindText(info.Kind), p.TextSecondary, p.NeutralSoft, false)
+						if info.Manifest != nil && info.Manifest.RuntimeValue() == plugin.RuntimeContainer {
+							chip(c, "plg-detail-runtime", "容器运行时", p.AccentTextSoft, p.AccentSoft, false)
+						}
 					})
 					ui.Text(c.Key("plg-detail-meta"), "作者 "+info.Author).FontSize(12).TextColor(p.TextMuted).SingleLine()
 					if info.Description != "" {
@@ -232,6 +235,12 @@ func (a *App) pluginDetailModal(c *ui.Context, p appPalette) {
 					chip(c, "plg-detail-perm-"+perm, perm+" "+plugin.PermissionText(perm), p.WarningText, p.WarningSoft, true)
 				}
 			})
+			if info.Manifest != nil && info.Manifest.RuntimeValue() == plugin.RuntimeContainer {
+				img := plugin.PluginImageName(info.Name, info.Version)
+				ui.Text(c.Key("plg-detail-runtime-note"),
+					"容器运行时：首次执行时用本机 Docker 构建镜像 "+img+"；未声明 network 权限时以 --network none 运行，声明 fs-read / fs-write 时以只读 / 读写方式挂载插件目录。").
+					FontSize(12).TextColor(p.TextMuted).LineHeight(1.5)
+			}
 
 			// 输入参数
 			ui.Text(c.Key("plg-detail-inputs-t"), "输入参数（inputs）").FontSize(12.5).FontWeight(600).TextColor(p.TextSecondary)
@@ -440,8 +449,15 @@ func (a *App) pluginConfirmModal(c *ui.Context, p appPalette) {
 				}
 			})
 			box := p.inset(ui.Column(c.Key("plg-confirm-note"))).FillWidth().Padding(10, 12).Gap(6)
+			containerRuntime := plan.Manifest != nil && plan.Manifest.RuntimeValue() == plugin.RuntimeContainer
 			box.Children(func() {
-				ui.Text(c.Key("plg-confirm-sandbox"), "插件代码将在你的用户权限下运行（非沙箱），请确认来源可信。").FontSize(12).TextColor(p.TextMuted)
+				if containerRuntime {
+					ui.Text(c.Key("plg-confirm-sandbox"), "插件容器由本机 Docker 运行；未声明 network 权限时使用 --network none 隔离网络，请确认来源可信。").FontSize(12).TextColor(p.TextMuted)
+					ui.Text(c.Key("plg-confirm-runtime"), "运行时：容器（Docker）。首次执行时在本机构建镜像，需已安装并启动 Docker；未声明 network 权限时容器无网络。").FontSize(12).TextColor(p.TextMuted)
+				} else {
+					ui.Text(c.Key("plg-confirm-sandbox"), "插件代码将在你的用户权限下运行（非沙箱），请确认来源可信。").FontSize(12).TextColor(p.TextMuted)
+					ui.Text(c.Key("plg-confirm-runtime"), "运行时：stdio 子进程（直接在本机执行入口程序）。").FontSize(12).TextColor(p.TextMuted)
+				}
 				short := plan.SHA256
 				if len(short) > 12 {
 					short = short[:12]

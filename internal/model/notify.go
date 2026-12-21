@@ -1,12 +1,24 @@
 package model
 
+import "strings"
+
 // 通知渠道类型常量（notify_channels.kind）。
 const (
 	NotifyKindDingTalk = "dingtalk"
 	NotifyKindWeCom    = "wecom"
 	NotifyKindFeishu   = "feishu"
 	NotifyKindWebhook  = "webhook"
+	// NotifyKindPluginPrefix 插件渠道前缀：plugin:<name>，由已安装的 kind=notifier 插件发送。
+	NotifyKindPluginPrefix = "plugin:"
 )
+
+// NotifyKindPluginName 返回 plugin:<name> 的插件名（非插件渠道返回空串）。
+func NotifyKindPluginName(kind string) string {
+	if !strings.HasPrefix(kind, NotifyKindPluginPrefix) {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(kind, NotifyKindPluginPrefix))
+}
 
 // NotifyChannel 通知渠道（列表展示用的脱敏视图；URL / 加签密钥明文只保存在加密列中）。
 type NotifyChannel struct {
@@ -63,6 +75,9 @@ func NotifyKindLabel(kind string) string {
 	case NotifyKindFeishu:
 		return "飞书机器人"
 	default:
+		if name := NotifyKindPluginName(kind); name != "" {
+			return "插件：" + name
+		}
 		return "自定义 Webhook"
 	}
 }

@@ -244,6 +244,21 @@ func ValidateDir(dir, goos, goarch string) (*Manifest, string, string, error) {
 		return nil, "", "", fmt.Errorf("插件不支持当前平台 %s（支持：%s）", PlatformKey(goos, goarch), strings.Join(m.SupportedPlatforms(), ", "))
 	}
 	entryNorm := NormalizeRel(entry)
+	if m.RuntimeValue() == RuntimeContainer {
+		df := filepath.Join(dir, "Dockerfile")
+		info, err := os.Stat(df)
+		if err != nil || info.IsDir() {
+			return nil, "", "", fmt.Errorf("容器运行时插件缺少 Dockerfile")
+		}
+		if info.Size() > MaxFileSize {
+			return nil, "", "", fmt.Errorf("Dockerfile 文件过大")
+		}
+		sum, err := Sha256File(df)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("计算 Dockerfile 校验失败: %w", err)
+		}
+		return m, entryNorm, sum, nil
+	}
 	full := filepath.Join(dir, filepath.FromSlash(entryNorm))
 	info, err := os.Stat(full)
 	if err != nil || info.IsDir() {

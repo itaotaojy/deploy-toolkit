@@ -78,6 +78,19 @@ type Manager struct {
 	http           *http.Client
 	officialKeys   map[string]ed25519.PublicKey
 	now            func() time.Time
+	dockerBin      string // 容器运行时使用的 docker CLI（测试可覆盖）
+}
+
+// SetDockerBin 覆盖容器运行时使用的 docker 可执行文件（测试用；空值恢复默认 docker）。
+func (m *Manager) SetDockerBin(bin string) {
+	m.dockerBin = strings.TrimSpace(bin)
+}
+
+func (m *Manager) docker() string {
+	if strings.TrimSpace(m.dockerBin) != "" {
+		return m.dockerBin
+	}
+	return "docker"
 }
 
 // NewManager 创建 Manager；Registry 为空时依次取 DTK_PLUGIN_REGISTRY 环境变量与 DefaultIndexURL。
@@ -1051,8 +1064,8 @@ func (m *Manager) ResolveForRun(name, version string) (*Resolved, error) {
 	if mf.Name != name || mf.Version != entry.Version {
 		return nil, fmt.Errorf("插件 %s@%s 清单与锁文件不一致，请重新安装", name, entry.Version)
 	}
-	if mf.RuntimeValue() != RuntimeStdio {
-		return nil, fmt.Errorf("插件 %s@%s 的运行时 %s 不受支持", name, entry.Version, mf.RuntimeValue())
+	if rt := mf.RuntimeValue(); rt != RuntimeStdio && rt != RuntimeContainer {
+		return nil, fmt.Errorf("插件 %s@%s 的运行时 %s 不受支持", name, entry.Version, rt)
 	}
 	if !ToolkitVersionSatisfies(mf.MinToolkitVersion, m.toolkitVersion) {
 		return nil, fmt.Errorf("插件 %s@%s 需要主程序 ≥ %s，当前版本 %s", name, entry.Version, mf.MinToolkitVersion, m.toolkitVersion)
@@ -1061,21 +1074,28 @@ func (m *Manager) ResolveForRun(name, version string) (*Resolved, error) {
 	if entryRel == "" {
 		return nil, fmt.Errorf("插件 %s@%s 不支持当前平台 %s", name, entry.Version, m.Platform())
 	}
-	full, err := SafeJoin(dir, entryRel)
-	if err != nil {
-		return nil, fmt.Errorf("插件入口路径非法：%v", err)
-	}
-	info, err := os.Stat(full)
-	if err != nil || info.IsDir() {
-		return nil, fmt.Errorf("插件 %s@%s 入口文件缺失：%s", name, entry.Version, entryRel)
-	}
-	if entry.EntrypointSHA256 != "" {
-		sum, err := Sha256File(full)
-		if err != nil {
-			return nil, fmt.Errorf("校验插件入口文件失败：%v", err)
+	if mf.RuntimeValue() == RuntimeContainer {
+		df := filepath.Join(dir, "Dockerfile")
+		if info, err := os.Stat(df); err != nil || info.IsDir() {
+			return nil, fmt.Errorf("插件 %s@%s 缺少 Dockerfile（容器运行时必需）", name, entry.Version)
 		}
-		if !strings.EqualFold(sum, entry.EntrypointSHA256) {
-			return nil, fmt.Errorf("插件 %s@%s 入口文件校验失败（文件被修改），请重新安装", name, entry.Version)
+	} else {
+		full, err := SafeJoin(dir, entryRel)
+		if err != nil {
+			return nil, fmt.Errorf("插件入口路径非法：%v", err)
+		}
+		info, err := os.Stat(full)
+		if err != nil || info.IsDir() {
+			return nil, fmt.Errorf("插件 %s@%s 入口文件缺失：%s", name, entry.Version, entryRel)
+		}
+		if entry.EntrypointSHA256 != "" {
+			sum, err := Sha256File(full)
+			if err != nil {
+				return nil, fmt.Errorf("校验插件入口文件失败：%v", err)
+			}
+			if !strings.EqualFold(sum, entry.EntrypointSHA256) {
+				return nil, fmt.Errorf("插件 %s@%s 入口文件校验失败（文件被修改），请重新安装", name, entry.Version)
+			}
 		}
 	}
 	res := &Resolved{Name: name, Version: entry.Version, Kind: mf.Kind, Dir: dir, Entrypoint: entryRel, Manifest: mf}
