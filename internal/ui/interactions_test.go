@@ -222,6 +222,7 @@ func TestResultNotification(t *testing.T) {
 		t.Fatal("notify_mode=off 时不应弹出结果弹窗")
 	}
 	app.navTab = 3
+	app.settingsTab = 1 // 系统通知卡片位于「通知」页签
 	tt.Frame()
 	if !tt.HasText("系统通知") || !tt.HasText("Windows 弹窗") || !tt.HasText("发送测试弹窗") {
 		t.Fatalf("设置页缺少系统通知卡片；文本: %v", tt.Texts())

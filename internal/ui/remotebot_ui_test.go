@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
+
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/model"
 )
@@ -372,5 +374,76 @@ func TestRemoteBotEventsApply(t *testing.T) {
 	}
 	if app.toastText != "连接成功，机器人已就绪" || !app.toastOK {
 		t.Errorf("toast = %q ok=%v", app.toastText, app.toastOK)
+	}
+}
+
+// TestSettingsTabsAndRemoteBotModalFilter 验证设置页四个子页签切换，以及机器人弹窗内的配置筛选与空匹配提示（Iter 13）。
+func TestSettingsTabsAndRemoteBotModalFilter(t *testing.T) {
+	app := newInteractionApp(t)
+	tt := ui.NewTester(app.view, 1360, 900)
+	tt.Frame()
+
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click 设置: %v", err)
+	}
+	tt.Frame()
+	if app.settingsTab != 0 || !tt.HasText("外观主题") || !tt.HasText("基础设置") {
+		t.Fatalf("默认应展示「通用与构建」页签: tab=%d texts=%v", app.settingsTab, tt.Texts())
+	}
+
+	if err := tt.Click("通知"); err != nil {
+		t.Fatalf("click 通知: %v", err)
+	}
+	tt.Frame()
+	if app.settingsTab != 1 || !tt.HasText("系统通知") || tt.HasText("外观主题") {
+		t.Fatalf("应切到「通知」页签且不显示通用卡片: tab=%d", app.settingsTab)
+	}
+
+	if err := tt.Click("集成与远程"); err != nil {
+		t.Fatalf("click 集成与远程: %v", err)
+	}
+	tt.Frame()
+	if app.settingsTab != 2 || !tt.HasText("远程打包机器人") || !tt.HasText("入站回调") || tt.HasText("外观主题") {
+		t.Fatalf("应切到「集成与远程」页签: tab=%d", app.settingsTab)
+	}
+
+	if err := tt.Click("服务与维护"); err != nil {
+		t.Fatalf("click 服务与维护: %v", err)
+	}
+	tt.Frame()
+	if app.settingsTab != 3 || !tt.HasText("后台服务") || tt.HasText("外观主题") {
+		t.Fatalf("应切到「服务与维护」页签: tab=%d", app.settingsTab)
+	}
+
+	// 打开机器人表单弹窗，应走模态弹窗而不是内联撑长页面
+	app.settingsTab = 2
+	app.remoteBotsLoaded = true
+	app.newRemoteBotForm("feishu")
+	tt.Frame()
+	if !tt.HasText("新增远程打包机器人") || !tt.HasText("可触发配置") {
+		t.Fatalf("机器人表单弹窗未渲染: %v", tt.Texts())
+	}
+
+	// 筛选无匹配
+	app.remoteBotCfgFilter = "zzz-not-exist"
+	tt.Frame()
+	if !tt.HasText("没有匹配的配置") || !tt.HasText("显示 0 / 3") {
+		t.Fatalf("无匹配筛选提示缺失: %v", tt.Texts())
+	}
+
+	// 按名称筛选只保留 alpha，并保留已勾选/别名状态
+	app.remoteBotForm.ConfigRows[0].Selected = true
+	app.remoteBotForm.ConfigRows[0].Alias = "a-alias"
+	app.remoteBotCfgFilter = "ALPHA"
+	tt.Frame()
+	if !tt.HasText("显示 1 / 3") || tt.HasText("没有匹配的配置") {
+		t.Fatalf("筛选 alpha 后计数不正确: %v", tt.Texts())
+	}
+
+	// 关闭弹窗清空筛选词并复位滚动
+	app.closeRemoteBotForm()
+	tt.Frame()
+	if app.remoteBotFormOpen || app.remoteBotCfgFilter != "" || app.remoteBotModalScroll.Y != 0 {
+		t.Fatalf("关闭后状态未复位: open=%v filter=%q scrollY=%v", app.remoteBotFormOpen, app.remoteBotCfgFilter, app.remoteBotModalScroll.Y)
 	}
 }

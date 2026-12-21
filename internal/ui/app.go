@@ -61,9 +61,10 @@ type App struct {
 	queue    []func()    // 待主线程执行的任务队列
 
 	// ---------- 顶部导航与页面切换 ----------
-	navTab    int      // 顶部页签：0=部署配置 1=主机管理 2=插件 3=设置
-	scene     viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
-	cfgFilter string   // 部署配置页状态筛选：""=全部 running success fail idle
+	navTab      int      // 顶部页签：0=部署配置 1=主机管理 2=插件 3=设置
+	settingsTab int      // 设置页子页签：0=通用与构建 1=通知 2=集成与远程 3=服务与维护
+	scene       viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
+	cfgFilter   string   // 部署配置页状态筛选：""=全部 running success fail idle
 
 	// ---------- 批量选择（仅界面态，主线程读写） ----------
 	selectedCfgIDs  map[string]bool // 列表模式下勾选的部署配置 ID
@@ -221,11 +222,13 @@ type App struct {
 	inboundStatusErr    string // 后台回传：监听失败原因
 
 	// ---------- 设置页「远程打包机器人」与「远程指令记录」状态（Iter 12，仅主线程读写） ----------
-	remoteBots            []model.IMBot // 机器人列表（脱敏视图，不含明文凭据）
-	remoteBotsLoaded      bool          // 是否已从存储加载
-	remoteBotsErr         string        // 加载失败信息
-	remoteBotFormOpen     bool          // 新增/编辑内联表单是否展开
-	remoteBotForm         remoteBotForm // 表单字段
+	remoteBots            []model.IMBot  // 机器人列表（脱敏视图，不含明文凭据）
+	remoteBotsLoaded      bool           // 是否已从存储加载
+	remoteBotsErr         string         // 加载失败信息
+	remoteBotFormOpen     bool           // 新增/编辑模态弹窗是否打开
+	remoteBotModalScroll  ui.ScrollState // 机器人表单弹窗滚动位置（打开/关闭归零）
+	remoteBotForm         remoteBotForm  // 表单字段
+	remoteBotCfgFilter    string         // 可触发配置筛选词（弹窗内）
 	remoteBotFormErrs     map[string]string
 	remoteBotFormErr      string // 表单顶部错误块（连接错误等）
 	remoteBotTesting      map[string]bool
@@ -998,6 +1001,8 @@ func (a *App) view(c *ui.Context) {
 		a.serviceModals(c, p)
 		// 6) 插件市场弹窗（详情 / 安装确认 / 卸载确认 / 错误）
 		a.pluginModals(c, p)
+		// 6.1) 远程打包机器人新增/编辑弹窗（Iter 13）
+		a.remoteBotModal(c, p)
 		// 7) 托盘相关弹窗（退出确认 / 立即执行全部确认）
 		a.trayModals(c, p)
 	})

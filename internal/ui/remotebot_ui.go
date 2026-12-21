@@ -89,7 +89,9 @@ func (a *App) newRemoteBotForm(provider string) {
 		})
 	}
 	a.remoteBotForm = remoteBotForm{Provider: provider, ConfigRows: rows, Enabled: false}
+	a.remoteBotCfgFilter = ""
 	a.remoteBotFormOpen = true
+	a.remoteBotModalScroll.Y = 0
 	a.remoteBotFormErrs = map[string]string{}
 	a.remoteBotFormErr = ""
 	a.remoteBotAllowConfirm = false
@@ -165,7 +167,9 @@ func (a *App) openEditRemoteBot(bot model.IMBot) {
 		OriginalProvider: bot.Provider,
 		HasSavedSecret:   bot.HasSecret(),
 	}
+	a.remoteBotCfgFilter = ""
 	a.remoteBotFormOpen = true
+	a.remoteBotModalScroll.Y = 0
 	a.remoteBotFormErrs = map[string]string{}
 	a.remoteBotAllowConfirm = false
 	a.remoteBotConfirmDel = ""
@@ -179,6 +183,8 @@ func (a *App) openEditRemoteBot(bot model.IMBot) {
 
 func (a *App) closeRemoteBotForm() {
 	a.remoteBotFormOpen = false
+	a.remoteBotModalScroll.Y = 0
+	a.remoteBotCfgFilter = ""
 	a.remoteBotFormErrs = map[string]string{}
 	a.remoteBotFormErr = ""
 	a.remoteBotAllowConfirm = false
@@ -422,12 +428,43 @@ func (a *App) remoteBotCard(c *ui.Context, p appPalette) {
 				}
 			})
 		}
-
-		// 新增/编辑内联表单
-		if a.remoteBotFormOpen {
-			a.remoteBotFormView(c, p, readonly)
-		}
 	})
+}
+
+// remoteBotModal 新增/编辑远程打包机器人的模态弹窗（Iter 13：替代原内联表单，避免撑长设置页）。
+func (a *App) remoteBotModal(c *ui.Context, p appPalette) {
+	if !a.remoteBotFormOpen {
+		return
+	}
+	open := a.remoteBotFormOpen
+	readonly := a.writeBlocked()
+	title := "新增远程打包机器人"
+	if a.remoteBotForm.EditID != "" {
+		title = "编辑远程打包机器人"
+	}
+	m := ui.Modal(c, &open, func() {
+		panel := p.card(ui.Column(c.Key("rbot-modal-panel"))).Width(780).Padding(16, 18).Gap(10).Radius(14).
+			Background(p.Surface).Border(1, p.Border).Shadow(0, 18, 48, 0, p.Shadow)
+		panel.Children(func() {
+			ui.Row(c.Key("rbot-modal-head")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c.Key("rbot-modal-title"), title).FontSize(16).Bold().TextColor(p.Text).Grow(1).SingleLine()
+				if appIconBtn(c, p, "rbot-modal-close", iconWinClose, "关闭", false).Clicked() {
+					a.closeRemoteBotForm()
+					a.invalidate()
+				}
+			})
+			ui.Box(c.Key("rbot-modal-div")).FillWidth().Height(1).Background(p.Border)
+			ui.Scroll(c.Key("rbot-modal-scroll")).Height(560).FillWidth().TrackScroll(&a.remoteBotModalScroll).Children(func() {
+				ui.Column(c.Key("rbot-modal-body")).FillWidth().Padding(0, 8).Children(func() {
+					a.remoteBotFormView(c, p, readonly)
+				})
+			})
+		})
+	})
+	if m.Dismissed() && a.remoteBotFormOpen {
+		a.closeRemoteBotForm()
+		a.invalidate()
+	}
 }
 
 func shortClock(ts string) string {
@@ -438,7 +475,7 @@ func shortClock(ts string) string {
 	return ts
 }
 
-// remoteBotFormView 新增/编辑机器人内联表单。
+// remoteBotFormView 新增/编辑机器人表单内容（渲染在模态弹窗的滚动区内，Iter 13）。
 func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 	f := &a.remoteBotForm
 	editing := f.EditID != ""
@@ -448,11 +485,7 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 		}
 	}
 
-	title := "新增远程打包机器人"
-	if editing {
-		title = "编辑远程打包机器人"
-	}
-	form := p.inset(ui.Column(c.Key("rbot-form"))).FillWidth().Padding(14, 16).Gap(12)
+	form := ui.Column(c.Key("rbot-form")).FillWidth().Gap(12)
 	form.Children(func() {
 		if a.remoteBotFormErr != "" && editing {
 			errBox := p.inset(ui.Row(c.Key("rbot-form-err-row"))).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).
@@ -471,8 +504,6 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 				}
 			})
 		}
-
-		ui.Text(c.Key("rbot-form-title"), title).FontSize(13.5).FontWeight(600).TextColor(p.Text).SingleLine()
 
 		// 名称
 		formCol(c, p, "rbot-f-name", "名称", "", func() ui.Element {
@@ -583,13 +614,31 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 		if len(f.ConfigRows) == 0 {
 			ui.Text(c.Key("rbot-cfg-none"), "暂无可选择的部署配置，请先创建部署配置。").FontSize(12).TextColor(p.TextMuted)
 		} else {
+			q := strings.ToLower(strings.TrimSpace(a.remoteBotCfgFilter))
+			visible := 0
+			for i := range f.ConfigRows {
+				row := f.ConfigRows[i]
+				if q != "" && !strings.Contains(strings.ToLower(row.Name+" "+row.ConfigID+" "+row.Alias), q) {
+					continue
+				}
+				visible++
+			}
+			ui.Row(c.Key("rbot-cfg-filter-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.TextInput(c.Key("rbot-cfg-filter"), &a.remoteBotCfgFilter).Placeholder("筛选配置名称 / 配置 ID / 别名…").Grow(1).Padding(5, 8).Radius(7).FontSize(12).Disabled(readonly)
+				ui.Text(c.Key("rbot-cfg-count"), fmt.Sprintf("显示 %d / %d", visible, len(f.ConfigRows))).FontSize(11.5).TextColor(p.TextMuted).Shrink(0)
+			})
 			cfgBox := p.inset(ui.Column(c.Key("rbot-configs"))).FillWidth().Padding(6, 8).Gap(4)
 			cfgBox.Children(func() {
+				shown := 0
 				for i := range f.ConfigRows {
 					row := &f.ConfigRows[i]
-					if i > 0 {
+					if q != "" && !strings.Contains(strings.ToLower(row.Name+" "+row.ConfigID+" "+row.Alias), q) {
+						continue
+					}
+					if shown > 0 {
 						ui.Box(c.Key("rbot-cfg-div-" + row.ConfigID)).FillWidth().Height(1).Background(p.Divider)
 					}
+					shown++
 					ui.Column(c.Key("rbot-cfg-row-"+row.ConfigID)).FillWidth().Gap(4).Padding(4, 0).Children(func() {
 						ui.Row(c.Key("rbot-cfg-main-" + row.ConfigID)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 							label := row.Name
@@ -617,6 +666,9 @@ func (a *App) remoteBotFormView(c *ui.Context, p appPalette, readonly bool) {
 							ui.Text(c.Key("rbot-alias-err-"+row.ConfigID), msg).FontSize(11.5).TextColor(p.DangerText)
 						}
 					})
+				}
+				if shown == 0 {
+					ui.Text(c.Key("rbot-cfg-no-match"), "没有匹配的配置").FontSize(12).TextColor(p.TextMuted).Padding(8, 4)
 				}
 			})
 		}

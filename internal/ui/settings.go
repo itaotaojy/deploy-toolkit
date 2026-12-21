@@ -29,121 +29,151 @@ type updateState struct {
 	donePath    string               // 下载成功后的文件路径（已解压）
 }
 
-// settingsPage 设置页：基础设置表单 + 版本更新 + 软件运行日志。
-// 版式：最大 1080px 宽度的左对齐内容列，各区块为独立卡片，标题带图标与说明。
+// settingsTabLabels 设置页 4 个子页签（Iter 13 改版）。
+var settingsTabLabels = []string{"通用与构建", "通知", "集成与远程", "服务与维护"}
+
+// settingsPage 设置页：顶部子页签 + 按域渲染卡片（Iter 13 改版，避免单页纵向堆叠）。
+// 版式：最大 1080px 宽度的左对齐内容列；标题与页签固定，内容区独立滚动。
 func (a *App) settingsPage(c *ui.Context) {
 	t := c.Theme()
 	p := paletteFor(t.Dark)
 
-	// 内容可能超出一屏（版本更新 + 运行日志），用 Scroll 包裹
-	ui.Scroll(c.Key("settings-scroll")).Grow(1).FillWidth().Children(func() {
-		ui.Column(c.Key("settings")).Gap(16).MaxWidth(1080).FillWidth().Children(func() {
-			// ---------- 页面标题 ----------
-			pageTitle(c, p, "set-title", "设置", "外观主题、全局构建参数、通知渠道、后台服务、版本更新与运行日志")
+	if a.settingsTab < 0 || a.settingsTab >= len(settingsTabLabels) {
+		a.settingsTab = 0
+	}
 
-			// ========== 外观主题卡片 ==========
-			a.appearanceCard(c, p)
+	ui.Column(c.Key("settings-page")).Grow(1).FillWidth().Children(func() {
+		// 固定头部：页面标题 + 子页签栏
+		head := ui.Column(c.Key("settings-head")).MaxWidth(1080).FillWidth().Gap(12)
+		head.Children(func() {
+			pageTitle(c, p, "set-title", "设置", "按功能域分为四组：通用与构建、通知、集成与远程、服务与维护")
+			a.settingsTabs(c, p)
+		})
 
-			// ========== 基础设置卡片 ==========
-			form := p.card(ui.Column(c.Key("set-form"))).FillWidth().Padding(18, 20).Gap(16)
-			form.Children(func() {
-				sectionTitle(c, p, "set-sec-base", "基础设置", "构建环境、远程执行与日志策略", iconSliders)
-
-				// 第一行：执行超时 / 运行日志保留天数
-				ui.Row(c.Key("set-row1")).Gap(16).Children(func() {
-					formCol(c, p, "set-f-timeout", "执行超时（秒）", "单次部署命令的最长等待时间，范围 1–3600", func() ui.Element {
-						return ui.NumberInput(c.Key("num-timeout"), &a.setExecTimeout, 1, 3600, 10).Width(180).Padding(7, 10).Radius(8)
-					})
-					formCol(c, p, "set-f-retention", "运行日志保留天数", "仅作用于部署运行日志，0 表示不清理", func() ui.Element {
-						return ui.NumberInput(c.Key("num-retention"), &a.setLogRetention, 0, 365, 1).Width(180).Padding(7, 10).Radius(8)
-					})
-				})
-
-				// 第二行：Maven / JAVA_HOME / 堆上限
-				ui.Row(c.Key("set-row2")).Gap(16).Children(func() {
-					formCol(c, p, "set-f-maven", "Maven 路径", "留空时自动探测本机 Maven", func() ui.Element {
-						return ui.TextInput(c.Key("in-maven"), &a.setMavenPath).Placeholder("留空自动探测").FillWidth().Padding(7, 10).Radius(8)
-					})
-					formCol(c, p, "set-f-java", "JAVA_HOME", "留空时使用环境变量 JAVA_HOME", func() ui.Element {
-						return ui.TextInput(c.Key("in-java"), &a.setJavaHome).Placeholder("留空使用环境变量 JAVA_HOME").FillWidth().Padding(7, 10).Radius(8)
-					})
-					formCol(c, p, "set-f-heap", "守护进程堆上限", "如 768m；留空跟随工具默认 2G", func() ui.Element {
-						return ui.TextInput(c.Key("in-heap"), &a.setMavenHeap).Placeholder("留空默认 2G").FillWidth().Padding(7, 10).Radius(8)
-					})
-				})
-
-				// 第三行：守护进程清理（缓存 / 离线已下沉到各部署配置）
-				ui.Row(c.Key("set-build-opts")).Gap(20).AlignItems(ui.Center).Children(func() {
-					ui.Checkbox(c.Key("cb-stop-daemon"), &a.setMavenStopDaemon, "构建后停守护进程")
-				})
-				ui.Text(c.Key("set-build-hint"), "构建结束后停止 mvnd 守护进程，回收常驻内存；构建缓存与离线构建在各部署配置中单独设置。").
-					FontSize(11.5).TextColor(p.TextMuted)
-
-				// 第四行：远程环境前缀
-				ui.Row(c.Key("set-row3")).Children(func() {
-					col := formCol(c, p, "set-f-prefix", "远程环境前缀", "远程命令执行前会自动拼接在命令前，用于导出环境变量", func() ui.Element {
-						return ui.TextInput(c.Key("in-prefix"), &a.setEnvPrefix).Placeholder("例如 export PATH=/usr/local/bin:$PATH").FillWidth().Padding(7, 10).Radius(8)
-					})
-					col.Width(720).Grow(0)
-				})
-
-				ui.Box(c.Key("set-div1")).FillWidth().Height(1).Background(p.Border)
-
-				// 远程执行选项（开关行）
-				ui.Column(c.Key("set-toggles")).FillWidth().Gap(14).Children(func() {
-					settingToggleRow(c, p, "set-shell", "使用登录 Shell 执行远程命令（bash -lc）",
-						"启用后可加载 /etc/profile 等登录环境，适合依赖登录环境变量的服务", "", &a.setLoginShell)
-					settingToggleRow(c, p, "set-insecure", "跳过主机密钥校验",
-						"关闭时校验远程主机指纹，可防止中间人攻击；仅在可信任的内网调试时临时开启", "不推荐", &a.setInsecure)
-				})
-
-				ui.Box(c.Key("set-div2")).FillWidth().Height(1).Background(p.Border)
-
-				// 底部操作区：提示 + 保存按钮
-				ui.Row(c.Key("set-actions")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c.Key("set-hint"), "修改后点击右侧按钮保存生效").FontSize(12).TextColor(p.TextMuted)
-					ui.Box(c.Key("set-actions-sp")).Grow(1)
-					if appBtn(c, p, "set-save", "保存设置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
-						a.saveSettings()
-					}
-				})
+		ui.Scroll(c.Key("settings-scroll")).Grow(1).FillWidth().Children(func() {
+			wrap := ui.Column(c.Key("settings-content-wrap")).Gap(16).MaxWidth(1080).FillWidth().Padding(16, 0)
+			wrap.Children(func() {
+				switch a.settingsTab {
+				case 1:
+					// ========== 通知 ==========
+					a.notifyCard(c, p)
+					a.notifyChannelsCard(c, p)
+					a.notifyPolicyCard(c, p)
+					a.notifyLogsCard(c, p)
+				case 2:
+					// ========== 集成与远程 ==========
+					a.inboundCard(c, p)
+					a.remoteBotCard(c, p)
+					a.remoteLogsCard(c, p)
+				case 3:
+					// ========== 服务与维护 ==========
+					a.serviceCard(c, p)
+					a.closeBehaviorCard(c, p)
+					a.updateCard(c, p)
+					a.appLogCard(c, p)
+				default:
+					// ========== 通用与构建 ==========
+					a.appearanceCard(c, p)
+					a.settingsBaseForm(c, p)
+					a.toolchainCard(c, p)
+				}
 			})
+		})
+	})
+}
 
-			// ========== 工具链卡片（Gradle / Go / Node.js / Python） ==========
-			a.toolchainCard(c, p)
+// settingsTabs 设置页顶部分页签：下划线式（选中加粗 + 强调色指示条），与详情页页签一致。
+func (a *App) settingsTabs(c *ui.Context, p appPalette) {
+	tabs := ui.TabsBase(c.Key("settings-tabs"), &a.settingsTab, len(settingsTabLabels))
+	tabs.List.Gap(4).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		for i, label := range settingsTabLabels {
+			i, label := i, label
+			tab := tabs.Tab(i).Padding(8, 16).Radius(8).FocusRing(false)
+			on := a.settingsTab == i
+			if on {
+				tab.TextColor(p.Text).FontWeight(600)
+			} else {
+				tab.TextColor(p.TextMuted)
+				if tab.Hovered() {
+					tab.TextColor(p.TextSecondary)
+				}
+			}
+			tab.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+				if on {
+					h := float32(2.5)
+					pt.Fill(ui.Rect{X: r.X + 12, Y: r.Y + r.H - h, W: r.W - 24, H: h}, p.Accent, h/2)
+				}
+			})
+			tab.Children(func() {
+				ui.Text(c, label).FontSize(13.5).SingleLine()
+			})
+		}
+	})
+}
 
-			// ========== 系统通知卡片 ==========
-			a.notifyCard(c, p)
+// settingsBaseForm 通用与构建页签的「基础设置」卡片。
+func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
+	form := p.card(ui.Column(c.Key("set-form"))).FillWidth().Padding(18, 20).Gap(16)
+	form.Children(func() {
+		sectionTitle(c, p, "set-sec-base", "基础设置", "构建环境、远程执行与日志策略", iconSliders)
 
-			// ========== 通知渠道卡片（钉钉 / 企业微信 / 飞书 / 自定义 Webhook） ==========
-			a.notifyChannelsCard(c, p)
+		// 第一行：执行超时 / 运行日志保留天数
+		ui.Row(c.Key("set-row1")).Gap(16).Children(func() {
+			formCol(c, p, "set-f-timeout", "执行超时（秒）", "单次部署命令的最长等待时间，范围 1–3600", func() ui.Element {
+				return ui.NumberInput(c.Key("num-timeout"), &a.setExecTimeout, 1, 3600, 10).Width(180).Padding(7, 10).Radius(8)
+			})
+			formCol(c, p, "set-f-retention", "运行日志保留天数", "仅作用于部署运行日志，0 表示不清理", func() ui.Element {
+				return ui.NumberInput(c.Key("num-retention"), &a.setLogRetention, 0, 365, 1).Width(180).Padding(7, 10).Radius(8)
+			})
+		})
 
-			// ========== 通知记录卡片（最近发送结果与失败重发） ==========
-			a.notifyLogsCard(c, p)
+		// 第二行：Maven / JAVA_HOME / 堆上限
+		ui.Row(c.Key("set-row2")).Gap(16).Children(func() {
+			formCol(c, p, "set-f-maven", "Maven 路径", "留空时自动探测本机 Maven", func() ui.Element {
+				return ui.TextInput(c.Key("in-maven"), &a.setMavenPath).Placeholder("留空自动探测").FillWidth().Padding(7, 10).Radius(8)
+			})
+			formCol(c, p, "set-f-java", "JAVA_HOME", "留空时使用环境变量 JAVA_HOME", func() ui.Element {
+				return ui.TextInput(c.Key("in-java"), &a.setJavaHome).Placeholder("留空使用环境变量 JAVA_HOME").FillWidth().Padding(7, 10).Radius(8)
+			})
+			formCol(c, p, "set-f-heap", "守护进程堆上限", "如 768m；留空跟随工具默认 2G", func() ui.Element {
+				return ui.TextInput(c.Key("in-heap"), &a.setMavenHeap).Placeholder("留空默认 2G").FillWidth().Padding(7, 10).Radius(8)
+			})
+		})
 
-			// ========== 通知发送策略卡片（静默时段 / 限流队列 / 超长截断，T-N-09） ==========
-			a.notifyPolicyCard(c, p)
+		// 第三行：守护进程清理（缓存 / 离线已下沉到各部署配置）
+		ui.Row(c.Key("set-build-opts")).Gap(20).AlignItems(ui.Center).Children(func() {
+			ui.Checkbox(c.Key("cb-stop-daemon"), &a.setMavenStopDaemon, "构建后停守护进程")
+		})
+		ui.Text(c.Key("set-build-hint"), "构建结束后停止 mvnd 守护进程，回收常驻内存；构建缓存与离线构建在各部署配置中单独设置。").
+			FontSize(11.5).TextColor(p.TextMuted)
 
-			// ========== 入站回调卡片（IM 卡片回调 / 通用入站通知，T-N-10） ==========
-			a.inboundCard(c, p)
+		// 第四行：远程环境前缀
+		ui.Row(c.Key("set-row3")).Children(func() {
+			col := formCol(c, p, "set-f-prefix", "远程环境前缀", "远程命令执行前会自动拼接在命令前，用于导出环境变量", func() ui.Element {
+				return ui.TextInput(c.Key("in-prefix"), &a.setEnvPrefix).Placeholder("例如 export PATH=/usr/local/bin:$PATH").FillWidth().Padding(7, 10).Radius(8)
+			})
+			col.Width(720).Grow(0)
+		})
 
-			// ========== 远程打包机器人卡片（飞书 / 钉钉，Iter 12） ==========
-			a.remoteBotCard(c, p)
+		ui.Box(c.Key("set-div1")).FillWidth().Height(1).Background(p.Border)
 
-			// ========== 远程指令记录卡片（Iter 12） ==========
-			a.remoteLogsCard(c, p)
+		// 远程执行选项（开关行）
+		ui.Column(c.Key("set-toggles")).FillWidth().Gap(14).Children(func() {
+			settingToggleRow(c, p, "set-shell", "使用登录 Shell 执行远程命令（bash -lc）",
+				"启用后可加载 /etc/profile 等登录环境，适合依赖登录环境变量的服务", "", &a.setLoginShell)
+			settingToggleRow(c, p, "set-insecure", "跳过主机密钥校验",
+				"关闭时校验远程主机指纹，可防止中间人攻击；仅在可信任的内网调试时临时开启", "不推荐", &a.setInsecure)
+		})
 
-			// ========== 后台服务卡片（Windows 服务安装/启停/卸载） ==========
-			a.serviceCard(c, p)
+		ui.Box(c.Key("set-div2")).FillWidth().Height(1).Background(p.Border)
 
-			// ========== 关闭窗口行为卡片（托盘 / 退出，T-S-08） ==========
-			a.closeBehaviorCard(c, p)
-
-			// ========== 版本更新卡片 ==========
-			a.updateCard(c, p)
-
-			// ========== 软件运行日志卡片 ==========
-			a.appLogCard(c, p)
+		// 底部操作区：提示 + 保存按钮
+		ui.Row(c.Key("set-actions")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c.Key("set-hint"), "修改后点击右侧按钮保存生效").FontSize(12).TextColor(p.TextMuted)
+			ui.Box(c.Key("set-actions-sp")).Grow(1)
+			if appBtn(c, p, "set-save", "保存设置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
+				a.saveSettings()
+			}
 		})
 	})
 }

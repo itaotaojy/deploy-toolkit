@@ -144,3 +144,11 @@
 - [x] **T-R-15** 测试与文档：`iter122_test.go`（飞书卡片 JSON/按钮值归一化、Manager 卡片动作与权限、重启恢复）、`cli/bot_test.go`、`remotebot_ui_test.go` 已删除配置标记；`docs/ui-design.md` 10.8、`docs/remote-build-bot-design.md` 状态同步；显式包列表 `gofmt/vet/test` 通过后提交 `dev`。
 
 > 手工验收项：飞书开放平台「事件与回调 → 回调配置」选择「使用长连接接收回调」并订阅 `card.action.trigger`，使用真实应用凭据点击结果卡片按钮验证；钉钉仍使用文字指令。
+
+### Iter 13：设置页信息架构改版（已完成，2026-12-21）
+
+- [x] **T-SET-01**（UI 先行）`docs/ui-design.md` 第 11 章定稿：设置页 14 张卡片按功能域拆为顶部 4 个下划线页签（通用与构建 / 通知 / 集成与远程 / 服务与维护）；远程机器人新增/编辑表单改为模态弹窗 + 内部滚动 + 可触发配置筛选；明确跨页跳转定位与 Iter 13 截图用例。
+- [x] **T-SET-02** 实现：`internal/ui/settings.go` 四页签渲染（固定头部 `settings-head` + `ui.TabsBase(\"settings-tabs\")` + 滚动内容区 `settings-scroll`，基础设置抽为 `settingsBaseForm`）；`internal/ui/detail_notify.go` 与 `internal/ui/service_ui.go` 跨页跳转定位对应页签；`internal/ui/remotebot_ui.go` 移除内联表单，新增 `remoteBotModal`（`ui.Modal`、面板 780 宽、`rbot-modal-scroll` 高度 560、`TrackScroll` 复位）、配置筛选（`rbot-cfg-filter` / `rbot-cfg-count` / `rbot-cfg-no-match`）；`internal/ui/app.go` 新增 `settingsTab`、`remoteBotCfgFilter`、`remoteBotModalScroll`。
+- [x] **T-SET-03** 测试与文档：`remotebot_ui_test.go` 新增 `TestSettingsTabsAndRemoteBotModalFilter`（四页签切换、弹窗渲染、筛选无匹配/按名称过滤、关闭复位）；`interactions_test.go` 适配通知页签定位；`screens_test.go` 适配既有设置整页用例并新增 Iter 13 截图用例（4 页签、筛选弹窗、空状态、3 个机器人表单弹窗形态）；iter13 截图浅/深走查通过；显式包列表 `gofmt/vet/test` 通过后提交 `dev`。
+
+> Iter 13 截图：`build/ui-preview/iters/iter13-settings/`（`settings-tab-general|notify|integrations|service`、`settings-rbot-modal-config-filter`、`settings-tab-notify-empty`、`settings-tab-integrations-empty`、`settings-remote-bot-form-feishu|dingtalk`、`settings-remote-bot-error` 等浅/深各一张，目录被 gitignore）。

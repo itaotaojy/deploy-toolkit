@@ -544,6 +544,7 @@ func TestScreens(t *testing.T) {
 		})
 		shot("settings-"+mode.suffix, mode.dark, func() {
 			app.navTab = 3
+			app.settingsTab = 0
 			app.editingHost = false
 			app.notifyFormOpen = false
 			app.notifyFormErr = ""
@@ -551,14 +552,16 @@ func TestScreens(t *testing.T) {
 			app.notifyConfirmDel = ""
 			app.notifyChLoaded = false // 触发重新加载真实渠道列表
 		})
-		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 3740, func() {
+		shotSize("settings-full-"+mode.suffix, mode.dark, 1360, 1500, func() {
 			app.navTab = 3
+			app.settingsTab = 0
 			app.editingHost = false
 			app.notifyChLoaded = false
 			app.notifyLogsLoaded = false
 		})
-		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 3260, func() {
+		shotSize("settings-toolchains-"+mode.suffix, mode.dark, 1360, 1500, func() {
 			app.navTab = 3
+			app.settingsTab = 0
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
 			app.notifyLogsLoaded = false
@@ -569,23 +572,26 @@ func TestScreens(t *testing.T) {
 				"python": "✗ 未找到 Python（已尝试：设置页路径；PATH 中未找到 python3 / python）",
 			}
 		})
-		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 3260, func() {
+		shotSize("settings-notify-records-"+mode.suffix, mode.dark, 1360, 1700, func() {
 			app.navTab = 3
+			app.settingsTab = 1
 			app.notifyChLoaded = false
 			app.notifyFormOpen = false
 			app.notifyLogsFilter = ""
 			app.notifyLogsLoaded = false
 		})
-		shotSize("settings-notify-empty-"+mode.suffix, mode.dark, 1360, 1500, func() {
+		shotSize("settings-notify-empty-"+mode.suffix, mode.dark, 1360, 1400, func() {
 			app.navTab = 3
+			app.settingsTab = 1
 			app.notifyChLoaded = true
 			app.notifyChannels = nil
 			app.notifyChErr = ""
 			app.notifyFormOpen = false
 			app.notifyConfirmDel = ""
 		})
-		shotSize("settings-notify-form-"+mode.suffix, mode.dark, 1360, 1900, func() {
+		shotSize("settings-notify-form-"+mode.suffix, mode.dark, 1360, 1600, func() {
 			app.navTab = 3
+			app.settingsTab = 1
 			app.notifyChLoaded = false
 			app.notifyConfirmDel = ""
 			app.openNotifyForm(nil)
@@ -1097,6 +1103,7 @@ func TestScreens(t *testing.T) {
 			app.modalCfgID = "cfg-cmdb"
 			app.modalRunID = app.detail.runID
 		})
+		app.modalOpen = false // 结果弹窗用例结束，后续截图不应被遮罩覆盖
 		// ---------- Iter 12：远程打包机器人 + 远程指令记录 + Git 拉取与分支 ----------
 		remoteCfgIDs := []string{}
 		for _, cfg := range app.configs {
@@ -1141,7 +1148,9 @@ func TestScreens(t *testing.T) {
 			_, p := app.theme(c)
 			app.remoteBotCard(c, p)
 		})
-		shotView("settings-remote-bot-form-feishu-"+mode.suffix, mode.dark, 1120, 1320, func(c *ui.Context) {
+		shot("settings-remote-bot-form-feishu-"+mode.suffix, mode.dark, func() {
+			app.navTab = 3
+			app.settingsTab = 2
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1171,10 +1180,10 @@ func TestScreens(t *testing.T) {
 					row.GitEnabled = true
 				}
 			}
-			_, p := app.theme(c)
-			app.remoteBotCard(c, p)
 		})
-		shotView("settings-remote-bot-form-dingtalk-"+mode.suffix, mode.dark, 1120, 1300, func(c *ui.Context) {
+		shot("settings-remote-bot-form-dingtalk-"+mode.suffix, mode.dark, func() {
+			app.navTab = 3
+			app.settingsTab = 2
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1195,10 +1204,10 @@ func TestScreens(t *testing.T) {
 					app.remoteBotForm.ConfigRows[i].GitAllowBranch = true
 				}
 			}
-			_, p := app.theme(c)
-			app.remoteBotCard(c, p)
 		})
-		shotView("settings-remote-bot-error-"+mode.suffix, mode.dark, 1120, 1360, func(c *ui.Context) {
+		shot("settings-remote-bot-error-"+mode.suffix, mode.dark, func() {
+			app.navTab = 3
+			app.settingsTab = 2
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.remoteBotsLoaded = true
 			app.remoteBotsErr = ""
@@ -1220,8 +1229,6 @@ func TestScreens(t *testing.T) {
 				"configs": "请至少勾选一个可触发配置",
 				"alias:" + app.remoteBotForm.ConfigRows[0].ConfigID: "别名仅可包含字母、数字、_、-",
 			}
-			_, p := app.theme(c)
-			app.remoteBotCard(c, p)
 		})
 		shotView("remote-logs-list-"+mode.suffix, mode.dark, 1120, 430, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
@@ -1294,7 +1301,80 @@ func TestScreens(t *testing.T) {
 		app.runList = ui.ListState{}
 		app.detail.runs = nil
 		app.detail.cfg = model.DeployConfig{}
-		// 重置 Iter 12 状态，避免影响后续截图
+
+		// ---------- Iter 13：设置页分页签 + 机器人表单弹窗 ----------
+		app.modalOpen = false // 关闭前一用例 result-fail 遗留的结果弹窗
+		shotSize("settings-tab-general-"+mode.suffix, mode.dark, 1360, 1500, func() {
+			app.navTab = 3
+			app.settingsTab = 0
+			app.closeRemoteBotForm()
+			app.notifyChLoaded = false
+			app.notifyFormOpen = false
+			app.toolProbe = map[string]string{
+				"gradle": "✓ Gradle 8.7",
+				"go":     "✓ go version go1.27.3 windows/amd64",
+				"node":   "✓ v20.11.0",
+			}
+		})
+		shotSize("settings-tab-notify-"+mode.suffix, mode.dark, 1360, 1900, func() {
+			app.navTab = 3
+			app.settingsTab = 1
+			app.closeRemoteBotForm()
+			app.notifyChLoaded = false
+			app.notifyLogsLoaded = false
+			app.notifyFormOpen = false
+		})
+		shotSize("settings-tab-integrations-"+mode.suffix, mode.dark, 1360, 1600, func() {
+			app.navTab = 3
+			app.settingsTab = 2
+			app.closeRemoteBotForm()
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = false
+			app.remoteLogsLoaded = false
+		})
+		shotSize("settings-tab-service-"+mode.suffix, mode.dark, 1360, 1500, func() {
+			app.navTab = 3
+			app.settingsTab = 3
+			app.closeRemoteBotForm()
+			setSvc("not_installed", "unknown", 0, false, "")
+		})
+		shot("settings-rbot-modal-config-filter-"+mode.suffix, mode.dark, func() {
+			app.navTab = 3
+			app.settingsTab = 2
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBotsErr = ""
+			app.newRemoteBotForm("feishu")
+			app.remoteBotForm.Name = "发布助手"
+			app.remoteBotForm.FeishuAppID = "cli_a1b2c3d4e5f6"
+			app.remoteBotForm.FeishuSecret = "demo-app-secret"
+			app.remoteBotForm.AllowText = "ou_zhangsan"
+			app.remoteBotForm.Enabled = true
+			app.remoteBotCfgFilter = "monitor"
+			app.remoteBotModalScroll.Y = 760 // 滚动到「可触发配置」筛选区展示
+		})
+		shotSize("settings-tab-notify-empty-"+mode.suffix, mode.dark, 1360, 1100, func() {
+			app.navTab = 3
+			app.settingsTab = 1
+			app.closeRemoteBotForm()
+			app.notifyChLoaded = true
+			app.notifyChannels = nil
+			app.notifyChErr = ""
+			app.notifyFormOpen = false
+			app.notifyConfirmDel = ""
+		})
+		shotSize("settings-tab-integrations-empty-"+mode.suffix, mode.dark, 1360, 1100, func() {
+			app.navTab = 3
+			app.settingsTab = 2
+			app.closeRemoteBotForm()
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.remoteBotsLoaded = true
+			app.remoteBots = nil
+			app.remoteBotsErr = ""
+			app.inboundEnabled = false
+		})
+
+		// 重置 Iter 12/13 状态，避免影响后续截图
 		app.closeRemoteBotForm()
 		app.remoteBots = nil
 		app.remoteBotsLoaded = false
