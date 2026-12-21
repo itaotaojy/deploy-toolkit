@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net"
@@ -33,9 +34,10 @@ import (
 )
 
 const (
-	SettingEnabled = "inbound_enabled"
-	SettingPort    = "inbound_port"
-	SettingSecret  = "inbound_secret"
+	SettingEnabled   = "inbound_enabled"
+	SettingPort      = "inbound_port"
+	SettingSecret    = "inbound_secret"
+	SettingPublicURL = "inbound_public_url" // 卡片按钮使用的对外可达地址（反向代理/公网 HTTPS），留空回退 http://127.0.0.1:<port>
 
 	ListenHost  = "127.0.0.1"
 	DefaultPort = "8787"
@@ -273,18 +275,104 @@ func writeErr(w http.ResponseWriter, code int, errCode string) {
 	writeJSON(w, code, apiResp{"ok": false, "error": errCode})
 }
 
+// imResponder 根据请求方式返回 JSON（POST API）或 HTML（GET 卡片按钮直达浏览器）。
+type imResponder struct {
+	w    http.ResponseWriter
+	html bool
+}
+
+func (r imResponder) ok(v apiResp) {
+	if !r.html {
+		writeJSON(r.w, http.StatusOK, v)
+		return
+	}
+	r.page(http.StatusOK, v)
+}
+
+func (r imResponder) fail(code int, errCode string) {
+	r.failWith(code, errCode, "")
+}
+
+func (r imResponder) failWith(code int, errCode, msg string) {
+	if msg == "" {
+		msg = imErrorText(errCode)
+	}
+	v := apiResp{"ok": false, "error": errCode, "message": msg}
+	if !r.html {
+		writeJSON(r.w, code, v)
+		return
+	}
+	r.page(code, v)
+}
+
+func (r imResponder) page(code int, v apiResp) {
+	msg, _ := v["message"].(string)
+	ok, _ := v["ok"].(bool)
+	title := "操作成功"
+	if !ok {
+		title = "操作未完成"
+		if msg == "" {
+			msg, _ = v["error"].(string)
+		}
+	}
+	if msg == "" {
+		msg = "请求已处理"
+	}
+	r.w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	r.w.Header().Set("Cache-Control", "no-store")
+	r.w.WriteHeader(code)
+	fmt.Fprintf(r.w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Deploy Toolkit · %s</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;background:#f5f6f8;color:#1f2329;margin:0;padding:32px}main{max-width:560px;margin:0 auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.08)}h1{font-size:18px;margin:0 0 12px}p{font-size:14px;line-height:1.6;word-break:break-all;margin:0}</style></head><body><main><h1>%s</h1><p>%s</p></main></body></html>`,
+		title, html.EscapeString(title), html.EscapeString(msg))
+}
+
+func imErrorText(code string) string {
+	switch code {
+	case "channel_not_found":
+		return "通知渠道不存在"
+	case "secret_not_configured":
+		return "未配置入站密钥或渠道加签密钥"
+	case "invalid_token":
+		return "动作链接无效或签名不匹配"
+	case "token_expired":
+		return "动作链接已过期，请重新触发通知"
+	case "token_used":
+		return "该动作已执行过，链接已失效"
+	case "action_not_allowed":
+		return "不支持的动作"
+	case "missing_fields":
+		return "缺少必要参数"
+	case "run_not_active":
+		return "该运行已结束，无需取消"
+	case "run_not_found":
+		return "运行记录不存在"
+	case "deploy_failed":
+		return "重新部署失败，请查看桌面端日志"
+	case "trigger_unavailable", "pipeline_unavailable":
+		return "当前未启用后台调度，无法执行该动作"
+	default:
+		return code
+	}
+}
+
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if strings.HasPrefix(path, "/callbacks/im/") {
+		if r.Method != http.MethodPost && r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET, POST")
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		s.handleIM(w, r, strings.TrimPrefix(path, "/callbacks/im/"))
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
-	path := r.URL.Path
 	switch {
 	case path == "/callbacks/notify" || strings.HasPrefix(path, "/callbacks/notify/"):
 		s.handleNotify(w, r)
-	case strings.HasPrefix(path, "/callbacks/im/"):
-		s.handleIM(w, r, strings.TrimPrefix(path, "/callbacks/im/"))
 	default:
 		writeErr(w, http.StatusNotFound, "not_found")
 	}
@@ -398,44 +486,53 @@ func validAction(a string) bool {
 
 func (s *Server) handleIM(w http.ResponseWriter, r *http.Request, channelID string) {
 	channelID = strings.TrimSpace(channelID)
+	resp := imResponder{w: w, html: r.Method == http.MethodGet}
 	if channelID == "" || strings.Contains(channelID, "/") {
-		writeErr(w, http.StatusNotFound, "not_found")
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxIMBody+1))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_body")
-		return
-	}
-	if len(body) > maxIMBody {
-		writeErr(w, http.StatusRequestEntityTooLarge, "body_too_large")
+		resp.fail(http.StatusNotFound, "not_found")
 		return
 	}
 	var req imReq
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_json")
-		return
+	if r.Method == http.MethodGet {
+		q := r.URL.Query()
+		req.Action = q.Get("action")
+		req.RunID = q.Get("run_id")
+		req.Token = q.Get("token")
+		req.Expires, _ = strconv.ParseInt(strings.TrimSpace(q.Get("expires")), 10, 64)
+	} else {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxIMBody+1))
+		if err != nil {
+			resp.fail(http.StatusBadRequest, "bad_body")
+			return
+		}
+		if len(body) > maxIMBody {
+			resp.fail(http.StatusRequestEntityTooLarge, "body_too_large")
+			return
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			resp.fail(http.StatusBadRequest, "invalid_json")
+			return
+		}
 	}
 	req.Action = strings.TrimSpace(req.Action)
 	req.RunID = strings.TrimSpace(req.RunID)
 	req.Token = strings.ToLower(strings.TrimSpace(req.Token))
 	if !validAction(req.Action) {
 		slog.Warn("IM 回调被拒绝：动作不在白名单", "channel", channelID, "action", req.Action)
-		writeErr(w, http.StatusBadRequest, "action_not_allowed")
+		resp.fail(http.StatusBadRequest, "action_not_allowed")
 		return
 	}
 	if req.RunID == "" || req.Expires <= 0 || req.Token == "" {
-		writeErr(w, http.StatusBadRequest, "missing_fields")
+		resp.fail(http.StatusBadRequest, "missing_fields")
 		return
 	}
 	nowUnix := s.timeNow().Unix()
 	if nowUnix > req.Expires {
 		slog.Warn("IM 回调被拒绝：token 已过期", "channel", channelID, "action", req.Action, "run", req.RunID)
-		writeErr(w, http.StatusGone, "token_expired")
+		resp.fail(http.StatusGone, "token_expired")
 		return
 	}
 	if req.Expires > nowUnix+MaxActionTTL {
-		writeErr(w, http.StatusBadRequest, "expires_too_far")
+		resp.fail(http.StatusBadRequest, "expires_too_far")
 		return
 	}
 	secret, errCode := s.signingKey(channelID)
@@ -443,9 +540,9 @@ func (s *Server) handleIM(w http.ResponseWriter, r *http.Request, channelID stri
 		slog.Warn("IM 回调被拒绝", "channel", channelID, "reason", errCode)
 		switch errCode {
 		case "channel_not_found":
-			writeErr(w, http.StatusNotFound, errCode)
+			resp.fail(http.StatusNotFound, errCode)
 		default:
-			writeErr(w, http.StatusServiceUnavailable, errCode)
+			resp.fail(http.StatusServiceUnavailable, errCode)
 		}
 		return
 	}
@@ -454,7 +551,7 @@ func (s *Server) handleIM(w http.ResponseWriter, r *http.Request, channelID stri
 	want, _ := hex.DecodeString(wantHex)
 	if derr != nil || !hmac.Equal(got, want) {
 		slog.Warn("IM 回调验签失败", "channel", channelID, "action", req.Action, "run", req.RunID)
-		writeErr(w, http.StatusUnauthorized, "invalid_token")
+		resp.fail(http.StatusUnauthorized, "invalid_token")
 		return
 	}
 	// 一次性：同一 token 只能成功消费一次（重复提交拒绝）。
@@ -467,7 +564,7 @@ func (s *Server) handleIM(w http.ResponseWriter, r *http.Request, channelID stri
 	if _, seen := s.used[req.Token]; seen {
 		s.mu.Unlock()
 		slog.Warn("IM 回调被拒绝：token 已使用", "channel", channelID, "action", req.Action, "run", req.RunID)
-		writeErr(w, http.StatusConflict, "token_used")
+		resp.fail(http.StatusConflict, "token_used")
 		return
 	}
 	s.used[req.Token] = req.Expires
@@ -476,49 +573,49 @@ func (s *Server) handleIM(w http.ResponseWriter, r *http.Request, channelID stri
 	switch req.Action {
 	case ActionCancelRun:
 		if s.deps.Pipe == nil {
-			writeErr(w, http.StatusServiceUnavailable, "pipeline_unavailable")
+			resp.fail(http.StatusServiceUnavailable, "pipeline_unavailable")
 			return
 		}
 		stopped := s.deps.Pipe.StopRun(req.RunID)
 		slog.Info("IM 回调动作", "channel", channelID, "action", req.Action, "run", req.RunID, "stopped", stopped)
 		if !stopped {
-			writeErr(w, http.StatusConflict, "run_not_active")
+			resp.fail(http.StatusConflict, "run_not_active")
 			return
 		}
-		writeJSON(w, http.StatusOK, apiResp{"ok": true, "action": req.Action, "message": "已请求取消运行 " + shortID(req.RunID)})
+		resp.ok(apiResp{"ok": true, "action": req.Action, "message": "已请求取消运行 " + shortID(req.RunID)})
 
 	case ActionRedeploy:
 		run, errCode, err := s.lookupRun(req.RunID)
 		if errCode != "" {
 			if err != nil {
 				slog.Error("IM 回调读取运行记录失败", "run", req.RunID, "err", err)
-				writeErr(w, http.StatusInternalServerError, "store_failed")
+				resp.fail(http.StatusInternalServerError, "store_failed")
 			} else {
-				writeErr(w, http.StatusNotFound, errCode)
+				resp.fail(http.StatusNotFound, errCode)
 			}
 			return
 		}
 		if s.deps.TriggerDeploy == nil {
-			writeErr(w, http.StatusServiceUnavailable, "trigger_unavailable")
+			resp.fail(http.StatusServiceUnavailable, "trigger_unavailable")
 			return
 		}
 		newRunID, terr := s.deps.TriggerDeploy(run.ConfigID)
 		slog.Info("IM 回调动作", "channel", channelID, "action", req.Action, "run", req.RunID, "config", run.ConfigID, "new_run", newRunID, "err", terr)
 		if terr != nil {
-			writeJSON(w, http.StatusInternalServerError, apiResp{"ok": false, "error": "deploy_failed", "message": terr.Error()})
+			resp.failWith(http.StatusInternalServerError, "deploy_failed", terr.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, apiResp{"ok": true, "action": req.Action, "run_id": newRunID, "message": "已重新部署 " + shortID(newRunID)})
+		resp.ok(apiResp{"ok": true, "action": req.Action, "run_id": newRunID, "message": "已重新部署 " + shortID(newRunID)})
 
 	case ActionViewLog:
 		run, errCode, err := s.lookupRun(req.RunID)
 		if errCode != "" {
 			if err != nil {
 				slog.Error("IM 回调读取运行记录失败", "run", req.RunID, "err", err)
-				writeErr(w, http.StatusInternalServerError, "store_failed")
+				resp.fail(http.StatusInternalServerError, "store_failed")
 				return
 			}
-			writeErr(w, http.StatusNotFound, errCode)
+			resp.fail(http.StatusNotFound, errCode)
 			return
 		}
 		logPath := run.LogPath
@@ -538,7 +635,7 @@ func (s *Server) handleIM(w http.ResponseWriter, r *http.Request, channelID stri
 			msg = "已在界面打开运行日志；日志文件：" + logPath
 		}
 		slog.Info("IM 回调动作", "channel", channelID, "action", req.Action, "run", req.RunID, "log_path", logPath)
-		writeJSON(w, http.StatusOK, apiResp{"ok": true, "action": req.Action, "log_path": logPath, "message": msg})
+		resp.ok(apiResp{"ok": true, "action": req.Action, "log_path": logPath, "message": msg})
 	}
 }
 

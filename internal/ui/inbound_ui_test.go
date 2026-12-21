@@ -70,6 +70,36 @@ func TestInboundFormLazyLoadAndSave(t *testing.T) {
 	}
 }
 
+// TestInboundPublicURL 对外地址校验：非法 scheme/缺 host 拒绝；合法地址规范化去尾斜杠并保存。
+func TestInboundPublicURL(t *testing.T) {
+	app := newInteractionApp(t)
+	app.inboundLoaded = true
+	app.inboundPort = "8787"
+	app.inboundPublicURL = "dtk.example.com"
+	app.saveInbound()
+	if app.inboundErr != inboundErrURL {
+		t.Fatalf("缺少 scheme 应报错，实际 %q", app.inboundErr)
+	}
+	app.inboundPublicURL = "ftp://dtk.example.com"
+	app.saveInbound()
+	if app.inboundErr != inboundErrURL {
+		t.Fatalf("非 http(s) 应报错，实际 %q", app.inboundErr)
+	}
+	app.inboundPublicURL = "https://dtk.example.com/callbacks/"
+	app.saveInbound()
+	if app.inboundErr != "" || app.inboundPublicURL != "https://dtk.example.com/callbacks" {
+		t.Fatalf("合法地址保存异常: err=%q url=%q", app.inboundErr, app.inboundPublicURL)
+	}
+	if v, _ := app.store.GetSetting(inbound.SettingPublicURL); v != "https://dtk.example.com/callbacks" {
+		t.Fatalf("设置未保存: %q", v)
+	}
+	app.inboundPublicURL = ""
+	app.saveInbound()
+	if v, _ := app.store.GetSetting(inbound.SettingPublicURL); v != "" {
+		t.Fatalf("清空对外地址未保存: %q", v)
+	}
+}
+
 // TestGenerateInboundSecret 生成密钥：64 位 hex 落库、一次性明文展示、重新加载后折叠。
 func TestGenerateInboundSecret(t *testing.T) {
 	app := newInteractionApp(t)

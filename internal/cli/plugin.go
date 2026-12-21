@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -375,6 +376,8 @@ func cmdPluginPublish(args []string, stdout, stderr io.Writer) int {
 	indexPath := fs.String("index", "index.json", "索引仓库 index.json 路径")
 	baseURL := fs.String("base-url", "", "归档下载地址前缀（默认使用本地文件路径）")
 	tier := fs.String("tier", plugin.TierCommunity, "tier：official / verified / community")
+	signKeyPath := fs.String("sign-key", "", "ed25519 签名私钥文件（hex/base64 种子；也可用环境变量 DTK_PLUGIN_OFFICIAL_PRIVKEY）")
+	sigKeyID := fs.String("sig-key-id", "official", "签名 keyId（需与客户端官方公钥 keyId 对应）")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -388,6 +391,47 @@ func cmdPluginPublish(args []string, stdout, stderr io.Writer) int {
 	if !plugin.IsValidTier(*tier) {
 		fmt.Fprintf(stderr, "tier 非法：%q\n", *tier)
 		return 2
+	}
+	// 官方/已验证插件必须签名：私钥来自 --sign-key 文件或 DTK_PLUGIN_OFFICIAL_PRIVKEY（内容或文件路径）。
+	keyRaw := strings.TrimSpace(os.Getenv("DTK_PLUGIN_OFFICIAL_PRIVKEY"))
+	if p := strings.TrimSpace(*signKeyPath); p != "" {
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			fmt.Fprintln(stderr, "读取签名私钥失败:", rerr)
+			return 1
+		}
+		keyRaw = string(b)
+	} else if keyRaw != "" {
+		if st, serr := os.Stat(keyRaw); serr == nil && !st.IsDir() {
+			if b, rerr := os.ReadFile(keyRaw); rerr == nil {
+				keyRaw = string(b)
+			}
+		}
+	}
+	var signer ed25519.PrivateKey
+	if keyRaw != "" {
+		signer, err = plugin.ParseOfficialPrivateKey(keyRaw)
+		if err != nil {
+			fmt.Fprintln(stderr, "解析签名私钥失败:", err)
+			return 1
+		}
+	} else if *tier == plugin.TierOfficial || *tier == plugin.TierVerified {
+		fmt.Fprintf(stderr, "发布 %s 级插件必须签名：请使用 --sign-key <私钥文件> 或设置 DTK_PLUGIN_OFFICIAL_PRIVKEY\n", *tier)
+		return 1
+	}
+	if signer != nil {
+		// 发布时自检：签名可用默认官方公钥验证，防止把不匹配的私钥写进索引。
+		if *tier == plugin.TierOfficial {
+			wantID := strings.TrimSpace(*sigKeyID)
+			if wantID == "" {
+				wantID = "official"
+			}
+			pub, ok := plugin.DefaultOfficialKeys()[wantID]
+			if !ok || plugin.PublicKeyHex(signer) != plugin.BuiltinOfficialPublicKeyHex() && !bytesEqual(pub, signer.Public().(ed25519.PublicKey)) {
+				fmt.Fprintf(stderr, "签名私钥与客户端官方公钥（keyId=%s，%s…）不匹配，请核对 --sign-key 与 --sig-key-id\n", wantID, plugin.BuiltinOfficialPublicKeyHex()[:16])
+				return 1
+			}
+		}
 	}
 	outPath := filepath.Join(abs, "dist", fmt.Sprintf("%s-%s.tar.gz", m.Name, m.Version))
 	sum, err := plugin.Pack(abs, outPath)
@@ -427,6 +471,17 @@ func cmdPluginPublish(args []string, stdout, stderr io.Writer) int {
 		"version": m.Version, "source": source, "sha256": sum,
 		"minToolkitVersion": m.MinToolkitVersion, "os": oss, "arch": archs, "permissions": m.Permissions,
 		"description": m.Description,
+	}
+	if signer != nil {
+		sig, serr := plugin.SignDigest(signer, sum)
+		if serr != nil {
+			fmt.Fprintln(stderr, "签名失败:", serr)
+			return 1
+		}
+		ver["sig"] = sig
+		if id := strings.TrimSpace(*sigKeyID); id != "" {
+			ver["sigKeyId"] = id
+		}
 	}
 	readme := plugin.ReadReadme(abs)
 	found := false
@@ -468,8 +523,24 @@ func cmdPluginPublish(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "写入索引失败:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "已发布 %s@%s 到 %s（sha256 %s）\n", m.Name, m.Version, idxPath, sum)
+	signedNote := ""
+	if signer != nil {
+		signedNote = fmt.Sprintf("，已签名 keyId=%s", strings.TrimSpace(*sigKeyID))
+	}
+	fmt.Fprintf(stdout, "已发布 %s@%s 到 %s（sha256 %s%s）\n", m.Name, m.Version, idxPath, sum, signedNote)
 	return 0
+}
+
+func bytesEqual(a []byte, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func containsStr(list []string, v string) bool {

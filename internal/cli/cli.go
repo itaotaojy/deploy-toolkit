@@ -36,6 +36,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return cmdRun(args[1:], stdout, stderr)
 	case "plugin":
 		return cmdPlugin(args[1:], stdout, stderr)
+	case "notify":
+		return cmdNotify(args[1:], stdout, stderr)
+	case "build":
+		return cmdBuild(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -71,7 +75,11 @@ func usage(w io.Writer) {
                   在当前控制台以无头方式运行（调试用）
   plugin <子命令>
                   插件开发与市场：init/dev/pack/publish/update-index/search/info/install/list/upgrade/remove/enable/disable/rollback
-                  （dtk plugin help 查看详细用法）`)
+                  （dtk plugin help 查看详细用法）
+  notify <子命令>
+                  通知管理：channels/rules/logs/test（dtk notify help 查看详细用法）
+  build <子命令>
+                  构建辅助：detect/toolchains（dtk build help 查看详细用法）`)
 }
 
 func cmdService(args []string, stdout, stderr io.Writer) int {

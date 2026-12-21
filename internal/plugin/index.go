@@ -9,7 +9,19 @@ import (
 )
 
 // 官方插件索引地址：插件仅从官方索引下载（Options.Registry 仅测试可覆盖）。
-const DefaultIndexURL = "https://raw.githubusercontent.com/deploy-toolkit/plugins-index/main/index.json"
+// DefaultIndexURL 官方插件索引主地址（托管在本项目仓库 main 分支的 plugins/index.json）。
+const DefaultIndexURL = "https://raw.githubusercontent.com/itaotaojy/deploy-toolkit/main/plugins/index.json"
+
+// DefaultIndexFallbacks 官方索引备用地址：主地址不可达时依次尝试（GitHub CDN / GitHub API raw）。
+var DefaultIndexFallbacks = []string{
+	"https://cdn.jsdelivr.net/gh/itaotaojy/deploy-toolkit@main/plugins/index.json",
+	"https://api.github.com/repos/itaotaojy/deploy-toolkit/contents/plugins/index.json?ref=main",
+}
+
+// DefaultIndexURLs 返回生产环境官方索引地址列表（主地址在前）。
+func DefaultIndexURLs() []string {
+	return append([]string{DefaultIndexURL}, DefaultIndexFallbacks...)
+}
 
 // tier 取值。
 const (

@@ -5,14 +5,10 @@ version: 1.2.0
 description: 使用 BuildKit 构建 Docker 镜像，可选推送到镜像仓库并输出完整镜像引用
 author: Deploy Toolkit
 license: MIT
-homepage: https://github.com/deploy-toolkit/examples/tree/main/plugins/docker-build
+homepage: https://github.com/itaotaojy/deploy-toolkit/tree/main/examples/plugins/docker-build
 entrypoint:
   linux-amd64: bin/docker-build
-  linux-arm64: bin/docker-build
-  darwin-amd64: bin/docker-build
-  darwin-arm64: bin/docker-build
   windows-amd64: bin/docker-build.exe
-  windows-arm64: bin/docker-build.exe
 runtime: stdio-jsonrpc
 inputs:
   type: object
@@ -44,5 +40,5 @@ outputs:
 permissions:
   - exec
   - network
-minToolkitVersion: 2.0.0
+minToolkitVersion: 0.1.0
 protocolVersion: 1

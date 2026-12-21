@@ -5,6 +5,7 @@ package ui
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -16,7 +17,10 @@ import (
 	"deploy-toolkit-go/internal/notify"
 )
 
-const inboundErrPort = "端口应为 1–65535 的整数"
+const (
+	inboundErrPort = "端口应为 1–65535 的整数"
+	inboundErrURL  = "对外地址需以 http:// 或 https:// 开头（可留空）"
+)
 
 // loadInboundForm 从设置懒加载入站回调表单（仅主线程调用）。
 func (a *App) loadInboundForm() {
@@ -34,7 +38,11 @@ func (a *App) loadInboundForm() {
 		if v, err := a.store.GetSetting(inbound.SettingSecret); err == nil && strings.TrimSpace(v) != "" {
 			hasSecret = true
 		}
+		if v, err := a.store.GetSetting(inbound.SettingPublicURL); err == nil {
+			a.inboundPublicURL = strings.TrimSpace(v)
+		}
 	}
+	a.inboundPublicURL = strings.TrimSpace(a.inboundPublicURL)
 	a.inboundEnabled = enabled
 	a.inboundPort = port
 	a.inboundHasSecret = hasSecret
@@ -155,6 +163,12 @@ func (a *App) inboundCard(c *ui.Context, p appPalette) {
 			}
 		})
 
+		// 卡片按钮对外地址（反向代理/公网 HTTPS；手机/IM 客户端点击按钮需能访问）
+		ui.Row(c.Key("inbound-public-row")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c.Key("inbound-l-public"), "对外地址").FontSize(12.5).TextColor(p.TextSecondary).Shrink(0)
+			ui.TextInput(c.Key("inbound-public-url"), &a.inboundPublicURL).Grow(1).Font("monospace").Padding(7, 10).Radius(8).Disabled(readonly).Placeholder("https://dtk.example.com")
+		})
+
 		// 错误行（端口非法 / 保存失败）
 		if a.inboundErr != "" {
 			errRow := p.inset(ui.Row(c.Key("inbound-err-row"))).FillWidth().Padding(8, 12).
@@ -199,7 +213,8 @@ func (a *App) inboundCard(c *ui.Context, p appPalette) {
 			port = inbound.DefaultPort
 		}
 		hint("inbound-hint-notify", "通用入站通知：POST http://127.0.0.1:"+port+"/callbacks/notify —— 请求头 X-DTK-Timestamp（Unix 秒）+ X-DTK-Signature: sha256=<hex>，签名 = HMAC-SHA256(入站密钥, 原始请求体)，时间戳偏差超过 5 分钟拒绝；请求体 {\"title\":\"磁盘告警\",\"text\":\"/data 使用率 92%\",\"level\":\"warn\"}（level: info/warn/error）。入站消息只写入「通知记录」并按系统通知设置提醒，不会触发部署。")
-		hint("inbound-hint-im", "IM 卡片回调：POST http://127.0.0.1:"+port+"/callbacks/im/{渠道ID} —— 请求体 {\"action\":\"cancel_run|redeploy|view_log\",\"run_id\":\"…\",\"expires\":<Unix秒>,\"token\":\"<hex>\"}；token = hex(HMAC-SHA256(渠道密钥或入站密钥, \"渠道ID\\n运行ID\\n动作\\n过期时间\"))，每个 token 仅可使用一次、过期拒绝，有效期最长 7 天。")
+		hint("inbound-hint-public", "对外地址：飞书 / 钉钉运行结果卡片的按钮链接会使用该地址（如反向代理后的 https://dtk.example.com），手机端点击按钮必须可达；留空则使用本机 http://127.0.0.1:"+port+"（仅本机浏览器可用）。")
+		hint("inbound-hint-im", "IM 卡片回调：POST/GET http://127.0.0.1:"+port+"/callbacks/im/{渠道ID} —— 动作 cancel_run|redeploy|view_log，参数 action、run_id、expires、token；token = hex(HMAC-SHA256(渠道密钥或入站密钥, \"渠道ID\\n运行ID\\n动作\\n过期时间\"))，每个 token 仅可使用一次、过期拒绝，有效期最长 7 天。")
 
 		// curl 示例块（随端口动态变化）
 		codeBox := p.inset(ui.Column(c.Key("inbound-curl"))).FillWidth().Padding(10, 12).Gap(2)
@@ -230,6 +245,17 @@ func (a *App) saveInbound() {
 		return
 	}
 	a.inboundPort = strconv.Itoa(port)
+	pub := strings.TrimRight(strings.TrimSpace(a.inboundPublicURL), "/")
+	if pub != "" {
+		u, perr := url.Parse(pub)
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			a.inboundErr = inboundErrURL
+			a.inboundBad = a.inboundPort
+			a.invalidate()
+			return
+		}
+	}
+	a.inboundPublicURL = pub
 	if a.store != nil {
 		if err := a.store.SetSetting(inbound.SettingEnabled, boolStr(a.inboundEnabled)); err != nil {
 			a.inboundErr = "保存失败：" + err.Error()
@@ -238,6 +264,12 @@ func (a *App) saveInbound() {
 			return
 		}
 		if err := a.store.SetSetting(inbound.SettingPort, a.inboundPort); err != nil {
+			a.inboundErr = "保存失败：" + err.Error()
+			a.inboundBad = a.inboundPort
+			a.invalidate()
+			return
+		}
+		if err := a.store.SetSetting(inbound.SettingPublicURL, a.inboundPublicURL); err != nil {
 			a.inboundErr = "保存失败：" + err.Error()
 			a.inboundBad = a.inboundPort
 			a.invalidate()

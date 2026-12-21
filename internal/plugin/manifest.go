@@ -394,6 +394,9 @@ func ToolkitVersionSatisfies(minVersion, toolkitVersion string) bool {
 	}
 	cur := strings.TrimPrefix(strings.TrimSpace(toolkitVersion), "v")
 	min := strings.TrimPrefix(minVersion, "v")
+	if cur == "0.0.0-dev" {
+		return true // 未注入版本的开发构建视为满足最低版本要求
+	}
 	return CompareSemVer(cur, min) >= 0
 }
 

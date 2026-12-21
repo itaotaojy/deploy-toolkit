@@ -210,6 +210,7 @@ type App struct {
 	inboundLoaded       bool   // 是否已从设置初始化表单
 	inboundEnabled      bool   // 启用本机入站回调监听
 	inboundPort         string // 监听端口输入框（默认 8787）
+	inboundPublicURL    string // 卡片按钮对外可达地址（反向代理/公网 HTTPS，留空回退 127.0.0.1）
 	inboundHasSecret    bool   // 设置中是否已配置入站密钥
 	inboundSecretReveal string // 本次会话刚生成的明文密钥（仅显示一次，关闭/重启后清空）
 	inboundSecretMask   string // 未展示明文时的占位文案

@@ -148,6 +148,13 @@ func (a *App) notifyLogRow(c *ui.Context, p appPalette, lg model.NotifyLog) {
 			if lg.Attempts > 1 {
 				chip(c, "nlog-att-"+lg.ID, "尝试 "+strconv.Itoa(lg.Attempts)+" 次", p.TextMuted, p.NeutralSoft, false)
 			}
+			if lg.HTTPStatus > 0 {
+				rc := "HTTP " + strconv.Itoa(lg.HTTPStatus)
+				if lg.DurationMS > 0 {
+					rc += " · " + strconv.FormatInt(lg.DurationMS, 10) + "ms"
+				}
+				chip(c, "nlog-rc-"+lg.ID, rc, p.TextMuted, p.NeutralSoft, false)
+			}
 			ui.Box(c.Key("nlog-sp-" + lg.ID)).Grow(1)
 			stLabel, stFg, stBg := notifyLogStatusStyle(p, lg.Status)
 			chip(c, "nlog-st-"+lg.ID, stLabel, stFg, stBg, true)
@@ -177,6 +184,9 @@ func (a *App) notifyLogRow(c *ui.Context, p appPalette, lg model.NotifyLog) {
 		}
 		if sub != "" {
 			ui.Text(c.Key("nlog-sub-"+lg.ID), sub).FontSize(11.5).TextColor(subColor).SingleLine().Tooltip(sub)
+		}
+		if rs := strings.TrimSpace(lg.ResponseSummary); rs != "" {
+			ui.Text(c.Key("nlog-resp-"+lg.ID), "响应："+rs).FontSize(11).Font("monospace").TextColor(p.TextMuted).SingleLine().Tooltip(rs)
 		}
 	})
 }

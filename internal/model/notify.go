@@ -49,20 +49,23 @@ type NotifyRule struct {
 // NotifyLog 渠道发送记录（notify_logs）。
 // Status：pending（排队中）| retrying（重试中）| deferred（静默时段暂缓，到期后合并发送）| success | failed。
 type NotifyLog struct {
-	ID          string
-	ChannelID   string
-	ChannelName string
-	ConfigID    string
-	RunID       string
-	Event       string
-	Title       string
-	Body        string
-	Status      string
-	Attempts    int
-	LastError   string
-	NotBefore   string // deferred 记录的最早发送时间（本地时间 "2006-01-02 15:04:05"，空=立即可发）
-	CreatedAt   string
-	UpdatedAt   string
+	ID              string
+	ChannelID       string
+	ChannelName     string
+	ConfigID        string
+	RunID           string
+	Event           string
+	Title           string
+	Body            string
+	Status          string
+	Attempts        int
+	LastError       string
+	NotBefore       string // deferred 记录的最早发送时间（本地时间 "2006-01-02 15:04:05"，空=立即可发）
+	HTTPStatus      int    // 最近一次发送尝试的 HTTP 状态码（网络错误为 0）
+	ResponseSummary string // 脱敏截断后的平台响应摘要（≤512 字节）
+	DurationMS      int64  // 最近一次发送尝试的 HTTP 耗时（毫秒）
+	CreatedAt       string
+	UpdatedAt       string
 }
 
 // NotifyKindLabel 渠道类型的中文展示名。

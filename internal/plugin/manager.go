@@ -75,6 +75,7 @@ type Manager struct {
 	store           StoreOps
 	toolkitVersion  string
 	registry        string
+	indexSources    []string // 生产为官方索引主地址 + 备用镜像；测试为单个本地/HTTP 源
 	goos, goarch    string
 	http            *http.Client
 	officialKeys    map[string]ed25519.PublicKey
@@ -107,8 +108,10 @@ func NewManager(o Options) *Manager {
 	}
 	if m.allowTestSource && strings.TrimSpace(o.Registry) != "" {
 		m.registry = strings.TrimSpace(o.Registry)
+		m.indexSources = []string{m.registry}
 	} else {
 		m.registry = DefaultIndexURL
+		m.indexSources = DefaultIndexURLs()
 	}
 	if m.toolkitVersion == "" {
 		m.toolkitVersion = "0.0.0-dev"
@@ -250,41 +253,64 @@ func (m *Manager) LoadIndex(ctx context.Context, force bool) (*Index, IndexMeta,
 		m.writeCache(now, "", data)
 		return idx, IndexMeta{FetchedAt: now, Source: src}, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
-	if err != nil {
-		return fail(fmt.Errorf("构造索引请求失败: %w", err))
+	sources := m.indexSources
+	if len(sources) == 0 {
+		sources = []string{src}
 	}
-	req.Header.Set("Accept", "application/json")
-	if cached != nil && etag != "" {
-		req.Header.Set("If-None-Match", etag)
-	}
-	resp, err := m.http.Do(req)
-	if err != nil {
-		return fail(fmt.Errorf("索引刷新失败: %v", err))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotModified && cached != nil {
+	var lastErr error
+	for _, trySrc := range sources {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, trySrc, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("构造索引请求失败: %w", err)
+			continue
+		}
+		accept := "application/json"
+		if strings.HasPrefix(trySrc, "https://api.github.com/") {
+			accept = "application/vnd.github.raw+json"
+		}
+		req.Header.Set("Accept", accept)
+		if cached != nil && etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		resp, err := m.http.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("索引刷新失败: %v", err)
+			continue
+		}
+		if resp.StatusCode == http.StatusNotModified && cached != nil {
+			resp.Body.Close()
+			now := m.nowText()
+			m.writeCache(now, etag, body)
+			return cached, IndexMeta{FetchedAt: now, FromCache: true, Source: trySrc}, nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("索引刷新失败: HTTP %d", resp.StatusCode)
+			continue
+		}
+		newBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 5<<20+1))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("读取索引响应失败: %v", readErr)
+			continue
+		}
+		if len(newBody) > 5<<20 {
+			lastErr = fmt.Errorf("索引文件超过 5MB 上限")
+			continue
+		}
+		idx, parseErr := ParseIndex(newBody)
+		if parseErr != nil {
+			lastErr = parseErr
+			continue
+		}
 		now := m.nowText()
-		m.writeCache(now, etag, body)
-		return cached, IndexMeta{FetchedAt: now, FromCache: true, Source: src}, nil
+		m.writeCache(now, resp.Header.Get("ETag"), newBody)
+		return idx, IndexMeta{FetchedAt: now, Source: trySrc}, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return fail(fmt.Errorf("索引刷新失败: HTTP %d", resp.StatusCode))
+	if lastErr == nil {
+		lastErr = fmt.Errorf("索引刷新失败")
 	}
-	newBody, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20+1))
-	if err != nil {
-		return fail(fmt.Errorf("读取索引响应失败: %v", err))
-	}
-	if len(newBody) > 5<<20 {
-		return fail(fmt.Errorf("索引文件超过 5MB 上限"))
-	}
-	idx, err := ParseIndex(newBody)
-	if err != nil {
-		return fail(err)
-	}
-	now := m.nowText()
-	m.writeCache(now, resp.Header.Get("ETag"), newBody)
-	return idx, IndexMeta{FetchedAt: now, Source: src}, nil
+	return fail(lastErr)
 }
 
 // ---------- 签名校验 ----------

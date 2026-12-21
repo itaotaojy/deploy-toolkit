@@ -804,11 +804,12 @@ func TestScreens(t *testing.T) {
 
 		// ---------- Iter 8：入站回调（T-N-10） ----------
 		const demoInboundSecret = "9f2c4e7a1b6d8c0f3a5e7b9d1c3f5a7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a"
-		shotView("settings-inbound-card-"+mode.suffix, mode.dark, 1120, 440, func(c *ui.Context) {
+		shotView("settings-inbound-card-"+mode.suffix, mode.dark, 1120, 500, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
 			app.inboundEnabled = true
 			app.inboundPort = "8787"
+			app.inboundPublicURL = "https://dtk.example.com"
 			app.inboundHasSecret = true
 			app.inboundSecretReveal = demoInboundSecret
 			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
@@ -820,11 +821,12 @@ func TestScreens(t *testing.T) {
 			_, p := app.theme(c)
 			app.inboundCard(c, p)
 		})
-		shotView("settings-inbound-error-"+mode.suffix, mode.dark, 1120, 480, func(c *ui.Context) {
+		shotView("settings-inbound-error-"+mode.suffix, mode.dark, 1120, 520, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
 			app.inboundEnabled = true
 			app.inboundPort = "99999"
+			app.inboundPublicURL = ""
 			app.inboundHasSecret = true
 			app.inboundSecretReveal = ""
 			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
@@ -836,11 +838,12 @@ func TestScreens(t *testing.T) {
 			_, p := app.theme(c)
 			app.inboundCard(c, p)
 		})
-		shotView("settings-inbound-disabled-"+mode.suffix, mode.dark, 1120, 420, func(c *ui.Context) {
+		shotView("settings-inbound-disabled-"+mode.suffix, mode.dark, 1120, 460, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.inboundLoaded = true
 			app.inboundEnabled = false
 			app.inboundPort = "8787"
+			app.inboundPublicURL = ""
 			app.inboundHasSecret = true
 			app.inboundSecretReveal = ""
 			app.inboundSecretMask = "已配置（仅生成时显示一次，可重新生成）"
@@ -852,7 +855,7 @@ func TestScreens(t *testing.T) {
 			_, p := app.theme(c)
 			app.inboundCard(c, p)
 		})
-		shotView("notify-logs-inbound-"+mode.suffix, mode.dark, 1120, 300, func(c *ui.Context) {
+		shotView("notify-logs-inbound-"+mode.suffix, mode.dark, 1120, 380, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.notifyLogsLoaded = true
 			app.notifyLogsSeen = app.notifyLogsStamp
@@ -867,7 +870,8 @@ func TestScreens(t *testing.T) {
 					CreatedAt: "2026-12-21 08:47:05", UpdatedAt: "2026-12-21 08:47:05"},
 				{ID: "nl-ok-1", ChannelID: "ch-1", ChannelName: "运维告警群", ConfigID: "cfg-1", RunID: "r-0",
 					Event: "run_failed", Title: "【Deploy Toolkit】cmdb 部署失败", Body: "原因：测试失败",
-					Status: "success", Attempts: 1, CreatedAt: "2026-12-21 08:05:09", UpdatedAt: "2026-12-21 08:05:10"},
+					Status: "success", Attempts: 1, HTTPStatus: 200, DurationMS: 138,
+					ResponseSummary: `{"errcode":0,"errmsg":"ok"}`, CreatedAt: "2026-12-21 08:05:09", UpdatedAt: "2026-12-21 08:05:10"},
 			}
 			_, p := app.theme(c)
 			app.notifyLogsCard(c, p)
@@ -876,6 +880,7 @@ func TestScreens(t *testing.T) {
 		app.inboundLoaded = false
 		app.inboundEnabled = false
 		app.inboundPort = ""
+		app.inboundPublicURL = ""
 		app.inboundHasSecret = false
 		app.inboundSecretReveal = ""
 		app.inboundSecretMask = ""

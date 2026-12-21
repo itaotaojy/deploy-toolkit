@@ -43,6 +43,17 @@ type Dispatcher struct {
 	rate           *rateLimiter
 	now            func() time.Time
 	pluginNotifier PluginNotifier // plugin:<name> 渠道发送器（由 backend 注入）
+	actionBuilder  ActionBuilder  // 卡片按钮链接构造器（由 backend 注入；nil 表示不发按钮）
+}
+
+// SetActionLinkBuilder 注入卡片按钮链接构造器（飞书/钉钉运行结果卡片使用）。
+func (d *Dispatcher) SetActionLinkBuilder(fn ActionBuilder) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.actionBuilder = fn
+	d.mu.Unlock()
 }
 
 // SetPluginNotifier 注入插件通知发送器（plugin:<name> 渠道使用）。
@@ -312,10 +323,10 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 	chID := logs[0].ChannelID
 	ch, err := d.store.GetNotifyChannel(chID)
 	rawURL, secret, secErr := d.store.GetNotifyChannelSecret(chID)
-	updateAll := func(status string, attempts int, msg string) error {
+	updateAll := func(status string, attempts int, msg string, rec NotifyReceipt) error {
 		var firstErr error
 		for _, l := range logs {
-			if e := d.store.UpdateNotifyLogResult(l.ID, status, attempts, msg); e != nil && firstErr == nil {
+			if e := d.store.UpdateNotifyLogReceipt(l.ID, status, attempts, msg, rec.HTTPStatus, rec.ResponseSummary, rec.DurationMS); e != nil && firstErr == nil {
 				firstErr = e
 			}
 		}
@@ -327,7 +338,7 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 			msg = "读取渠道失败：" + secErr.Error()
 		}
 		attempts := maxAttemptsOf(logs)
-		_ = updateAll("failed", attempts, msg)
+		_ = updateAll("failed", attempts, msg, NotifyReceipt{})
 		slog.Error("通知渠道不可用", "channel", chID, "msg", msg)
 		d.changed()
 		return
@@ -335,6 +346,12 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 	target := Channel{
 		ID: ch.ID, Name: ch.Name, Kind: ch.Kind, URL: rawURL, Secret: secret,
 		MsgFormat: ch.MsgFormat, AtAll: ch.AtAll,
+	}
+	if !merge && len(logs) == 1 && logs[0].RunID != "" && d.actionBuilder != nil {
+		target.Actions = d.actionBuilder(ActionRequest{
+			ChannelID: ch.ID, ChannelKind: ch.Kind, ChannelSecret: secret,
+			ConfigID: logs[0].ConfigID, RunID: logs[0].RunID, Event: logs[0].Event,
+		})
 	}
 
 	title, body := logs[0].Title, logs[0].Body
@@ -351,11 +368,12 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), d.sendTimeout)
 		res, sendErr := Send(ctx, target, title, body, d.pluginSender())
 		cancel()
+		rec := NotifyReceipt{HTTPStatus: res.Status, ResponseSummary: res.ResponseSummary, DurationMS: res.DurationMS}
 		if sendErr == nil {
-			if uerr := updateAll("success", attempts, ""); uerr != nil {
+			if uerr := updateAll("success", attempts, "", rec); uerr != nil {
 				slog.Error("更新通知记录失败", "channel", ch.Name, "err", uerr)
 			}
-			slog.Info("通知发送成功", "channel", ch.Name, "provider", res.Provider, "status", res.Status, "attempts", attempts, "merged", len(logs))
+			slog.Info("通知发送成功", "channel", ch.Name, "provider", res.Provider, "status", res.Status, "duration_ms", res.DurationMS, "attempts", attempts, "merged", len(logs))
 			d.changed()
 			return
 		}
@@ -364,7 +382,7 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 			msg = string([]rune(msg)[:300]) + "…"
 		}
 		if !IsRetryable(sendErr) || attempts >= d.maxAttempts {
-			if uerr := updateAll("failed", attempts, msg); uerr != nil {
+			if uerr := updateAll("failed", attempts, msg, rec); uerr != nil {
 				slog.Error("更新通知记录失败", "channel", ch.Name, "err", uerr)
 			}
 			slog.Error("通知发送失败", "channel", ch.Name, "attempts", attempts, "err", msg, "merged", len(logs))
@@ -372,7 +390,7 @@ func (d *Dispatcher) processLogs(ids []string, merge bool) {
 			return
 		}
 		// 可重试错误：记录 retrying 状态并退避等待
-		if uerr := updateAll("retrying", attempts, msg); uerr != nil {
+		if uerr := updateAll("retrying", attempts, msg, rec); uerr != nil {
 			slog.Error("更新通知记录失败", "channel", ch.Name, "err", uerr)
 		}
 		slog.Warn("通知发送失败，准备重试", "channel", ch.Name, "attempt", attempts, "err", msg, "merged", len(logs))

@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-21 10:28:52",
+  "plugins": [
+    {
+      "author": "Deploy Toolkit",
+      "description": "使用 BuildKit 构建 Docker 镜像，可选推送到镜像仓库并输出完整镜像引用",
+      "latest": "1.2.0",
+      "manifest": {
+        "apiVersion": "dtk.plugin/v1",
+        "kind": "step",
+        "name": "docker-build",
+        "version": "1.2.0",
+        "description": "使用 BuildKit 构建 Docker 镜像，可选推送到镜像仓库并输出完整镜像引用",
+        "author": "Deploy Toolkit",
+        "license": "MIT",
+        "homepage": "https://github.com/itaotaojy/deploy-toolkit/tree/main/examples/plugins/docker-build",
+        "entrypoint": {
+          "linux-amd64": "bin/docker-build",
+          "windows-amd64": "bin/docker-build.exe"
+        },
+        "runtime": "stdio-jsonrpc",
+        "inputs": {
+          "type": "object",
+          "properties": {
+            "build_args": {
+              "type": "object",
+              "description": "传给 docker build --build-arg 的键值对"
+            },
+            "dockerfile": {
+              "type": "string",
+              "description": "Dockerfile 路径（相对项目目录）",
+              "default": "Dockerfile"
+            },
+            "image": {
+              "type": "string",
+              "description": "镜像名称（不含 tag），如 registry.example.com/cmdb",
+              "pattern": "^[a-z0-9][a-z0-9._:/-]*$"
+            },
+            "push": {
+              "type": "boolean",
+              "description": "构建完成后是否推送镜像（需要本机已 docker login）",
+              "default": false
+            },
+            "tag": {
+              "type": "string",
+              "description": "镜像标签",
+              "default": "latest",
+              "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$"
+            }
+          },
+          "required": [
+            "image"
+          ]
+        },
+        "outputs": [
+          "image"
+        ],
+        "permissions": [
+          "exec",
+          "network"
+        ],
+        "minToolkitVersion": "0.1.0",
+        "protocolVersion": 1
+      },
+      "name": "docker-build",
+      "readme": "# docker-build 示例插件\n\nDeploy Toolkit 插件市场的示例 `step` 插件：在部署流水线 BUILD 阶段之后调用本机 Docker（BuildKit）构建镜像，可选推送，并把完整镜像引用通过 `outputs.image` 交给后续步骤。\n\n## 输入参数（inputs）\n\n| 参数 | 类型 | 必填 | 默认 | 说明 |\n| --- | --- | --- | --- | --- |\n| `image` | string | 是 | — | 镜像名称（不含 tag），如 `registry.example.com/cmdb` |\n| `dockerfile` | string | 否 | `Dockerfile` | Dockerfile 路径（相对项目目录） |\n| `tag` | string | 否 | `latest` | 镜像标签 |\n| `push` | boolean | 否 | `false` | 构建完成后是否 `docker push`（需本机已 `docker login`） |\n| `build_args` | object | 否 | — | 传给 `docker build --build-arg` 的键值对 |\n\n## 输出（outputs）\n\n- `image`：完整镜像引用 `\u003cimage\u003e:\u003ctag\u003e`\n\n## 权限\n\n- `exec`：执行本机 `docker` 命令\n- `network`：推送镜像时访问镜像仓库网络\n\n权限为告知级（非沙箱），插件进程以当前用户身份运行。\n\n## 构建与打包\n\n```bash\ncd examples/plugins/docker-build\ngo build -o bin/docker-build .            # Windows：go build -o bin/docker-build.exe .\ndtk plugin pack --dir .\ndtk plugin install --local dist/docker-build-1.2.0.tar.gz\n```\n\n在配置详情的「插件步骤」中添加 `docker-build`，参数示例：\n\n```json\n{\"image\":\"registry.example.com/cmdb\",\"tag\":\"1.4.2\",\"dockerfile\":\"Dockerfile\"}\n```\n\n执行日志前缀为 `[PLUGIN]`，完成后输出 `[PLUGIN] 输出: image=registry.example.com/cmdb:1.4.2`。",
+      "tier": "official",
+      "versions": [
+        {
+          "arch": [
+            "amd64"
+          ],
+          "description": "使用 BuildKit 构建 Docker 镜像，可选推送到镜像仓库并输出完整镜像引用",
+          "minToolkitVersion": "0.1.0",
+          "os": [
+            "linux",
+            "windows"
+          ],
+          "permissions": [
+            "exec",
+            "network"
+          ],
+          "sha256": "d10d51b349b9efb582e26b6280f7a4b9e0d68971892dba9864bbc802f4d9402a",
+          "sig": "rlKSx451zhpTjjm2m8wJE8kwl0TdoikIkelYMuku1GLkJm5s0fQTZde4/uWhRLhq4YV4y09mTJ3MJFZXvWgcAA==",
+          "sigKeyId": "official",
+          "source": "https://raw.githubusercontent.com/itaotaojy/deploy-toolkit/main/plugins/packages/docker-build-1.2.0.tar.gz",
+          "version": "1.2.0"
+        }
+      ]
+    }
+  ]
+}

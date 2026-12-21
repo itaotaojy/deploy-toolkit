@@ -41,13 +41,16 @@ type Channel struct {
 	Secret    string
 	MsgFormat string // text | markdown
 	AtAll     bool
+	Actions   []ChannelAction // 非空时飞书生成带按钮的交互卡片、钉钉生成 ActionCard
 }
 
-// SendResult 发送结果：HTTP 状态码、平台展示名、平台业务码（成功为空）。
+// SendResult 发送结果：HTTP 状态码、平台展示名、平台业务码（成功为空）与回执摘要。
 type SendResult struct {
-	Status   int
-	Provider string // 钉钉 / 企业微信 / 飞书 / Webhook
-	BizCode  string
+	Status          int
+	Provider        string // 钉钉 / 企业微信 / 飞书 / Webhook
+	BizCode         string
+	ResponseSummary string // 脱敏、截断后的平台响应摘要（≤512 字节）
+	DurationMS      int64  // HTTP 请求耗时（毫秒）
 }
 
 // SendError 发送失败的分类错误：Retryable 表示值得重试（网络错误、HTTP 429 / 5xx）。
@@ -106,13 +109,17 @@ func SendChannel(ctx context.Context, ch Channel, title, text string) (SendResul
 	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
+	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
+		res.DurationMS = time.Since(start).Milliseconds()
 		return res, &SendError{Retryable: true, Msg: "网络请求失败: " + err.Error()}
 	}
 	defer resp.Body.Close()
-	res.Status = resp.StatusCode
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	res.Status = resp.StatusCode
+	res.DurationMS = time.Since(start).Milliseconds()
+	res.ResponseSummary = SummarizeResponse(raw, ch.Secret)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := strings.TrimSpace(string(raw))
 		if len(snippet) > 120 {
@@ -217,6 +224,27 @@ func buildRequest(ch Channel, title, text string, now time.Time) (endpoint strin
 			rawURL = rawURL + sep + "timestamp=" + ts + "&sign=" + sign
 		}
 		payload = map[string]any{}
+		if len(ch.Actions) > 0 {
+			btns := make([]any, 0, len(ch.Actions))
+			for i, a := range ch.Actions {
+				if i >= 5 {
+					break
+				}
+				btns = append(btns, map[string]any{"title": truncateRunes(a.Label, 20), "actionURL": a.URL})
+			}
+			cardTitle := title
+			if cardTitle == "" {
+				cardTitle = "Deploy Toolkit"
+			}
+			payload["msgtype"] = "actionCard"
+			payload["actionCard"] = map[string]any{
+				"title":          truncateRunes(cardTitle, 80),
+				"text":           full,
+				"btnOrientation": "0",
+				"btns":           btns,
+			}
+			break
+		}
 		if markdown {
 			payload["msgtype"] = "markdown"
 			payload["markdown"] = map[string]any{"title": title, "text": full}
@@ -251,18 +279,34 @@ func buildRequest(ch Channel, title, text string, now time.Time) (endpoint strin
 			signFields["timestamp"] = ts
 			signFields["sign"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
 		}
-		if markdown {
+		if markdown || len(ch.Actions) > 0 {
 			content := full
 			if ch.AtAll {
 				content += "\n<at id=all></at>"
 			}
+			elements := []any{
+				map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": content}},
+			}
+			if len(ch.Actions) > 0 {
+				btns := make([]any, 0, len(ch.Actions))
+				for i, a := range ch.Actions {
+					if i >= 6 {
+						break
+					}
+					btns = append(btns, map[string]any{
+						"tag":  "button",
+						"text": map[string]any{"tag": "plain_text", "content": truncateRunes(a.Label, 20)},
+						"type": "default",
+						"url":  a.URL,
+					})
+				}
+				elements = append(elements, map[string]any{"tag": "action", "actions": btns})
+			}
 			payload = map[string]any{
 				"msg_type": "interactive",
 				"card": map[string]any{
-					"config": map[string]any{"wide_screen_mode": true},
-					"elements": []any{
-						map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": content}},
-					},
+					"config":   map[string]any{"wide_screen_mode": true},
+					"elements": elements,
 					"header": map[string]any{
 						"title":    map[string]any{"tag": "plain_text", "content": truncateRunes(title, 80)},
 						"template": "blue",

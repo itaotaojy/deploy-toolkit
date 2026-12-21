@@ -262,13 +262,14 @@
 
 - 开关 key `inbound-enabled`：复选框 / 两段（`启用监听` / `关闭`），绑定 `inboundEnabled`，默认关闭。
 - 端口输入 key `inbound-port`：等宽字体，宽度 100，默认 `8787`；绑定 `inboundPort`；修改即清除错误行。
+- 对外地址输入 key `inbound-public-url`：单行输入，占位 `https://dtk.example.com`，绑定 `inboundPublicURL`（设置 `inbound_public_url`，可留空）。用于生成 IM 卡片按钮的点击链接（手机端点击需经反向代理访问）；可留空，回退 `http://127.0.0.1:<端口>`（仅本机浏览器可点）。须以 `http://` 或 `https://` 开头且带主机名，否则保存时显示红色错误行 `对外地址需以 http:// 或 https:// 开头（可留空）`；保存时去首尾空白与末尾 `/`。输入框下方 hint（key `inbound-hint-public`）说明该用途，IM 回调 hint（`inbound-hint-im`）说明同时支持 GET query 与 POST JSON 参数。
 - 状态文案（标题行右侧，key `inbound-status`）：后台 `InboundStatus` 事件回传——`已监听 http://127.0.0.1:8787`（成功色）/ `未启用`（次要色）/ `监听失败：<原因>`（错误色）。
 - 密钥输入 key `inbound-secret`：只读等宽显示。
   - 刚生成（本次会话内 `inboundSecretReveal` 非空）：明文显示完整 64 位 hex，可选中复制；
   - 已配置但不在本次会话刚生成的状态：显示 `已配置（仅生成时显示一次，可重新生成）`；
   - 从未生成：显示 `未配置（请先生成密钥）`。
 - 点击「生成密钥」（key `inbound-gen`）：立即生成 32 字节随机数 hex（64 位）写入设置 `inbound_secret`，在 `inboundSecretReveal` 中一次性明文展示，toast「入站密钥已生成，仅显示一次，请立即复制保存」；关闭/重新打开设置页或重启后只显示占位文案。「复制」（key `inbound-copy`，仅 `inboundSecretReveal` 非空时可用）把完整密钥写入剪贴板并 toast「已复制入站密钥」。
-- 点击「保存并应用」（key `inbound-save`）：端口须为 1–65535 的整数，否则显示红色错误行 `端口应为 1–65535 的整数` 且不保存；通过后写设置 `inbound_enabled`=`1`/`0`、`inbound_port`，发送 `ReloadInboundCmd` 让后台重载监听，toast「入站回调设置已保存」；监听端口被占用等失败原因由后台 `InboundStatus.Err` 回显在状态文案中（红色 `监听失败：…`）。
+- 点击「保存并应用」（key `inbound-save`）：端口须为 1–65535 的整数，否则显示红色错误行 `端口应为 1–65535 的整数` 且不保存；对外地址若非空须为合法 http(s) URL；通过后写设置 `inbound_enabled`=`1`/`0`、`inbound_port`、`inbound_public_url`，发送 `ReloadInboundCmd` 让后台重载监听，toast「入站回调设置已保存」；监听端口被占用等失败原因由后台 `InboundStatus.Err` 回显在状态文案中（红色 `监听失败：…`）。
 - 后台服务运行中（`writeBlocked`）：开关、端口、生成密钥、保存按钮均禁用/不生效并 toast 提示先停止服务；GUI 此时以只读方式展示已保存设置（实际监听由后台服务进程自身启动时按设置加载，无需 GUI 在线）。
 - curl 示例块：随端口输入动态变化（未启用时仍展示示例，方便提前联调）；等宽 11.5，`p.inset` 底，最多 3 行。
 - 安全约定：监听地址固定 `127.0.0.1`，不对外网暴露；密钥不回显历史值，不写入日志；所有回调请求（成功/验签失败/过期/重放/动作）均写软件日志 `slog` 作为审计。
@@ -282,6 +283,8 @@
   - `off` 或后台服务运行中（`serviceRunning`）→ 不弹系统通知，仅落通知记录。
 - `view_log` 动作：GUI 前台收到 `OpenRunLog` 事件后自动打开对应配置详情、切到「日志」页签并选中该运行；后台服务模式响应中返回日志文件路径（`log_path`）。
 - 通知记录手动刷新沿用既有 `Notify.OnChange` 回调；入站写入后触发该回调刷新列表。
+- 发送回执（Iter 11）：每条渠道发送记录在首行 attempts chip 后展示 `HTTP <状态码> · <耗时>ms` chip（key `nlog-rc-<id>`，耗时 >0 才显示）；第二行摘要下方展示等宽响应摘要行 `响应：<摘要>`（key `nlog-resp-<id>`，tooltip 显示全文）。响应摘要 ≤512 字节、UTF-8 边界截断，渠道密钥与 `access_token/token/key/sign/secret/password` 等字段统一替换为 `***` 后入库。失败/重试中也带最近一次尝试的状态码、摘要与耗时。
+- IM 卡片动作链接（Iter 11）：钉钉 `actionCard`（最多 5 个按钮）/飞书 `interactive` 卡片（`action` 模块按钮，最多 6 个）在触发运行通知时附带按钮——运行中：取消运行 / 重新部署 / 查看日志；已结束：重新部署 / 查看日志（无配置 ID 时仅查看日志）。链接为 `<对外地址或本机回环>/callbacks/im/<渠道ID>?action=&run_id=&expires=&token=`，token 24h 有效且一次性；浏览器/IM 打开走 GET，返回中文结果页（成功/失败原因），POST 仍返回 JSON。静默合并汇总与测试发送不带按钮。
 
 **（3）截图用例**
 
@@ -677,6 +680,14 @@
 |---|---|
 | `settings-notify-plugin-list` | 通知渠道列表含 `plugin:slack`、`plugin:telegram` 两行插件渠道（glyph 插、chip「插件：slack」） |
 | `settings-notify-plugin-form` | 新增渠道内联表单选择「插件：slack」：插件参数输入 + hint + 密钥/令牌 + 启用开关 |
+
+### 6.8 Iter 11 闭环补充（官方发布 / 通知回执与按钮 / CLI）
+
+- 设置页「入站回调」卡片新增「对外地址」输入行（见 3.4 入站回调章节），并更新 IM 回调 hint 说明 GET/POST 参数。
+- 通知记录行新增 `HTTP <状态码> · <耗时>ms` chip 与 `响应：<摘要>` 行（见 3.4 通知记录章节）。
+- 插件页与安装弹窗无 UI 结构变化；官方索引地址改为仓库真实 raw 地址并带 jsDelivr / GitHub API 回退，索引与官方包由 `dtk plugin publish --tier official --sign-key <私钥>` 生成并写入 ed25519 签名（`sig` / `sigKeyId: official`），宿主内置官方公钥，仍仅接受 official 且验签通过的插件。
+- CLI 新增 `dtk notify channels|rules|logs|test` 与 `dtk build detect|toolchains`（详见 `docs/task-plan.md` Iter 11），`dtk plugin publish` 新增 `--sign-key` / `--sig-key-id` 与私钥自检。
+- Iter 11 截图（`build/ui-preview/iters/iter11-closure/`，浅/深各一张）：`settings-inbound-card`（含对外地址行）、`settings-inbound-error`、`settings-inbound-disabled`、`notify-logs-inbound`（含 HTTP/耗时 chip 与响应摘要行）；其余用例随 `TestScreens` 一并回归。
 
 ---
 

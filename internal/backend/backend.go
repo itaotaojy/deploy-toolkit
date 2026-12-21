@@ -57,6 +57,7 @@ func New(deps *pipeline.Deps) *Backend {
 		deps.Notify = notify.NewDispatcher(deps.Store)
 	}
 	deps.Notify.SetPluginNotifier(b.pluginNotify)
+	deps.Notify.SetActionLinkBuilder(b.notifyActionLinks)
 	b.Inbound = inbound.New(inbound.Deps{
 		Store:         deps.Store,
 		Pipe:          deps,

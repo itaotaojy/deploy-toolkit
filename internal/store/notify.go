@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS notify_logs (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
     not_before TEXT NOT NULL DEFAULT '',
+    http_status INTEGER NOT NULL DEFAULT 0,
+    response_summary TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -430,11 +433,11 @@ func (s *Store) CreateNotifyLog(l *model.NotifyLog) error {
 
 // GetNotifyLog 按 ID 取一条通知记录。
 func (s *Store) GetNotifyLog(id string) (*model.NotifyLog, error) {
-	row := s.db.QueryRow(`SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,created_at,updated_at
+	row := s.db.QueryRow(`SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,http_status,response_summary,duration_ms,created_at,updated_at
 		FROM notify_logs WHERE id=?`, id)
 	var l model.NotifyLog
 	if err := row.Scan(&l.ID, &l.ChannelID, &l.ChannelName, &l.ConfigID, &l.RunID, &l.Event, &l.Title, &l.Body,
-		&l.Status, &l.Attempts, &l.LastError, &l.NotBefore, &l.CreatedAt, &l.UpdatedAt); err != nil {
+		&l.Status, &l.Attempts, &l.LastError, &l.NotBefore, &l.HTTPStatus, &l.ResponseSummary, &l.DurationMS, &l.CreatedAt, &l.UpdatedAt); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -445,9 +448,14 @@ func (s *Store) GetNotifyLog(id string) (*model.NotifyLog, error) {
 
 // UpdateNotifyLogResult 更新发送结果：status（retrying / success / failed）、已尝试次数与最近错误。
 func (s *Store) UpdateNotifyLogResult(id, status string, attempts int, lastErr string) error {
+	return s.UpdateNotifyLogReceipt(id, status, attempts, lastErr, 0, "", 0)
+}
+
+// UpdateNotifyLogReceipt 更新发送结果及最近一次尝试的回执（HTTP 状态码、响应摘要、耗时毫秒）。
+func (s *Store) UpdateNotifyLogReceipt(id, status string, attempts int, lastErr string, httpStatus int, responseSummary string, durationMS int64) error {
 	_, err := s.db.Exec(
-		"UPDATE notify_logs SET status=?, attempts=?, last_error=?, updated_at=? WHERE id=?",
-		status, attempts, lastErr, now(), id)
+		"UPDATE notify_logs SET status=?, attempts=?, last_error=?, http_status=?, response_summary=?, duration_ms=?, updated_at=? WHERE id=?",
+		status, attempts, lastErr, httpStatus, responseSummary, durationMS, now(), id)
 	if err != nil {
 		slog.Error("update_notify_log 失败", "id", id, "err", err)
 		return fmt.Errorf("更新通知记录失败: %w", err)
@@ -461,7 +469,7 @@ func (s *Store) ListNotifyLogs(limit int, status string) ([]model.NotifyLog, err
 	if limit <= 0 {
 		limit = 100
 	}
-	query := `SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,created_at,updated_at
+	query := `SELECT id,channel_id,channel_name,config_id,run_id,event,title,body,status,attempts,last_error,not_before,http_status,response_summary,duration_ms,created_at,updated_at
 		FROM notify_logs`
 	var args []any
 	switch status {
@@ -482,7 +490,7 @@ func (s *Store) ListNotifyLogs(limit int, status string) ([]model.NotifyLog, err
 	for rows.Next() {
 		var l model.NotifyLog
 		if err := rows.Scan(&l.ID, &l.ChannelID, &l.ChannelName, &l.ConfigID, &l.RunID, &l.Event, &l.Title, &l.Body,
-			&l.Status, &l.Attempts, &l.LastError, &l.NotBefore, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			&l.Status, &l.Attempts, &l.LastError, &l.NotBefore, &l.HTTPStatus, &l.ResponseSummary, &l.DurationMS, &l.CreatedAt, &l.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("读取通知记录失败: %w", err)
 		}
 		out = append(out, l)
@@ -498,7 +506,7 @@ func (s *Store) PendingNotifyLogs() ([]model.NotifyLog, error) {
 // ResetNotifyLogForRetry 把一条失败记录重置为待发送（attempts 归零、清除 not_before），用于手动重发。
 func (s *Store) ResetNotifyLogForRetry(id string) error {
 	_, err := s.db.Exec(
-		"UPDATE notify_logs SET status='pending', attempts=0, last_error='', not_before='', updated_at=? WHERE id=?", now(), id)
+		"UPDATE notify_logs SET status='pending', attempts=0, last_error='', not_before='', http_status=0, response_summary='', duration_ms=0, updated_at=? WHERE id=?", now(), id)
 	if err != nil {
 		return fmt.Errorf("重置通知记录失败: %w", err)
 	}
