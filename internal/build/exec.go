@@ -188,7 +188,7 @@ func readLogLine(br *bufio.Reader) (line string, tooLong bool, rerr error) {
 		} else if err == io.EOF {
 			rerr = io.EOF
 		}
-		line = strings.TrimRight(string(buf), "\r\n")
+		line = strings.TrimRight(decodeToolOutput(buf), "\r\n")
 		if tooLong {
 			line += " …（行过长已截断）"
 		}
