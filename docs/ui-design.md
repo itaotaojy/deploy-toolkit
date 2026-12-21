@@ -991,7 +991,7 @@
 
 | 页签 | 卡片（自上而下） | 说明 |
 |---|---|---|
-| **通用与构建**（默认，tab 0） | 外观主题 → 基础设置 → 工具链 | 主题、超时/日志保留、Maven/JAVA_HOME/堆上限、远程执行选项、工具链路径与探测 |
+| **通用与构建**（默认，tab 0） | 外观主题 → 基础设置 → 工具链 | 主题、超时/日志保留、远程执行选项；工具链统一包含 Maven 路径、JAVA_HOME、Gradle/Go/Node/Python 路径与探测，以及 Maven 守护进程堆上限与构建后停守护进程 |
 | **通知**（tab 1） | 系统通知 → 通知渠道 → 发送策略 → 通知记录 | 系统弹窗方式、渠道列表/新增表单、静默时段与限流、最近发送结果 |
 | **集成与远程**（tab 2） | 入站回调 → 远程打包机器人 → 远程指令记录 | 本机入站监听、IM 机器人列表、机器人指令记录 |
 | **服务与维护**（tab 3） | 后台服务 → 关闭窗口行为 → 版本更新 → 软件运行日志 | Windows 服务、托盘关闭策略、更新检查、运行日志 |
@@ -1019,3 +1019,16 @@
 | `settings-tab-notify-empty` / `settings-tab-integrations-empty` | 通知页签空渠道、集成与远程页签空机器人的空状态 |
 
 既有 `settings-remote-bot-form-feishu` / `settings-remote-bot-form-dingtalk` / `settings-remote-bot-error` 截图改用弹窗形态重新生成（原内联表单截图作废）；`settings-full` 改为「通用与构建」页签整页，不再代表全部设置项。
+
+### 11.5 布局微调：Maven / Java 配置并入「工具链」卡片（Iter 13.2）
+
+为让「基础设置」只保留部署执行与日志策略，把原位于「基础设置」第二、三行的 Maven / Java 相关配置整体迁入下方「工具链」卡片：
+
+- 「基础设置」保留：执行超时、运行日志保留天数、远程环境前缀、使用登录 Shell、跳过主机密钥校验、保存设置按钮；副标题改为「远程执行与日志策略」。
+- 「工具链」卡片顺序：
+  1. `Maven 路径`（`in-maven`，占位「留空自动探测（mvnd / MAVEN_HOME / PATH）」）+ 检测按钮 `tc-probe-maven`；
+  2. `JAVA_HOME`（`in-java`，占位「留空使用环境变量 JAVA_HOME」）+ 检测按钮 `tc-probe-java`；
+  3. `Gradle 路径` / `Go 路径` / `Node.js 路径` / `Python 路径`（沿用原有行与检测按钮）；
+  4. 分隔线后为 Maven 守护进程选项：`守护进程堆上限`（`in-heap`，行内说明「如 768m；留空跟随工具默认 2G」）、`构建后停守护进程` 复选框（`cb-stop-daemon`）及说明 `set-build-hint`。
+- 检测结果仍在 `tc-result-*` 展示，不持久化；`JAVA_HOME` 检测支持填写 JDK 目录或 java 可执行文件，留空回退环境变量 `JAVA_HOME` 与 `PATH`。
+- 保存逻辑与设置键（`maven_path` / `java_home` / `maven_heap` / `maven_stop_daemon`）不变，截图沿用 `settings-tab-general` 与 `settings-toolchains`。

@@ -115,7 +115,7 @@ func (a *App) settingsTabs(c *ui.Context, p appPalette) {
 func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
 	form := p.card(ui.Column(c.Key("set-form"))).FillWidth().Padding(18, 20).Gap(16)
 	form.Children(func() {
-		sectionTitle(c, p, "set-sec-base", "基础设置", "构建环境、远程执行与日志策略", iconSliders)
+		sectionTitle(c, p, "set-sec-base", "基础设置", "远程执行与日志策略", iconSliders)
 
 		// 第一行：执行超时 / 运行日志保留天数
 		ui.Row(c.Key("set-row1")).Gap(16).Children(func() {
@@ -127,27 +127,7 @@ func (a *App) settingsBaseForm(c *ui.Context, p appPalette) {
 			})
 		})
 
-		// 第二行：Maven / JAVA_HOME / 堆上限
-		ui.Row(c.Key("set-row2")).Gap(16).Children(func() {
-			formCol(c, p, "set-f-maven", "Maven 路径", "留空时自动探测本机 Maven", func() ui.Element {
-				return ui.TextInput(c.Key("in-maven"), &a.setMavenPath).Placeholder("留空自动探测").FillWidth().Padding(7, 10).Radius(8)
-			})
-			formCol(c, p, "set-f-java", "JAVA_HOME", "留空时使用环境变量 JAVA_HOME", func() ui.Element {
-				return ui.TextInput(c.Key("in-java"), &a.setJavaHome).Placeholder("留空使用环境变量 JAVA_HOME").FillWidth().Padding(7, 10).Radius(8)
-			})
-			formCol(c, p, "set-f-heap", "守护进程堆上限", "如 768m；留空跟随工具默认 2G", func() ui.Element {
-				return ui.TextInput(c.Key("in-heap"), &a.setMavenHeap).Placeholder("留空默认 2G").FillWidth().Padding(7, 10).Radius(8)
-			})
-		})
-
-		// 第三行：守护进程清理（缓存 / 离线已下沉到各部署配置）
-		ui.Row(c.Key("set-build-opts")).Gap(20).AlignItems(ui.Center).Children(func() {
-			ui.Checkbox(c.Key("cb-stop-daemon"), &a.setMavenStopDaemon, "构建后停守护进程")
-		})
-		ui.Text(c.Key("set-build-hint"), "构建结束后停止 mvnd 守护进程，回收常驻内存；构建缓存与离线构建在各部署配置中单独设置。").
-			FontSize(11.5).TextColor(p.TextMuted)
-
-		// 第四行：远程环境前缀
+		// 第二行：远程环境前缀
 		ui.Row(c.Key("set-row3")).Children(func() {
 			col := formCol(c, p, "set-f-prefix", "远程环境前缀", "远程命令执行前会自动拼接在命令前，用于导出环境变量", func() ui.Element {
 				return ui.TextInput(c.Key("in-prefix"), &a.setEnvPrefix).Placeholder("例如 export PATH=/usr/local/bin:$PATH").FillWidth().Padding(7, 10).Radius(8)

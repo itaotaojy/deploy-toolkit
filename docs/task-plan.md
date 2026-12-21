@@ -154,3 +154,5 @@
 > Iter 13 截图：`build/ui-preview/iters/iter13-settings/`（`settings-tab-general|notify|integrations|service`、`settings-rbot-modal-config-filter`、`settings-tab-notify-empty`、`settings-tab-integrations-empty`、`settings-remote-bot-form-feishu|dingtalk`、`settings-remote-bot-error` 等浅/深各一张，目录被 gitignore）。
 
 > Iter 13.1 修复（2026-12-21）：「安装后台服务」失败提示「未找到 dtk.exe」——`internal/backend/service.go` 的 `findDtkExe` 改为 `findServiceExe`，直接提权当前 GUI 可执行文件执行 `service <action>`（`cmd/toolkit` 已内置 service/run 路由），不再依赖同目录 `dtk.exe`；`package.ps1` 同步构建并收集 `dtk.exe` 与 `deploy-toolkit-go.exe` 两个产物到发布目录与 zip；新增 `internal/backend/service_test.go`，重新打包 `dist/deploy-toolkit-go-v0.1.0-windows-x64.zip`。
+
+> Iter 13.2 布局微调（2026-12-21）：`docs/ui-design.md` 11.5；「基础设置」只保留执行超时 / 日志保留 / 远程执行选项；Maven 路径、JAVA_HOME、守护进程堆上限、构建后停守护进程迁入「工具链」卡片；`toolchain_ui.go` 增加 Maven/JAVA_HOME 行与检测按钮（保留 `in-maven` / `in-java` / `in-heap` / `cb-stop-daemon` 键）；`internal/build/toolchain.go` 新增 `ResolveJava` 与 `ProbeToolchain("java")`；截图 `build/ui-preview/iters/iter13.2-settings/` 走查通过。

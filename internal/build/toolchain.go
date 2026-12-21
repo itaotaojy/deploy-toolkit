@@ -247,6 +247,33 @@ func ResolveGo(configured string) (path, source string, tried []string, err erro
 	return "", "", tried, fmt.Errorf("未找到 Go。已尝试：%s。解决办法：① 安装 Go 并加入 PATH；② 在「设置 → 工具链 → Go 路径」填写 go 可执行文件或 GOROOT 目录", strings.Join(tried, "；"))
 }
 
+// ResolveJava 解析 Java 可执行文件：设置页 JAVA_HOME（目录或 java 可执行文件）→ 环境变量 JAVA_HOME → PATH。
+func ResolveJava(configured string) (path, source string, tried []string, err error) {
+	var dirRels []string
+	if runtime.GOOS == "windows" {
+		dirRels = []string{filepath.Join("bin", "java.exe"), "java.exe"}
+	} else {
+		dirRels = []string{filepath.Join("bin", "java"), "java"}
+	}
+	if hit, ok := probeCandidate(configured, dirRels, "设置页 JAVA_HOME", &tried, "java"); ok {
+		return hit, "设置页", nil, nil
+	}
+	if home := strings.TrimSpace(os.Getenv("JAVA_HOME")); home != "" {
+		if hit, ok := probeCandidate(home, dirRels, "JAVA_HOME", &tried, "java"); ok {
+			return hit, "JAVA_HOME", nil, nil
+		}
+	} else {
+		tried = append(tried, "环境变量 JAVA_HOME 未设置")
+	}
+	for _, name := range pathNames("java") {
+		if hit, lok := lookPath(name); lok {
+			return hit, "PATH", nil, nil
+		}
+	}
+	tried = append(tried, "PATH 中未找到 java")
+	return "", "", tried, fmt.Errorf("未找到 Java。已尝试：%s。解决办法：① 安装 JDK 并设置 JAVA_HOME / 加入 PATH；② 在「设置 → 工具链 → JAVA_HOME」填写 JDK 目录或 java 可执行文件", strings.Join(tried, "；"))
+}
+
 // ResolveNode 解析 Node.js 可执行文件：设置页 node_path → NODE_HOME → PATH。
 func ResolveNode(configured string) (path, source string, tried []string, err error) {
 	var dirRels []string
@@ -322,7 +349,7 @@ func ResolveBasePython(configured string) (path, source string, tried []string, 
 	return "", "", tried, fmt.Errorf("未找到 Python。已尝试：%s。解决办法：① 安装 Python 3.8+ 并加入 PATH；② 在「设置 → 工具链 → Python 路径」填写 python 解释器路径", strings.Join(tried, "；"))
 }
 
-// ProbeToolchain 设置页「检测」按钮：按类型解析工具并返回版本行（kind: gradle/go/node/python/maven）。
+// ProbeToolchain 设置页「检测」按钮：按类型解析工具并返回版本行（kind: gradle/go/node/python/maven/java）。
 func ProbeToolchain(kind, configured string) (string, error) {
 	switch kind {
 	case "gradle":
@@ -373,6 +400,16 @@ func ProbeToolchain(kind, configured string) (string, error) {
 		line, err := probeVersion(p, []string{"--version"}, "", nil)
 		if err != nil {
 			return "", fmt.Errorf("已找到 %s（%s）但执行 --version 失败：%v", p, src, err)
+		}
+		return line, nil
+	case "java":
+		p, src, _, err := ResolveJava(configured)
+		if err != nil {
+			return "", err
+		}
+		line, err := probeVersion(p, []string{"-version"}, "", nil)
+		if err != nil {
+			return "", fmt.Errorf("已找到 %s（%s）但执行 -version 失败：%v", p, src, err)
 		}
 		return line, nil
 	}

@@ -381,6 +381,22 @@ func TestVersionCompareAndProbe(t *testing.T) {
 	if _, _, _, err := ResolveGradle(filepath.Join(t.TempDir(), "no-such-gradle"), t.TempDir()); err == nil || !strings.Contains(err.Error(), "设置 → 工具链") {
 		t.Errorf("Gradle 未找到提示应含设置指引: %v", err)
 	}
+	// JAVA_HOME 目录解析：配置 JDK 根目录时应定位到 bin/java(.exe)
+	javaHome := t.TempDir()
+	javaRel := filepath.Join("bin", "java")
+	if runtimeGOOS() == "windows" {
+		javaRel = filepath.Join("bin", "java.exe")
+	}
+	javaBin := filepath.Join(javaHome, javaRel)
+	if err := os.MkdirAll(filepath.Dir(javaBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(javaBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, src, _, err := ResolveJava(javaHome); err != nil || src != "设置页" || got != javaBin {
+		t.Errorf("ResolveJava(%q) = %q, %q, %v; want %q", javaHome, got, src, err, javaBin)
+	}
 }
 
 // TestGoPluginSmoke 用本机真实 Go 工具链对临时模块做端到端冒烟（未安装 Go 时跳过）。
