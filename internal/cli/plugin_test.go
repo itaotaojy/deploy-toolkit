@@ -67,46 +67,20 @@ func TestPluginCLIInitPackInstallFlow(t *testing.T) {
 		t.Fatalf("archive not created: %v", err)
 	}
 
-	// install --local
-	if code := run("plugin", "install", "--local", archive, "--data-dir", dataDir); code != 0 {
-		t.Fatalf("plugin install code=%d stderr=%q stdout=%q", code, errb.String(), out.String())
+	// install --local 已禁用（插件仅从官方下载）
+	if code := run("plugin", "install", "--local", archive, "--data-dir", dataDir); code == 0 {
+		t.Fatalf("local install must be rejected, stdout=%q", out.String())
 	}
-	if !strings.Contains(out.String(), "已安装 cli-demo@") {
-		t.Fatalf("unexpected install output: %q", out.String())
+	// 使用未知的 --registry 同样被拒绝
+	if code := run("plugin", "search", "--registry", "https://evil.example/index.json", "--data-dir", dataDir); code == 0 {
+		t.Fatalf("custom registry flag must be rejected")
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "plugins.lock.yaml")); err != nil {
-		t.Fatalf("lock file missing: %v", err)
-	}
-	// 重复安装（未 --force）→ 退出码 3
-	if code := run("plugin", "install", "--local", archive, "--data-dir", dataDir); code != 3 {
-		t.Fatalf("duplicate install exit code=%d want 3 stderr=%q", code, errb.String())
-	}
-	// list --json
+	// list --json（空列表）
 	if code := run("plugin", "list", "--json", "--data-dir", dataDir); code != 0 {
 		t.Fatalf("plugin list code=%d stderr=%q", code, errb.String())
 	}
-	if !strings.Contains(out.String(), "cli-demo") || !strings.Contains(out.String(), "0.1.0") {
-		t.Fatalf("list output unexpected: %q", out.String())
-	}
-	// disable / enable
-	if code := run("plugin", "disable", "cli-demo", "--data-dir", dataDir); code != 0 {
-		t.Fatalf("disable code=%d stderr=%q", code, errb.String())
-	}
-	if !strings.Contains(out.String(), "已禁用") {
-		t.Fatalf("disable output unexpected: %q", out.String())
-	}
-	if code := run("plugin", "enable", "cli-demo", "--data-dir", dataDir); code != 0 {
-		t.Fatalf("enable code=%d stderr=%q", code, errb.String())
-	}
-	// remove
-	if code := run("plugin", "remove", "cli-demo", "--data-dir", dataDir); code != 0 {
-		t.Fatalf("remove code=%d stderr=%q", code, errb.String())
-	}
-	if code := run("plugin", "list", "--json", "--data-dir", dataDir); code != 0 {
-		t.Fatalf("list after remove code=%d stderr=%q", code, errb.String())
-	}
 	if strings.Contains(out.String(), `"cli-demo"`) {
-		t.Fatalf("plugin still listed after remove: %q", out.String())
+		t.Fatalf("local package should not be installed: %q", out.String())
 	}
 	// 未知子命令
 	if code := run("plugin", "unknown"); code != 2 {

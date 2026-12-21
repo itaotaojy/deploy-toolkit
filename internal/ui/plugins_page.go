@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"deploy-toolkit-go/internal/events"
@@ -13,26 +12,20 @@ import (
 	"deploy-toolkit-go/internal/updater"
 )
 
-// pluginManager 构造插件管理器（与后端使用相同数据目录、存储与索引源设置）。
+// pluginManager 构造插件管理器（与后端使用相同数据目录、存储；固定从官方索引下载）。
 func (a *App) pluginManager() *plugin.Manager {
 	dataDir := "."
 	if a.be != nil && a.be.Deps != nil && a.be.Deps.DataDir != "" {
 		dataDir = a.be.Deps.DataDir
 	}
-	reg := ""
-	if a.store != nil {
-		if v, err := a.store.GetSetting("plugin_registry"); err == nil {
-			reg = strings.TrimSpace(v)
-		}
-	}
-	m := plugin.NewManager(plugin.Options{DataDir: dataDir, ToolkitVersion: updater.Version, Registry: reg, OfficialKeys: plugin.DefaultOfficialKeys()})
+	m := plugin.NewManager(plugin.Options{DataDir: dataDir, ToolkitVersion: updater.Version, OfficialKeys: plugin.DefaultOfficialKeys()})
 	if a.store != nil {
 		m.SetStore(a.store)
 	}
 	return m
 }
 
-// ensurePluginData 首次进入插件页/详情页时加载已安装列表与本地索引缓存（不联网）。
+// ensurePluginData 首次进入插件页/详情页时加载已安装列表与官方索引缓存（不联网）。
 func (a *App) ensurePluginData() {
 	mgr := a.pluginManager()
 	if !a.pluginInstalledLoaded {
@@ -93,59 +86,21 @@ func (a *App) pluginsPage(c *ui.Context, t *ui.Theme) {
 	})
 }
 
-// pluginsToolbar 工具条：搜索、tier 筛选、刷新索引、安装本地包。
+// pluginsToolbar 工具条：搜索 / 官方签名说明 / 刷新索引（仅显示官方签名插件，不提供本地包安装）。
 func (a *App) pluginsToolbar(c *ui.Context, p appPalette) {
 	bar := p.card(ui.Row(c.Key("plg-toolbar"))).FillWidth().Padding(12, 14).Gap(10).AlignItems(ui.Center)
 	bar.Children(func() {
-		ui.TextInput(c.Key("plg-search"), &a.pluginQuery).Placeholder("搜索插件名称、ID 或关键词").Grow(1).Padding(7, 10).Radius(8)
-
-		vals := []string{"", plugin.TierOfficial, plugin.TierVerified, plugin.TierCommunity}
-		labels := []string{"全部", "官方", "已验证", "社区"}
-		tIdx := 0
-		for i, v := range vals {
-			if v == a.pluginTier {
-				tIdx = i
-			}
-		}
-		seg := ui.SegmentedBase(c.Key("plg-tier"), &tIdx, len(vals))
-		seg.Track.Gap(2).Padding(3).Radius(10).Background(p.Inset).Border(1, p.Border).Label("插件来源筛选").Shrink(0)
-		seg.Track.Children(func() {
-			for i, label := range labels {
-				s := seg.Segment(i).Padding(5, 11).Radius(8).FocusRing(false)
-				if i == tIdx {
-					s.Background(p.Surface).TextColor(p.Text).FontWeight(600).Border(1, p.Border)
-				} else {
-					s.TextColor(p.TextMuted)
-				}
-				s.Children(func() { ui.Text(c, label).FontSize(12.5).SingleLine() })
-			}
-		})
-		if tIdx >= 0 && tIdx < len(vals) && vals[tIdx] != a.pluginTier {
-			a.pluginTier = vals[tIdx]
-		}
-
+		ui.TextInput(c.Key("plg-search"), &a.pluginQuery).Placeholder("搜索官方插件名称、ID 或关键词").Grow(1).Padding(7, 10).Radius(8)
+		chip(c, "plg-source-note", "仅官方签名插件", p.AccentTextSoft, p.AccentSoft, false)
 		refreshLabel := "刷新索引"
 		if a.pluginIndexLoading {
 			refreshLabel = "刷新中…"
 		}
-		if appBtn(c, p, "plg-refresh", refreshLabel, btnOpts{kind: btnSecondary, icon: iconRefresh, small: true, disabled: a.pluginIndexLoading, tip: "联网拉取插件索引并更新本地缓存"}).Clicked() {
+		if appBtn(c, p, "plg-refresh", refreshLabel, btnOpts{kind: btnSecondary, icon: iconRefresh, small: true, disabled: a.pluginIndexLoading, tip: "联网拉取官方插件索引并更新本地缓存"}).Clicked() {
 			a.mu.Lock()
 			a.pluginIndexLoading = true
 			a.mu.Unlock()
 			a.send(&events.PluginRefreshIndexCmd{Force: true})
-		}
-		if appBtn(c, p, "plg-install-local", "安装本地包", btnOpts{kind: btnSecondary, icon: iconFolder, small: true, tip: "选择本地 .tar.gz 插件包进行安装"}).Clicked() {
-			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-				Parent:      a.win,
-				Title:       "选择本地插件包",
-				ButtonLabel: "选择插件包",
-				Filters:     []mygo.FileFilter{{Name: "插件包 (*.tar.gz, *.tgz)", Extensions: []string{"tar.gz", "tgz"}}},
-			})
-			if err != nil {
-				a.toast("选择插件包失败："+err.Error(), false)
-			} else if len(paths) > 0 {
-				a.pluginRequestPlan("", "", paths[0], false)
-			}
 		}
 	})
 }
@@ -290,12 +245,11 @@ func (a *App) pluginsMarketSection(c *ui.Context, p appPalette) {
 	}
 
 	q := strings.ToLower(strings.TrimSpace(a.pluginQuery))
-	tier := a.pluginTier
 	var list []*plugin.IndexPlugin
 	for i := range idx.Plugins {
 		ip := &idx.Plugins[i]
-		if tier != "" && ip.Tier != tier {
-			continue
+		if ip.Tier != plugin.TierOfficial {
+			continue // 仅展示官方插件（官方索引 + 官方签名）
 		}
 		if q != "" {
 			hay := strings.ToLower(ip.Name + " " + ip.DisplayDescription() + " " + ip.DisplayAuthor())
@@ -318,17 +272,16 @@ func (a *App) pluginsMarketSection(c *ui.Context, p appPalette) {
 	})
 
 	if len(list) == 0 {
-		title, desc := "暂无可用插件", "索引中还没有插件。"
-		if q != "" || tier != "" {
-			title, desc = "没有匹配的插件", "换个关键词或清空筛选条件"
+		title, desc := "暂无可用官方插件", "官方索引中还没有可安装的插件。"
+		if q != "" {
+			title, desc = "没有匹配的插件", "换个关键词或清空搜索条件"
 		}
 		emptyState(c, p, "plg-search-empty", iconGrid, title, desc)
-		if q != "" || tier != "" {
+		if q != "" {
 			row := ui.Row(c.Key("plg-search-empty-actions")).FillWidth().Justify(ui.Center)
 			row.Children(func() {
 				if appBtn(c, p, "plg-clear-filter", "清空筛选", btnOpts{kind: btnSecondary, small: true}).Clicked() {
 					a.pluginQuery = ""
-					a.pluginTier = ""
 				}
 			})
 		}
@@ -398,7 +351,7 @@ func (a *App) pluginMarketCard(c *ui.Context, p appPalette, ip *plugin.IndexPlug
 					label = "安装中…"
 				}
 				if appBtn(c, p, "plg-card-install-"+name, label, btnOpts{kind: btnPrimary, small: true, icon: iconDownload, disabled: busy}).Clicked() {
-					a.pluginRequestPlan(name, "", "", false)
+					a.pluginRequestPlan(name, "", false)
 				}
 			}
 		})

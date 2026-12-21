@@ -54,12 +54,11 @@ func (b *Backend) pluginNotify(ctx context.Context, req notify.PluginNotifyReque
 	return nil
 }
 
-// pluginManager 构造插件管理器（索引源优先取设置项 plugin_registry，其次环境变量/默认地址）。
+// pluginManager 构造插件管理器（固定使用官方索引与官方公钥，仅允许官方签名插件）。
 func (b *Backend) pluginManager() *plugin.Manager {
 	m := plugin.NewManager(plugin.Options{
 		DataDir:        b.Deps.DataDir,
 		ToolkitVersion: updater.Version,
-		Registry:       b.settingString("plugin_registry"),
 		OfficialKeys:   plugin.DefaultOfficialKeys(),
 	})
 	m.SetStore(b.Deps.Store)

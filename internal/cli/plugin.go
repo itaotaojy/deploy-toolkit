@@ -63,16 +63,17 @@ func cmdPlugin(args []string, stdout, stderr io.Writer) int {
   dev [--dir D]                  读取清单并以当前平台入口直连调试（stdio）
   pack [--dir D] [--out F]       打包 tar.gz 并输出 sha256
   publish [--dir D] [--index F]  更新本地索引仓库的 index.json
-  update-index [--registry R]    强制刷新插件索引缓存
-  search [query] [--tier T] [--json]
+  update-index            强制刷新官方插件索引缓存
+  search [query] [--json]
   info <name> [--json]
-  install <name[@version]> | --local <file.tar.gz> [--force]
+  install <name[@version]> [--force]
   list [--json]
   upgrade [name]
   remove <name> [--force]
   enable <name> | disable <name>
   rollback <name>
 
+说明：插件仅支持从官方索引下载，且仅允许官方签名插件；不提供本地包安装或自定义索引源。
 通用选项：--data-dir D 指定数据目录（默认桌面数据目录 ~/.deploy-toolkit-rs）`)
 		return 0
 	default:
@@ -117,8 +118,8 @@ func normalizePluginArgs(args []string, boolFlags ...string) []string {
 }
 func defaultPluginDataDir() string { return appinit.DesktopDataDir() }
 
-// openPluginManager 打开数据目录对应的存储与插件管理器。
-func openPluginManager(dataDir, registry string) (*plugin.Manager, *store.Store, error) {
+// openPluginManager 打开数据目录对应的存储与插件管理器（固定官方索引，不读取自定义索引设置）。
+func openPluginManager(dataDir string) (*plugin.Manager, *store.Store, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = defaultPluginDataDir()
 	}
@@ -129,12 +130,7 @@ func openPluginManager(dataDir, registry string) (*plugin.Manager, *store.Store,
 	if err != nil {
 		return nil, nil, err
 	}
-	if strings.TrimSpace(registry) == "" {
-		if v, err := st.GetSetting("plugin_registry"); err == nil {
-			registry = strings.TrimSpace(v)
-		}
-	}
-	m := plugin.NewManager(plugin.Options{DataDir: dataDir, ToolkitVersion: updater.Version, Registry: registry, OfficialKeys: plugin.DefaultOfficialKeys()})
+	m := plugin.NewManager(plugin.Options{DataDir: dataDir, ToolkitVersion: updater.Version, OfficialKeys: plugin.DefaultOfficialKeys()})
 	m.SetStore(st)
 	return m, st, nil
 }
@@ -490,12 +486,11 @@ func containsStr(list []string, v string) bool {
 func cmdPluginUpdateIndex(args []string, stdout, stderr io.Writer) int {
 	fs := pluginFlagSet("update-index", stderr)
 	dataDir := fs.String("data-dir", "", "数据目录")
-	registry := fs.String("registry", "", "索引地址（URL 或本地 index.json 路径）")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	mgr, st, err := openPluginManager(*dataDir, *registry)
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -518,8 +513,6 @@ func cmdPluginUpdateIndex(args []string, stdout, stderr io.Writer) int {
 func cmdPluginSearch(args []string, stdout, stderr io.Writer) int {
 	fs := pluginFlagSet("search", stderr)
 	dataDir := fs.String("data-dir", "", "数据目录")
-	registry := fs.String("registry", "", "索引地址")
-	tier := fs.String("tier", "", "tier 筛选：official / verified / community")
 	asJSON := fs.Bool("json", false, "JSON 输出")
 	refresh := fs.Bool("refresh", false, "强制刷新索引")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
@@ -527,11 +520,7 @@ func cmdPluginSearch(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	q := strings.ToLower(strings.TrimSpace(strings.Join(fs.Args(), " ")))
-	if *tier != "" && !plugin.IsValidTier(*tier) {
-		fmt.Fprintf(stderr, "tier 非法：%q\n", *tier)
-		return 2
-	}
-	mgr, st, err := openPluginManager(*dataDir, *registry)
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -554,8 +543,8 @@ func cmdPluginSearch(args []string, stdout, stderr io.Writer) int {
 	var rows []row
 	for i := range idx.Plugins {
 		p := &idx.Plugins[i]
-		if *tier != "" && p.Tier != *tier {
-			continue
+		if p.Tier != plugin.TierOfficial {
+			continue // 仅官方签名插件
 		}
 		if q != "" {
 			hay := strings.ToLower(p.Name + " " + p.DisplayDescription() + " " + p.DisplayAuthor())
@@ -586,7 +575,6 @@ func cmdPluginSearch(args []string, stdout, stderr io.Writer) int {
 func cmdPluginInfo(args []string, stdout, stderr io.Writer) int {
 	fs := pluginFlagSet("info", stderr)
 	dataDir := fs.String("data-dir", "", "数据目录")
-	registry := fs.String("registry", "", "索引地址")
 	asJSON := fs.Bool("json", false, "JSON 输出")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
 	if err := fs.Parse(args); err != nil {
@@ -597,7 +585,7 @@ func cmdPluginInfo(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	name := fs.Arg(0)
-	mgr, st, err := openPluginManager(*dataDir, *registry)
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -610,7 +598,11 @@ func cmdPluginInfo(args []string, stdout, stderr io.Writer) int {
 	}
 	ip := idx.Find(name)
 	if ip == nil {
-		fmt.Fprintf(stderr, "插件市场中没有名为 %q 的插件\n", name)
+		fmt.Fprintf(stderr, "插件市场中没有名为 %q 的官方插件\n", name)
+		return 1
+	}
+	if ip.Tier != plugin.TierOfficial {
+		fmt.Fprintf(stderr, "仅支持官方签名插件：%s 的来源等级为 %s\n", name, plugin.TierText(ip.Tier))
 		return 1
 	}
 	installed := ""
@@ -651,22 +643,18 @@ func splitNameVersion(s string) (string, string) {
 func cmdPluginInstall(args []string, stdout, stderr io.Writer) int {
 	fs := pluginFlagSet("install", stderr)
 	dataDir := fs.String("data-dir", "", "数据目录")
-	registry := fs.String("registry", "", "索引地址")
-	local := fs.String("local", "", "本地插件包路径（.tar.gz）")
 	force := fs.Bool("force", false, "覆盖重装 / 安装已撤销版本")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	req := plugin.InstallRequest{LocalPath: *local, Force: *force}
-	if *local == "" {
-		if fs.NArg() < 1 {
-			fmt.Fprintln(stderr, "用法：dtk plugin install <name[@version]> [--force] | --local <file.tar.gz>")
-			return 2
-		}
-		req.Name, req.Version = splitNameVersion(fs.Arg(0))
+	if fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "用法：dtk plugin install <name[@version]> [--force]（仅支持从官方插件市场下载）")
+		return 2
 	}
-	mgr, st, err := openPluginManager(*dataDir, *registry)
+	req := plugin.InstallRequest{Force: *force}
+	req.Name, req.Version = splitNameVersion(fs.Arg(0))
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -707,13 +695,12 @@ func cmdPluginInstall(args []string, stdout, stderr io.Writer) int {
 func cmdPluginList(args []string, stdout, stderr io.Writer) int {
 	fs := pluginFlagSet("list", stderr)
 	dataDir := fs.String("data-dir", "", "数据目录")
-	registry := fs.String("registry", "", "索引地址")
 	asJSON := fs.Bool("json", false, "JSON 输出")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	mgr, st, err := openPluginManager(*dataDir, *registry)
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -775,12 +762,11 @@ func cmdPluginList(args []string, stdout, stderr io.Writer) int {
 func cmdPluginUpgrade(args []string, stdout, stderr io.Writer) int {
 	fs := pluginFlagSet("upgrade", stderr)
 	dataDir := fs.String("data-dir", "", "数据目录")
-	registry := fs.String("registry", "", "索引地址")
 	args = normalizePluginArgs(args, "force", "json", "refresh")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	mgr, st, err := openPluginManager(*dataDir, *registry)
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -839,7 +825,7 @@ func cmdPluginRemove(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	name := fs.Arg(0)
-	mgr, st, err := openPluginManager(*dataDir, "")
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -877,7 +863,7 @@ func cmdPluginSetEnabled(args []string, enabled bool, stdout, stderr io.Writer) 
 		fmt.Fprintf(stderr, "用法：dtk plugin %s <name>\n", name)
 		return 2
 	}
-	mgr, st, err := openPluginManager(*dataDir, "")
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -907,7 +893,7 @@ func cmdPluginRollback(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "用法：dtk plugin rollback <name>")
 		return 2
 	}
-	mgr, st, err := openPluginManager(*dataDir, "")
+	mgr, st, err := openPluginManager(*dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

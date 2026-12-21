@@ -99,90 +99,6 @@ func minimalEnv(extra map[string]string) []string {
 	return out
 }
 
-// ContainerWorkspace 容器运行时中挂载工作区的固定路径。
-const ContainerWorkspace = "/workspace"
-
-// ContainerPluginDir 容器运行时中挂载插件目录（fs-read / fs-write 权限时）的固定路径。
-const ContainerPluginDir = "/plugin"
-
-// PluginImageName 容器插件镜像名：dtk-plugin-<name>:<version>（版本号中不符合 tag 规则的字符替换为 '-'）。
-func PluginImageName(name, version string) string {
-	var b strings.Builder
-	for _, r := range version {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	tag := b.String()
-	if tag == "" {
-		tag = "latest"
-	}
-	return "dtk-plugin-" + name + ":" + tag
-}
-
-// containerRunArgs 构造 `docker run` 参数：默认 --network none，声明 network 才放开 bridge；
-// 声明 fs-read / fs-write 时把插件目录以只读 / 读写方式挂载到 /plugin。
-func containerRunArgs(res *Resolved, workspace string) []string {
-	net := "none"
-	if res.Manifest != nil && res.Manifest.HasPermission("network") {
-		net = "bridge"
-	}
-	args := []string{
-		"run", "--rm", "-i",
-		"--network", net,
-		"-v", workspace + ":" + ContainerWorkspace,
-		"-w", ContainerWorkspace,
-	}
-	if res.Manifest != nil {
-		switch {
-		case res.Manifest.HasPermission("fs-write"):
-			args = append(args, "-v", res.Dir+":"+ContainerPluginDir+":rw")
-		case res.Manifest.HasPermission("fs-read"):
-			args = append(args, "-v", res.Dir+":"+ContainerPluginDir+":ro")
-		}
-	}
-	args = append(args, PluginImageName(res.Name, res.Version))
-	return args
-}
-
-// DockerAvailable 检测本机 docker CLI 是否可用。
-func (m *Manager) DockerAvailable() bool {
-	_, err := exec.LookPath(m.docker())
-	return err == nil
-}
-
-// ensureContainerImage 镜像不存在时用插件目录下的 Dockerfile 构建。
-func (m *Manager) ensureContainerImage(ctx context.Context, res *Resolved, env map[string]string) error {
-	bin := m.docker()
-	if _, err := exec.LookPath(bin); err != nil {
-		return fmt.Errorf("容器运行时不可用：未找到 docker CLI（请安装 Docker Desktop 或 Docker 引擎）")
-	}
-	image := PluginImageName(res.Name, res.Version)
-	inspect := exec.CommandContext(ctx, bin, "image", "inspect", image)
-	inspect.Env = minimalEnv(env)
-	inspect.Stdout, inspect.Stderr = nil, nil
-	if err := inspect.Run(); err == nil {
-		return nil
-	}
-	buildCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	build := exec.CommandContext(buildCtx, bin, "build", "-t", image, res.Dir)
-	build.Env = minimalEnv(env)
-	out, err := build.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			msg = err.Error()
-		} else if len(msg) > 400 {
-			msg = msg[len(msg)-400:]
-		}
-		return fmt.Errorf("构建插件容器镜像 %s 失败：%s", image, msg)
-	}
-	return nil
-}
-
 // RunStep 执行一个插件步骤：
 //
 //	启动入口 → initialize(id=1) 握手 → run(id=2) → 流式 log 通知 → result 或进程退出。
@@ -217,25 +133,13 @@ func (m *Manager) RunStep(ctx context.Context, req RunRequest) (*RunResult, erro
 		return nil, fmt.Errorf("工作目录不存在：%s", workspace)
 	}
 
-	containerMode := res.Manifest.RuntimeValue() == RuntimeContainer
-	initWorkspace := workspace
-	var cmd *exec.Cmd
-	if containerMode {
-		if err := m.ensureContainerImage(ctx, res, req.Env); err != nil {
-			return nil, err
-		}
-		cmd = exec.Command(m.docker(), containerRunArgs(res, workspace)...)
-		cmd.Env = minimalEnv(req.Env)
-		initWorkspace = ContainerWorkspace
-	} else {
-		exePath, err := SafeJoin(res.Dir, res.Entrypoint)
-		if err != nil {
-			return nil, fmt.Errorf("插件入口路径非法：%v", err)
-		}
-		cmd = exec.Command(exePath)
-		cmd.Dir = workspace
-		cmd.Env = minimalEnv(req.Env)
+	exePath, err := SafeJoin(res.Dir, res.Entrypoint)
+	if err != nil {
+		return nil, fmt.Errorf("插件入口路径非法：%v", err)
 	}
+	cmd := exec.Command(exePath)
+	cmd.Dir = workspace
+	cmd.Env = minimalEnv(req.Env)
 	prepareProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -306,7 +210,7 @@ func (m *Manager) RunStep(ctx context.Context, req RunRequest) (*RunResult, erro
 		"protocolVersion": ProtocolVersion,
 		"plugin":          map[string]any{"name": res.Name, "version": res.Version, "kind": res.Kind},
 		"stepId":          req.PluginName,
-		"workspace":       initWorkspace,
+		"workspace":       workspace,
 		"inputs":          inputs,
 		"env":             req.Env,
 		"secrets":         req.Secrets,

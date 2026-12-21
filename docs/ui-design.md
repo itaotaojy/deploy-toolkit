@@ -526,7 +526,7 @@
 │ 插件                                                                          │
 │ 为部署流水线安装额外能力：构建、通知、测试等插件                                 │
 │                                                                              │
-│ [🔍 搜索插件名称、ID 或关键词          ]   [全部][官方][已验证][社区]   [刷新索引] │
+│ [🔍 搜索官方插件名称、ID 或关键词      ]   [仅官方签名插件]   [刷新索引]       │
 │                                                                              │
 │ 已安装（2）                                                                    │
 │ ┌──────────────────────────────────────────────────────────────────────────┐ │
@@ -550,14 +550,14 @@
 要点：
 
 - **页面头**：`pageTitle("插件", "为部署流水线安装额外能力：构建、通知、测试等插件")`。
-- **工具条**：搜索框 `ui.TextInput` 绑定 `pluginQuery`（占位「搜索插件名称、ID 或关键词」，按名称/描述/作者子串不区分大小写过滤，纯内存过滤无需去抖）；tier 分段 `ui.SegmentedBase` 四段「全部 / 官方 / 已验证 / 社区」（`pluginTier` = `"" | official | verified | community`）；「刷新索引」（`btnSecondary small` + `iconRefresh`，`pluginIndexLoading` 时禁用并显示「刷新中…」，完成 toast「索引已更新（N 个插件）」）；「安装本地包」（`btnSecondary small` + `iconFolder`，主线程 `mygo.Dialog.Open` 选择 `.tar.gz / .tgz`，随后走市场安装相同的计划→确认流程，来源显示「本地包」）。
+- **工具条**：搜索框 `ui.TextInput` 绑定 `pluginQuery`（占位「搜索官方插件名称、ID 或关键词」，按名称/描述/作者子串不区分大小写过滤，纯内存过滤无需去抖）；只读说明 chip「仅官方签名插件」（key `plg-source-note`）；「刷新索引」（`btnSecondary small` + `iconRefresh`，`pluginIndexLoading` 时禁用并显示「刷新中…」，完成 toast「索引已更新（N 个插件）」）。不再提供来源筛选与「安装本地包」。
 - **索引元信息行**：加载后显示 `索引已是最新 · 最近刷新 <fetchedAt>`；若为缓存回退（网络失败但本地有缓存）显示 `p.WarningText`：「索引刷新失败：<原因>（当前显示 <fetchedAt> 的缓存）」。
 - **已安装区**（无已安装时整块隐藏）：`p.card` 内 `p.inset` 列表行（1px `p.Divider` 分隔），左图标块 34×34（`p.Inset` 底，`iconPackage` 或名称首字母）；标题行：名称（13.5 / 600）+ `name@version` chip（等宽 11.5）+ tier chip + kind chip（步骤/构建器/通知）+ 有更新时 `WarningSoft` chip「可升级 x.y.z」；副标题行：描述（11.5 `TextMuted` `SingleLine` + tooltip）+ `· 来源 <source>` + `· 最近使用 <last_used_at 或 未使用>`；禁用时追加红色 chip「已禁用」；右侧：启用 `ui.Switch`（切换即发 `PluginSetEnabledCmd`，受 `writeBlocked` 拦截）、按钮「详情」`btnGhost small`、「升级」`btnPrimary small`（仅有更新时）、「卸载」`btnDanger small`。
-- **市场卡片网格**：`ui.Row(...).Wrap().Gap(12)`，卡片 `MinWidth(300).Grow(1).Basis(300)` 三列随宽度换行：顶行图标块 36×36 + 名称（13.5 加粗）+ 作者/`name`（等宽 11 弱化）；中部描述两行截断（11.5 `TextSecondary`，tooltip 全文）；底行 tier chip + `v<latest>`，右侧按钮：未安装「安装」`btnPrimary small`、已安装「已安装 ✓」禁用 `btnGhost small`、有更新的旧版本「升级」`btnPrimary small`；安装中「安装中…」禁用；底行同时提供「详情」`btnGhost small` 打开详情弹窗（实现采用显式「详情」按钮而非整卡点击：卡片为纵向 Column，避免嵌套交互区）。
+- **市场卡片网格**（仅展示 `tier=official` 的索引插件，排序过滤在渲染前完成）：`ui.Row(...).Wrap().Gap(12)`，卡片 `MinWidth(300).Grow(1).Basis(300)` 三列随宽度换行：顶行图标块 36×36 + 名称（13.5 加粗）+ 作者/`name`（等宽 11 弱化）；中部描述两行截断（11.5 `TextSecondary`，tooltip 全文）；底行 tier chip + `v<latest>`，右侧按钮：未安装「安装」`btnPrimary small`、已安装「已安装 ✓」禁用 `btnGhost small`、有更新的旧版本「升级」`btnPrimary small`；安装中「安装中…」禁用；底行同时提供「详情」`btnGhost small` 打开详情弹窗（实现采用显式「详情」按钮而非整卡点击：卡片为纵向 Column，避免嵌套交互区）。
 - **空状态**：
-  - 搜索/筛选无结果：`emptyState(iconGrid, "没有匹配的插件", "换个关键词或清空筛选条件")` + 按钮「清空筛选」（重置 `pluginQuery`/`pluginTier`）。
+  - 搜索/筛选无结果：`emptyState(iconGrid, "没有匹配的插件", "换个关键词或清空筛选条件")` + 按钮「清空筛选」（重置 `pluginQuery`）。
   - 索引为空且无缓存：`emptyState(iconWifi, "插件市场暂不可用", "无法获取插件索引，请检查网络后重试；已安装的插件不受影响")` + 按钮「重试」。
-  - 无已安装且市场为空：提示「可安装本地插件包（.tar.gz）」+「安装本地包」按钮。
+  - 无已安装且市场为空：`emptyState(iconGrid, "暂无可用官方插件", "官方索引中还没有可安装的插件")`。
 - **错误条**：索引刷新失败时在工具条下方显示一行 `p.Danger` 文案「索引刷新失败：<原因>（当前显示 <fetchedAt> 的缓存）」（无缓存时为空状态，不显示错误条）。
 
 ### 6.3 插件详情弹窗
@@ -609,15 +609,15 @@
 │   • 访问网络（net）                                     │
 │   • 调用本机 docker 命令（docker）                       │
 │                                                      │
-│ 插件代码将在你的用户权限下运行，请确认来源可信。            │
+│ 插件代码将在你的用户权限下运行（非沙箱），请确认来源可信（仅官方签名插件可安装）。│
 │ 校验：sha256 3f9a…c21e · 签名 已验证（官方）              │
 │                                                      │
 │                        [ 取消 ]   [ 确认安装 ]          │
 └──────────────────────────────────────────────────────┘
 ```
 
-- 流程：点击安装 / 升级 / 本地包 → 发 `PluginPlanCmd` → 后台 `PlanInstall`（选版本、兼容/撤销/平台检查、准备清单）→ 回 `PluginPlanResult`；成功打开确认弹窗，失败打开错误弹窗（标题「无法安装插件」，红色原因 + 「关闭」）。
-- 弹窗字段：名称@版本、来源（索引域名或「本地包」）、tier、权限清单（无权限显示「不需要特殊权限」）、`校验：sha256 <前 12 位>…`、签名状态、`Revoked` 警示、`UpgradeFrom` 旧版本提示；`AlreadyInstalled` 时显示「已安装该版本，确认将覆盖重装」+ 复选框「覆盖重装（--force）」（未勾选时确认按钮禁用）。
+- 流程：点击安装 / 升级 → 发 `PluginPlanCmd` → 后台 `PlanInstall`（官方索引与官方签名校验、选版本、兼容/撤销/平台检查、准备清单）→ 回 `PluginPlanResult`；成功打开确认弹窗，失败打开错误弹窗（标题「无法安装插件」，红色原因 + 「关闭」）。
+- 弹窗字段：名称@版本、来源（官方索引域名）、tier、权限清单（无权限显示「不需要特殊权限」）、`校验：sha256 <前 12 位>…`、签名状态、`Revoked` 警示、`UpgradeFrom` 旧版本提示；`AlreadyInstalled` 时显示「已安装该版本，确认将覆盖重装」+ 复选框「覆盖重装（--force）」（未勾选时确认按钮禁用）；不再展示运行时/容器说明。
 - 确认 → 发 `PluginInstallCmd`；`pluginInstalling` 时按钮禁用并显示「正在安装…」；成功 → 关闭弹窗、toast「插件 name@version 已安装」、重读已安装列表；失败 → 关闭确认弹窗并弹出错误弹窗「安装失败」+ 后台完整原因（哈希不匹配 / 签名无效 / 版本不兼容 / 平台不支持 / 解包异常等）。
 
 ### 6.5 卸载确认与引用检查 + 配置详情「插件步骤」卡片
@@ -645,18 +645,15 @@
 | `detail-plugin-steps` | 配置详情「插件步骤」正常行（可运行，可添加/删除） |
 | `detail-plugin-steps-missing` | 配置详情「插件步骤」未安装行（红色 chip + 安装按钮） |
 
-### 6.7 容器运行时与 notifier 插件渠道（T-P-08，Iter 9 定稿）
+### 6.7 notifier 插件渠道与插件来源策略（T-P-08，Iter 9 / Iter 10 定稿）
 
-**1）插件详情 / 安装确认弹窗：容器运行时展示**
+**1）插件来源策略：仅官方索引 + 官方签名（Iter 10 收紧）**
 
-- 详情弹窗头部 chips 在 `插件类型` 之后，当 `manifest.runtime == "container"` 时追加一枚 chip「容器运行时」（`p.AccentTextSoft / p.AccentSoft`，key `plg-detail-runtime`）。
-- 详情弹窗权限区之后新增一行说明（key `plg-detail-runtime-note`，12px `p.TextMuted`，可换行）：
-  `容器运行时：首次执行时用本机 Docker 构建镜像 dtk-plugin-<name>:<version>；未声明 network 权限时以 --network none 运行，声明 fs-read / fs-write 时以只读 / 读写方式挂载插件目录。`
-- 安装确认弹窗 `plg-confirm-note` 内，在「非沙箱」提示之后按运行时追加一行（key `plg-confirm-runtime`）：
-  - `stdio-jsonrpc`（默认）：「运行时：stdio 子进程（直接在本机执行入口程序）。」
-  - `container`：「运行时：容器（Docker）。首次执行时在本机构建镜像，需已安装并启动 Docker；未声明 network 权限时容器无网络。」
-  - 容器模式下 `plg-confirm-sandbox` 文案改为：「插件容器由本机 Docker 运行；未声明 network 权限时使用 --network none 隔离网络，请确认来源可信。」
-- 其余字段（tier、kind、权限 chips、inputs、README、sha256、签名状态、覆盖重装）保持不变。
+- 插件页只展示 `tier=official` 的官方插件；工具条移除「来源筛选（全部 / 官方 / 已验证 / 社区）」分段与「安装本地包」按钮，改为搜索框 +「仅官方签名插件」说明 chip +「刷新索引」按钮。
+- 渠道 / 市场空状态文案：「暂无可用官方插件 / 官方索引中还没有可安装的插件」；搜索无结果仍为「没有匹配的插件」+「清空筛选」。
+- 安装确认弹窗 `plg-confirm-sandbox` 文案：「插件代码将在你的用户权限下运行（非沙箱），请确认来源可信（仅官方签名插件可安装）。」
+- 安装流程由后端强制校验：非官方 tier、缺少签名、签名验证失败、本地包路径、自定义索引源（`plugin_registry` 设置 / `DTK_PLUGIN_REGISTRY` 环境变量）均拒绝；`plugin.yaml` 仅允许 `runtime: stdio-jsonrpc`（不再支持 `container`，插件详情 / 确认弹窗不显示容器运行时标签与说明）。
+- 插件开发者 CLI 工具（`init/dev/pack/publish`）保留；`dtk plugin install` 仅支持 `<name[@version]>`，移除 `--local` 与 `--registry`；`search/info` 只返回官方插件。
 
 **2）设置页「通知渠道」：插件类型 `plugin:<name>`**
 
@@ -674,12 +671,10 @@
 - 通知发送流程（部署结束、入站通知、暂缓合并等）对 `plugin:<name>` 渠道自动路由到插件发送器，失败按现有重试与记录规则处理，发送记录 provider 显示「插件：<name>」。
 - 校验提示（11.5px `p.Danger`）：插件参数 JSON 非法时 `插件参数需为合法 JSON 对象`；未选择任何插件类型但表单为插件模式（不可能发生，选项受控）。
 
-**3）Iter 9 截图用例（浅/深各一张）**
+**3）Iter 9 截图用例（浅/深各一张；容器运行时用例已在 Iter 10 撤除）**
 
 | 用例 key | 覆盖内容 |
 |---|---|
-| `plugins-detail-container` | 插件详情弹窗：容器运行时 chip + 运行时说明（含 network 权限） |
-| `plugins-install-confirm-container` | 安装确认弹窗：容器运行时说明 + 权限 chips |
 | `settings-notify-plugin-list` | 通知渠道列表含 `plugin:slack`、`plugin:telegram` 两行插件渠道（glyph 插、chip「插件：slack」） |
 | `settings-notify-plugin-form` | 新增渠道内联表单选择「插件：slack」：插件参数输入 + hint + 密钥/令牌 + 启用开关 |
 
@@ -738,10 +733,10 @@
 | `settings-inbound-error` | 入站回调卡片：端口 `99999` 非法 + 红色错误行 | ✅ Iter 8 已实现 |
 | `settings-inbound-disabled` | 入站回调卡片：未启用 + 已配置密钥折叠态 + 示例块 | ✅ Iter 8 已实现 |
 | `notify-logs-inbound` | 通知记录列表含「入站通知」事件 chip 的入站消息行 | ✅ Iter 8 已实现 |
-| `plugins-detail-container` | 插件详情弹窗：容器运行时 chip + 运行时说明（含 network / fs-read 权限） | ✅ Iter 9 已实现 |
-| `plugins-install-confirm-container` | 安装确认弹窗：容器运行时说明 + 权限 chips | ✅ Iter 9 已实现 |
 | `settings-notify-plugin-list` | 通知渠道列表含 `plugin:slack`、`plugin:telegram` 两行插件渠道（glyph「插」、chip「插件：…」、已配置密钥） | ✅ Iter 9 已实现 |
 | `settings-notify-plugin-form` | 新增渠道内联表单选择「插件：slack」：插件参数 + hint、密钥/令牌、启用开关、保存并测试 | ✅ Iter 9 已实现 |
+| `plugins-page` | 插件页：仅官方签名插件（工具条：搜索 +「仅官方签名插件」chip + 刷新索引；无 tier 筛选与本地包安装） | ✅ Iter 10 已更新 |
+| `plugins-install-confirm` | 安装确认弹窗：仅官方签名插件提示（已移除运行时说明） | ✅ Iter 10 已更新 |
 
 深色/浅色主题均需截图核对（`TestScreens` 已按 dark/light 分别输出）。
 

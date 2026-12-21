@@ -230,7 +230,6 @@ type App struct {
 	pluginIndexFetchedAt  string
 	pluginIndexLoading    bool // 正在刷新索引
 	pluginQuery           string
-	pluginTier            string // ""=全部 official/verified/community
 	pluginDetailName      string // 详情弹窗当前插件名
 	pluginDetailVersion   string // 详情弹窗选中的版本
 	pluginModal           string // "" | detail | confirm | error | uninstall

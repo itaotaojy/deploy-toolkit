@@ -43,14 +43,15 @@ func (e *RefError) Error() string {
 
 // Options Manager 构造参数。
 type Options struct {
-	DataDir        string
-	ToolkitVersion string
-	Registry       string // URL / 本地 index.json 路径或目录 / file://
-	OS             string // 默认 runtime.GOOS（测试可覆盖）
-	Arch           string // 默认 runtime.GOARCH
-	HTTPClient     *http.Client
-	OfficialKeys   map[string]ed25519.PublicKey // keyId -> 公钥；官方插件强制验签
-	Now            func() time.Time
+	DataDir         string
+	ToolkitVersion  string
+	Registry        string // 仅 AllowTestSource 时生效（测试用本地索引）；生产固定使用 DefaultIndexURL
+	OS              string // 默认 runtime.GOOS（测试可覆盖）
+	Arch            string // 默认 runtime.GOARCH
+	HTTPClient      *http.Client
+	OfficialKeys    map[string]ed25519.PublicKey // keyId -> 公钥；官方插件强制验签
+	Now             func() time.Time
+	AllowTestSource bool // 仅测试：允许本地包安装、自定义索引与非官方 tier；生产入口不得设置
 }
 
 // StoreOps 是 Manager 依赖的存储子集（*store.Store 满足；测试可用内存实现）。
@@ -70,41 +71,30 @@ type StoreOps interface {
 
 // Manager 插件管理器：索引缓存、安装/升级/卸载、锁文件与运行时解析。
 type Manager struct {
-	dataDir        string
-	store          StoreOps
-	toolkitVersion string
-	registry       string
-	goos, goarch   string
-	http           *http.Client
-	officialKeys   map[string]ed25519.PublicKey
-	now            func() time.Time
-	dockerBin      string // 容器运行时使用的 docker CLI（测试可覆盖）
+	dataDir         string
+	store           StoreOps
+	toolkitVersion  string
+	registry        string
+	goos, goarch    string
+	http            *http.Client
+	officialKeys    map[string]ed25519.PublicKey
+	now             func() time.Time
+	allowTestSource bool // 仅测试：允许本地包 / 自定义索引 / 非官方 tier
 }
 
-// SetDockerBin 覆盖容器运行时使用的 docker 可执行文件（测试用；空值恢复默认 docker）。
-func (m *Manager) SetDockerBin(bin string) {
-	m.dockerBin = strings.TrimSpace(bin)
-}
-
-func (m *Manager) docker() string {
-	if strings.TrimSpace(m.dockerBin) != "" {
-		return m.dockerBin
-	}
-	return "docker"
-}
-
-// NewManager 创建 Manager；Registry 为空时依次取 DTK_PLUGIN_REGISTRY 环境变量与 DefaultIndexURL。
+// NewManager 创建 Manager：插件仅从官方索引下载，Registry 固定为 DefaultIndexURL
+// （仅测试可设置 Options.AllowTestSource 以使用本地索引/本地包/非官方插件）。
 // 注意 Options.Store 通过 SetStore 注入（保持 Options 可比较/简单）。
 func NewManager(o Options) *Manager {
 	m := &Manager{
-		dataDir:        o.DataDir,
-		toolkitVersion: strings.TrimSpace(o.ToolkitVersion),
-		registry:       strings.TrimSpace(o.Registry),
-		goos:           strings.ToLower(strings.TrimSpace(o.OS)),
-		goarch:         strings.ToLower(strings.TrimSpace(o.Arch)),
-		http:           o.HTTPClient,
-		officialKeys:   o.OfficialKeys,
-		now:            o.Now,
+		dataDir:         o.DataDir,
+		toolkitVersion:  strings.TrimSpace(o.ToolkitVersion),
+		goos:            strings.ToLower(strings.TrimSpace(o.OS)),
+		goarch:          strings.ToLower(strings.TrimSpace(o.Arch)),
+		http:            o.HTTPClient,
+		officialKeys:    o.OfficialKeys,
+		now:             o.Now,
+		allowTestSource: o.AllowTestSource,
 	}
 	if m.dataDir == "" {
 		m.dataDir = "."
@@ -115,10 +105,9 @@ func NewManager(o Options) *Manager {
 	if m.goarch == "" {
 		m.goarch = runtime.GOARCH
 	}
-	if m.registry == "" {
-		m.registry = strings.TrimSpace(os.Getenv("DTK_PLUGIN_REGISTRY"))
-	}
-	if m.registry == "" {
+	if m.allowTestSource && strings.TrimSpace(o.Registry) != "" {
+		m.registry = strings.TrimSpace(o.Registry)
+	} else {
 		m.registry = DefaultIndexURL
 	}
 	if m.toolkitVersion == "" {
@@ -418,8 +407,12 @@ func (m *Manager) newTempDir() (string, error) {
 }
 
 // PlanInstall 解析并校验安装目标（不下载远程归档、不写任何持久状态）。
+// 生产模式：仅支持官方索引中 tier=official 且官方签名校验通过的插件，禁止本地包安装。
 func (m *Manager) PlanInstall(req InstallRequest) (*InstallPlan, error) {
 	if strings.TrimSpace(req.LocalPath) != "" {
+		if !m.allowTestSource {
+			return nil, fmt.Errorf("插件仅支持从官方插件市场下载安装，不支持本地包")
+		}
 		return m.planLocalInstall(req)
 	}
 	if !IsValidName(req.Name) {
@@ -432,6 +425,9 @@ func (m *Manager) PlanInstall(req InstallRequest) (*InstallPlan, error) {
 	ip := idx.Find(req.Name)
 	if ip == nil {
 		return nil, fmt.Errorf("插件市场中没有名为 %q 的插件", req.Name)
+	}
+	if !m.allowTestSource && ip.Tier != TierOfficial {
+		return nil, fmt.Errorf("仅支持安装官方签名插件：%s 的来源等级为 %s，已拒绝安装", req.Name, TierText(ip.Tier))
 	}
 	var v *IndexVersion
 	if req.Version != "" {
@@ -1064,8 +1060,8 @@ func (m *Manager) ResolveForRun(name, version string) (*Resolved, error) {
 	if mf.Name != name || mf.Version != entry.Version {
 		return nil, fmt.Errorf("插件 %s@%s 清单与锁文件不一致，请重新安装", name, entry.Version)
 	}
-	if rt := mf.RuntimeValue(); rt != RuntimeStdio && rt != RuntimeContainer {
-		return nil, fmt.Errorf("插件 %s@%s 的运行时 %s 不受支持", name, entry.Version, rt)
+	if rt := mf.RuntimeValue(); rt != RuntimeStdio {
+		return nil, fmt.Errorf("插件 %s@%s 的运行时 %s 不受支持（仅支持 stdio-jsonrpc）", name, entry.Version, rt)
 	}
 	if !ToolkitVersionSatisfies(mf.MinToolkitVersion, m.toolkitVersion) {
 		return nil, fmt.Errorf("插件 %s@%s 需要主程序 ≥ %s，当前版本 %s", name, entry.Version, mf.MinToolkitVersion, m.toolkitVersion)
@@ -1074,28 +1070,21 @@ func (m *Manager) ResolveForRun(name, version string) (*Resolved, error) {
 	if entryRel == "" {
 		return nil, fmt.Errorf("插件 %s@%s 不支持当前平台 %s", name, entry.Version, m.Platform())
 	}
-	if mf.RuntimeValue() == RuntimeContainer {
-		df := filepath.Join(dir, "Dockerfile")
-		if info, err := os.Stat(df); err != nil || info.IsDir() {
-			return nil, fmt.Errorf("插件 %s@%s 缺少 Dockerfile（容器运行时必需）", name, entry.Version)
-		}
-	} else {
-		full, err := SafeJoin(dir, entryRel)
+	full, err := SafeJoin(dir, entryRel)
+	if err != nil {
+		return nil, fmt.Errorf("插件入口路径非法：%v", err)
+	}
+	info, err := os.Stat(full)
+	if err != nil || info.IsDir() {
+		return nil, fmt.Errorf("插件 %s@%s 入口文件缺失：%s", name, entry.Version, entryRel)
+	}
+	if entry.EntrypointSHA256 != "" {
+		sum, err := Sha256File(full)
 		if err != nil {
-			return nil, fmt.Errorf("插件入口路径非法：%v", err)
+			return nil, fmt.Errorf("校验插件入口文件失败：%v", err)
 		}
-		info, err := os.Stat(full)
-		if err != nil || info.IsDir() {
-			return nil, fmt.Errorf("插件 %s@%s 入口文件缺失：%s", name, entry.Version, entryRel)
-		}
-		if entry.EntrypointSHA256 != "" {
-			sum, err := Sha256File(full)
-			if err != nil {
-				return nil, fmt.Errorf("校验插件入口文件失败：%v", err)
-			}
-			if !strings.EqualFold(sum, entry.EntrypointSHA256) {
-				return nil, fmt.Errorf("插件 %s@%s 入口文件校验失败（文件被修改），请重新安装", name, entry.Version)
-			}
+		if !strings.EqualFold(sum, entry.EntrypointSHA256) {
+			return nil, fmt.Errorf("插件 %s@%s 入口文件校验失败（文件被修改），请重新安装", name, entry.Version)
 		}
 	}
 	res := &Resolved{Name: name, Version: entry.Version, Kind: mf.Kind, Dir: dir, Entrypoint: entryRel, Manifest: mf}

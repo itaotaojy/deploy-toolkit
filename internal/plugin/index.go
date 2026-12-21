@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// 默认索引地址（可通过 Options.Registry / 环境变量 DTK_PLUGIN_REGISTRY / 设置项 plugin_registry 覆盖）。
+// 官方插件索引地址：插件仅从官方索引下载（Options.Registry 仅测试可覆盖）。
 const DefaultIndexURL = "https://raw.githubusercontent.com/deploy-toolkit/plugins-index/main/index.json"
 
 // tier 取值。

@@ -37,7 +37,7 @@ func (a *App) closePluginModal() {
 }
 
 // pluginRequestPlan 请求后台生成安装计划（成功后由 PluginPlanResult 打开确认弹窗）。
-func (a *App) pluginRequestPlan(name, version, localPath string, force bool) {
+func (a *App) pluginRequestPlan(name, version string, force bool) {
 	if a.writeBlocked() {
 		return
 	}
@@ -45,7 +45,7 @@ func (a *App) pluginRequestPlan(name, version, localPath string, force bool) {
 	a.pluginBusy = "plan:" + name
 	a.pluginInstallErr = ""
 	a.mu.Unlock()
-	a.send(&events.PluginPlanCmd{Name: name, Version: version, LocalPath: localPath, Force: force})
+	a.send(&events.PluginPlanCmd{Name: name, Version: version, Force: force})
 }
 
 // pluginDetailInfo 汇总详情弹窗需要的数据。
@@ -210,9 +210,6 @@ func (a *App) pluginDetailModal(c *ui.Context, p appPalette) {
 						ui.Text(c.Key("plg-detail-name"), info.Name).FontSize(17).Bold().TextColor(p.Text).SingleLine()
 						chip(c, "plg-detail-tier", plugin.TierText(info.Tier), tfg, tbg, false)
 						chip(c, "plg-detail-kind", plugin.KindText(info.Kind), p.TextSecondary, p.NeutralSoft, false)
-						if info.Manifest != nil && info.Manifest.RuntimeValue() == plugin.RuntimeContainer {
-							chip(c, "plg-detail-runtime", "容器运行时", p.AccentTextSoft, p.AccentSoft, false)
-						}
 					})
 					ui.Text(c.Key("plg-detail-meta"), "作者 "+info.Author).FontSize(12).TextColor(p.TextMuted).SingleLine()
 					if info.Description != "" {
@@ -235,12 +232,6 @@ func (a *App) pluginDetailModal(c *ui.Context, p appPalette) {
 					chip(c, "plg-detail-perm-"+perm, perm+" "+plugin.PermissionText(perm), p.WarningText, p.WarningSoft, true)
 				}
 			})
-			if info.Manifest != nil && info.Manifest.RuntimeValue() == plugin.RuntimeContainer {
-				img := plugin.PluginImageName(info.Name, info.Version)
-				ui.Text(c.Key("plg-detail-runtime-note"),
-					"容器运行时：首次执行时用本机 Docker 构建镜像 "+img+"；未声明 network 权限时以 --network none 运行，声明 fs-read / fs-write 时以只读 / 读写方式挂载插件目录。").
-					FontSize(12).TextColor(p.TextMuted).LineHeight(1.5)
-			}
 
 			// 输入参数
 			ui.Text(c.Key("plg-detail-inputs-t"), "输入参数（inputs）").FontSize(12.5).FontWeight(600).TextColor(p.TextSecondary)
@@ -398,7 +389,7 @@ func (a *App) pluginDetailModal(c *ui.Context, p appPalette) {
 					disabled := busy || info.Revoked || info.Version == ""
 					if appBtn(c, p, "plg-detail-install", label, btnOpts{kind: btnPrimary, icon: iconDownload, disabled: disabled, tip: map[bool]string{true: "该版本已撤销，无法安装", false: ""}[info.Revoked]}).Clicked() {
 						force := info.Revoked // 已撤销版本在详情中允许走 --force 计划（确认弹窗会提示）
-						a.pluginRequestPlan(info.Name, info.Version, "", force)
+						a.pluginRequestPlan(info.Name, info.Version, force)
 					}
 				}
 			})
@@ -432,9 +423,6 @@ func (a *App) pluginConfirmModal(c *ui.Context, p appPalette) {
 				col.Children(func() {
 					ui.Text(c.Key("plg-confirm-title"), title).FontSize(16.5).Bold().TextColor(p.Text).SingleLine()
 					sub := "来源：" + plan.Source
-					if plan.IsLocal {
-						sub = "来源：本地包（" + plan.LocalPath + "）"
-					}
 					ui.Text(c.Key("plg-confirm-sub"), sub).FontSize(12).TextColor(p.TextMuted).SingleLine().Tooltip(sub)
 				})
 			})
@@ -449,15 +437,8 @@ func (a *App) pluginConfirmModal(c *ui.Context, p appPalette) {
 				}
 			})
 			box := p.inset(ui.Column(c.Key("plg-confirm-note"))).FillWidth().Padding(10, 12).Gap(6)
-			containerRuntime := plan.Manifest != nil && plan.Manifest.RuntimeValue() == plugin.RuntimeContainer
 			box.Children(func() {
-				if containerRuntime {
-					ui.Text(c.Key("plg-confirm-sandbox"), "插件容器由本机 Docker 运行；未声明 network 权限时使用 --network none 隔离网络，请确认来源可信。").FontSize(12).TextColor(p.TextMuted)
-					ui.Text(c.Key("plg-confirm-runtime"), "运行时：容器（Docker）。首次执行时在本机构建镜像，需已安装并启动 Docker；未声明 network 权限时容器无网络。").FontSize(12).TextColor(p.TextMuted)
-				} else {
-					ui.Text(c.Key("plg-confirm-sandbox"), "插件代码将在你的用户权限下运行（非沙箱），请确认来源可信。").FontSize(12).TextColor(p.TextMuted)
-					ui.Text(c.Key("plg-confirm-runtime"), "运行时：stdio 子进程（直接在本机执行入口程序）。").FontSize(12).TextColor(p.TextMuted)
-				}
+				ui.Text(c.Key("plg-confirm-sandbox"), "插件代码将在你的用户权限下运行（非沙箱），请确认来源可信（仅官方签名插件可安装）。").FontSize(12).TextColor(p.TextMuted)
 				short := plan.SHA256
 				if len(short) > 12 {
 					short = short[:12]
@@ -496,7 +477,7 @@ func (a *App) pluginConfirmModal(c *ui.Context, p appPalette) {
 					a.pluginBusy = "install:" + plan.Name
 					a.mu.Unlock()
 					a.send(&events.PluginInstallCmd{
-						Name: plan.Name, Version: plan.Version, LocalPath: plan.LocalPath,
+						Name: plan.Name, Version: plan.Version,
 						Force: plan.Force || a.pluginModalForce,
 					})
 				}

@@ -458,7 +458,6 @@ func TestScreens(t *testing.T) {
 		app.pluginIndexStale = false
 		app.pluginIndexLoading = false
 		app.pluginQuery = ""
-		app.pluginTier = ""
 		app.pluginModal = ""
 		app.pluginModalTitle = ""
 		app.pluginInstallErr = ""
@@ -888,46 +887,11 @@ func TestScreens(t *testing.T) {
 		app.notifyLogs = nil
 		app.notifyLogsLoaded = false
 
-		// ---------- Iter 9：容器运行时与 notifier 插件渠道（T-P-08） ----------
-		containerManifest := &plugin.Manifest{
-			APIVersion: plugin.APIVersion, Kind: "step", Name: "image-scan", Version: "1.0.0",
-			Description: "在隔离容器中扫描镜像漏洞（Trivy）", Author: "Deploy Toolkit", Runtime: plugin.RuntimeContainer,
-			Entrypoint: map[string]string{"linux-amd64": "bin/scan"},
-			Inputs: &plugin.InputSchema{Type: "object", Required: []string{"image"}, Properties: map[string]*plugin.Property{
-				"image":  {Type: "string", Description: "待扫描镜像"},
-				"format": {Type: "string", Description: "报告格式", Default: "table", Enum: []any{"table", "json"}},
-			}},
-			Outputs: []string{"report"}, Permissions: []string{"network", "fs-read"}, ProtocolVersion: plugin.ProtocolVersion,
-		}
-		containerInstalled := plugin.InstalledPlugin{
-			Record:   model.PluginRecord{Name: "image-scan", Version: "1.0.0", Kind: "step", Description: "在隔离容器中扫描镜像漏洞（Trivy）", Source: "verified", SHA256: shaC, Tier: plugin.TierVerified, Enabled: true, InstalledAt: "2026-12-20 11:02:00"},
-			Manifest: containerManifest, Active: true, Enabled: true, Versions: []string{"1.0.0"}, Dir: `C:\ProgramData\DeployToolkit\plugins\image-scan\1.0.0`,
-		}
+		// ---------- Iter 9：notifier 插件通知渠道（T-P-08） ----------
 		notifierSlack := plugin.InstalledPlugin{
 			Record:   model.PluginRecord{Name: "slack", Version: "1.0.0", Kind: "notifier", Description: "通过 Slack Incoming Webhook 发送告警消息", Source: "community", SHA256: shaC, Tier: plugin.TierCommunity, Enabled: true, InstalledAt: "2026-12-20 11:30:00"},
 			Manifest: mkSimpleManifest("slack", "1.0.0", "notifier", "通过 Slack Incoming Webhook 发送告警消息", []string{"network"}), Active: true, Enabled: true, Versions: []string{"1.0.0"}, Dir: `C:\ProgramData\DeployToolkit\plugins\slack\1.0.0`,
 		}
-		shotView("plugins-detail-container-"+mode.suffix, mode.dark, 1360, 980, func(c *ui.Context) {
-			setPlugins(true, append(append([]plugin.InstalledPlugin(nil), seedInstalled...), containerInstalled))
-			app.pluginDetailName = "image-scan"
-			app.pluginDetailVersion = "1.0.0"
-			app.pluginModal = "detail"
-			_, p := app.theme(c)
-			app.pluginModals(c, p)
-		})
-		shotView("plugins-install-confirm-container-"+mode.suffix, mode.dark, 1360, 900, func(c *ui.Context) {
-			setPlugins(true, append([]plugin.InstalledPlugin(nil), seedInstalled...))
-			app.pluginPlan = &plugin.InstallPlan{
-				Name: "image-scan", Version: "1.0.0", Kind: "step",
-				Description: "在隔离容器中扫描镜像漏洞（Trivy）", Author: "Deploy Toolkit",
-				Tier: plugin.TierVerified, Source: "verified", SHA256: shaC, SigStatus: "已验证（官方）",
-				Permissions: []string{"network", "fs-read"}, Manifest: containerManifest, Readme: "",
-			}
-			app.pluginModal = "confirm"
-			app.pluginModalForce = false
-			_, p := app.theme(c)
-			app.pluginModals(c, p)
-		})
 		pluginChannels := []model.NotifyChannel{
 			{ID: "nch-slack", Name: "Slack 告警", Kind: "plugin:slack", URLMask: `{"webhook_url":"https://hooks.slack.com/services/…","channel":"#ops"}`, MsgFormat: "markdown", HasSecret: true, Enabled: true},
 			{ID: "nch-tg", Name: "Telegram 值班群", Kind: "plugin:telegram", URLMask: `https://api.telegram.org/bot****/sendMessage`, MsgFormat: "text", Enabled: true},
