@@ -114,3 +114,14 @@
 - [x] **T-C-02** 通知闭环：`internal/notify/action.go` / `receipt.go` 定义渠道按钮、动作请求与发送回执；钉钉 `actionCard`（≤5 按钮）/飞书 `interactive` 按钮（≤6）在运行事件通知中附带按钮；`internal/backend/notify_actions.go` 生成 24h 一次性 action token 链接（取消运行/重新部署/查看日志）；入站回调 `/callbacks/im/{channel_id}` 支持 GET 返回中文 HTML 结果页、POST 返回 JSON；`notify_logs` 新增 `http_status` / `response_summary` / `duration_ms`（含旧库 ALTER、重试清零、响应摘要脱敏截断），通知记录 UI 展示 `HTTP n · nms` chip 与响应摘要行；入站设置新增 `inbound_public_url` 与 UI 对外地址输入行/校验。`actions_receipt_test` / `get_action_test` / `notify_actions_test` / `inbound_ui_test` 覆盖。
 - [x] **T-C-03** CLI 补齐：`dtk notify channels|rules|logs|test`（`internal/cli/notify.go`，渠道增删改查/启停/测试、规则设置、记录查询、全部或指定渠道测试发送）；`dtk build detect|toolchains`（`internal/cli/build.go`，项目识别输出 JSON 候选，工具链按已保存路径探测输出版本/错误）；`notify_build_test` 覆盖。
 - [x] **T-C-04** 文档与截图：`docs/ui-design.md` 更新入站对外地址、通知回执/按钮、Iter 11 截图用例与 6.8 节；Iter 11 截图（`build/ui-preview/iters/iter11-closure/`）浅/深走查通过；相关包测试与 `go vet` 通过后提交 `dev`。
+
+### Iter 12：远程打包机器人（飞书 / 企业微信 / 钉钉）
+
+- [ ] **T-R-01**（UI 先行）`docs/remote-build-bot-design.md` 与 `docs/ui-design.md` 第 10 节定稿（设置页机器人卡片、三家动态表单、指令记录、状态与截图用例）。
+- [ ] **T-R-02** 数据层：`im_bots` / `im_bot_configs` / `im_command_logs` / `im_event_dedup` 表 + model + store CRUD/加密/清理 + 单测。
+- [ ] **T-R-03** `internal/remotebot` 核心：Manager、指令解析、权限/限流/去重、Runner 触发、完成后回复、指令记录。
+- [ ] **T-R-04** 飞书适配器：企业自建应用长连接收 `im.message.receive_v1`、回复/卡片发送、测试连接与单测。
+- [ ] **T-R-05** 钉钉适配器：企业内部机器人 Stream 模式收发、sessionWebhook 回复、测试连接与单测。
+- [ ] **T-R-06** 企业微信适配器：自建应用回调验签/加解密、GET 验证与 POST 消息、`message/send`、对外地址提示与单测；入站服务路由扩展。
+- [ ] **T-R-07** UI 接线：`remote_bots_ui.go` / `remote_logs_ui.go`、状态与重载事件、服务模式只读与状态联动。
+- [ ] **T-R-08** 联调、Iter 12 截图走查、文档更新、测试与 dev 提交；P1：`dtk bot` CLI、指令取消/日志/重新打包。
