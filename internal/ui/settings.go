@@ -52,7 +52,8 @@ func (a *App) settingsPage(c *ui.Context) {
 		})
 
 		ui.Scroll(c.Key("settings-scroll")).Grow(1).FillWidth().Children(func() {
-			wrap := ui.Column(c.Key("settings-content-wrap")).Gap(16).FillWidth().Padding(16, 0)
+			// 右侧预留 18px 滚动条槽位，避免底部「保存设置」按钮和卡片右边缘与滚动条重叠。
+			wrap := ui.Column(c.Key("settings-content-wrap")).Gap(16).FillWidth().Padding(16, 18, 16, 0)
 			wrap.Children(func() {
 				switch a.settingsTab {
 				case 1:
