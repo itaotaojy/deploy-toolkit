@@ -33,6 +33,8 @@ type Host struct {
 type DeployConfig struct {
 	ID           string   `json:"id"`
 	Name         string   `json:"name"`
+	Color        string   `json:"color"` // 配置配色（#RRGGBB，空表示默认）
+	Group        string   `json:"group"` // 配置分组（空表示未分组）
 	ProjectDir   string   `json:"project_dir"`
 	BuildGoal    string   `json:"build_goal"`
 	PomPath      string   `json:"pom_path"`

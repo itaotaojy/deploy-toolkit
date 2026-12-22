@@ -41,11 +41,11 @@ func (s *Store) CloneConfig(sourceID, targetID, newName string) (*model.DeployCo
 
 	ts := now()
 	res, err := tx.Exec(`INSERT INTO deploy_configs (
-		id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
+		id,name,color,group_name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
 		build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
 		git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,created_at,updated_at)
-		SELECT ?,?,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
+		SELECT ?,?,color,group_name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
 		build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
 		git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,?,?
@@ -175,7 +175,7 @@ func (s *Store) CloneConfig(sourceID, targetID, newName string) (*model.DeployCo
 	}
 
 	cloned, err := scanConfig(tx.QueryRow(
-		`SELECT id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
+		`SELECT id,name,color,group_name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		 remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
 		 build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
 		 git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,created_at,updated_at

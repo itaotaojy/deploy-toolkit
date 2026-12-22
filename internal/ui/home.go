@@ -110,19 +110,31 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 			return
 		}
 
+		groups := groupHomeItems(filtered)
+		grouped := homeHasNamedGroups(groups)
+
 		// ---------- 卡片模式（默认） ----------
 		if a.scene == viewModeCard {
-			// GridView：虚拟化网格，按可用宽度自动排列列数；minWidth=360 保证每张卡片里的按钮一行放得下。
-			ui.GridView(c.Key("cfg-grid"), &a.cardGrid, len(filtered), 360, 172, func(i int) {
-				it := filtered[i]
-				a.configGridCard(c, p, it)
-			}).Grow(1).FillWidth().Gap(14)
+			if !grouped {
+				// GridView：虚拟化网格，按可用宽度自动排列列数；minWidth=360 保证每张卡片里的按钮一行放得下。
+				ui.GridView(c.Key("cfg-grid"), &a.cardGrid, len(filtered), 360, 172, func(i int) {
+					it := filtered[i]
+					a.configGridCard(c, p, it)
+				}).Grow(1).FillWidth().Gap(14)
+				return
+			}
+			winW, _ := c.Size()
+			a.groupedConfigCards(c, p, groups, winW-48)
 			return
 		}
 
 		// ---------- 列表模式 ----------
 		a.cfgList.FollowEnd = false
 		a.homeListToolbar(c, p, filtered)
+		if grouped {
+			a.groupedConfigList(c, p, groups)
+			return
+		}
 		a.configListHeader(c, p)
 		ui.List(c.Key("cfg-list"), &a.cfgList, len(filtered), func(i int) {
 			it := filtered[i]
@@ -131,6 +143,63 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 				a.configListRow(c, p, it)
 			})
 		}).Grow(1).FillWidth()
+	})
+}
+
+// groupedConfigCards 按分组分区渲染配置卡片：每组一个标题 + 卡片网格。
+// 这里用普通 Wrap 布局而非嵌套 GridView，保证整页只有外层一个滚动容器：
+// 滑动时不会出现「内层网格和外层页面一起滚动」的双层滚动错位感。
+func (a *App) groupedConfigCards(c *ui.Context, p appPalette, groups []homeGroup, availW float32) {
+	const minCardW, gap = float32(360), float32(14)
+	// 预留滚动条占用的少量宽度，避免最后一列卡片被挤到下一行
+	availW -= 10
+	if availW < minCardW {
+		availW = minCardW
+	}
+	cols := int((availW + gap) / (minCardW + gap))
+	if cols < 1 {
+		cols = 1
+	}
+	cardW := (availW - float32(cols-1)*gap) / float32(cols)
+	if cardW < 260 {
+		cardW = 260
+	}
+	ui.Scroll(c.Key("cfg-groups-scroll")).Grow(1).FillWidth().Children(func() {
+		ui.Column(c.Key("cfg-groups")).FillWidth().Gap(12).Padding(0, 0, 10, 0).Children(func() {
+			for gi, g := range groups {
+				gi, g := gi, g
+				ui.Row(c.Key("cfg-group-head-" + itoa(gi))).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c.Key("cfg-group-name-"+itoa(gi)), g.name).FontSize(13.5).FontWeight(600).TextColor(p.TextSecondary).SingleLine()
+					ui.Text(c.Key("cfg-group-count-"+itoa(gi)), fmt.Sprintf("%d", len(g.items))).FontSize(11.5).TextColor(p.TextMuted)
+				})
+				items := g.items
+				ui.Row(c.Key("cfg-grid-" + g.key)).FillWidth().Wrap().Gap(gap).AlignItems(ui.Start).Children(func() {
+					for _, it := range items {
+						a.configGridCardSized(c, p, it, cardW)
+					}
+				})
+			}
+		})
+	})
+}
+
+// groupedConfigList 按分组分区渲染配置列表：每组标题下直接展示行（组内配置通常较少，不启用虚拟滚动）。
+func (a *App) groupedConfigList(c *ui.Context, p appPalette, groups []homeGroup) {
+	a.configListHeader(c, p)
+	ui.Scroll(c.Key("cfg-groups-list-scroll")).Grow(1).FillWidth().Children(func() {
+		ui.Column(c.Key("cfg-groups-list")).FillWidth().Gap(6).Padding(0, 0, 10, 0).Children(func() {
+			for gi, g := range groups {
+				gi, g := gi, g
+				ui.Row(c.Key("cfg-group-head-"+itoa(gi))).FillWidth().AlignItems(ui.Center).Gap(8).Padding(4, 4).Children(func() {
+					ui.Text(c.Key("cfg-group-name-"+itoa(gi)), g.name).FontSize(13).FontWeight(600).TextColor(p.TextSecondary).SingleLine()
+					ui.Text(c.Key("cfg-group-count-"+itoa(gi)), fmt.Sprintf("%d", len(g.items))).FontSize(11.5).TextColor(p.TextMuted)
+				})
+				for _, it := range g.items {
+					item := it
+					a.configListRow(c, p, item)
+				}
+			}
+		})
 	})
 }
 
@@ -249,18 +318,34 @@ func (a *App) detailLink(c *ui.Context, p appPalette, key, label string, fontSiz
 // configGridCard 卡片模式下的一张部署配置卡片。
 // 层次：字母头像 + 名称/构建摘要 + 状态胶囊 → 项目目录（内嵌路径条）→ 操作区（主操作 / 次操作 / 详情）。
 func (a *App) configGridCard(c *ui.Context, p appPalette, it homeItem) {
+	a.configGridCardSized(c, p, it, 0)
+}
+
+// configGridCardSized 渲染单张配置卡片；width > 0 时使用固定宽度（分组 Wrap 布局），
+// width == 0 时自适应铺满（未分组时的虚拟化 GridView）。
+func (a *App) configGridCardSized(c *ui.Context, p appPalette, it homeItem, width float32) {
 	cfg, status := it.cfg, it.status
 	running := status == "running"
 	fg, bg := statusColors(p, status)
 
-	card := p.cardInteractive(ui.Column(c.Key("gcard-" + cfg.ID))).Grow(1).FillWidth().Padding(16).Gap(0)
+	card := p.cardInteractive(ui.Column(c.Key("gcard-" + cfg.ID))).Padding(16).Gap(0)
+	if width > 0 {
+		card.Width(width)
+	} else {
+		card.Grow(1).FillWidth()
+	}
 	card.Children(func() {
 		// 顶部：头像 + 名称/摘要 + 状态胶囊
 		ui.Row(c.Key("gcard-top-" + cfg.ID)).AlignItems(ui.Center).Gap(12).Children(func() {
-			tile(c, p, "gcard-tile-"+cfg.ID, firstLetter(cfg.Name), nil, fg, bg)
+			tileFg, tileBg := configTileColors(cfg, fg, bg)
+			tile(c, p, "gcard-tile-"+cfg.ID, firstLetter(cfg.Name), nil, tileFg, tileBg)
 			ui.Column(c.Key("gcard-titlecol-" + cfg.ID)).Grow(1).Gap(3).Children(func() {
 				a.detailLink(c, p, "gcard-name-"+cfg.ID, cfg.Name, 15, cfg)
-				ui.Text(c.Key("gcard-sub-"+cfg.ID), buildSummary(cfg)).FontSize(12).TextColor(p.TextMuted).SingleLine()
+				sub := buildSummary(cfg)
+				if g := strings.TrimSpace(cfg.Group); g != "" {
+					sub = g + " · " + sub
+				}
+				ui.Text(c.Key("gcard-sub-"+cfg.ID), sub).FontSize(12).TextColor(p.TextMuted).SingleLine()
 			})
 			// 状态：圆点 + 文字（统一状态表达）
 			statusIndicator(c, p, "gcard-badge-"+cfg.ID, status, "")
@@ -337,12 +422,18 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 			}
 		}
 
-		tile(c, p, "cfg-tile-"+cfg.ID, firstLetter(cfg.Name), nil, fg, bg)
+		tileFg, tileBg := configTileColors(cfg, fg, bg)
+		tile(c, p, "cfg-tile-"+cfg.ID, firstLetter(cfg.Name), nil, tileFg, tileBg)
 
 		// 左侧信息区：名称 + 项目目录/构建摘要，主信息占满中间空间。
 		ui.Column(c.Key("cfg-info-" + cfg.ID)).Grow(1).Gap(4).Children(func() {
 			a.detailLink(c, p, "cfg-name-"+cfg.ID, cfg.Name, 14.5, cfg)
 			ui.Row(c.Key("cfg-meta-" + cfg.ID)).Gap(6).AlignItems(ui.Center).Children(func() {
+				if g := strings.TrimSpace(cfg.Group); g != "" {
+					ui.Row(c.Key("cfg-group-chip-"+cfg.ID)).Padding(2, 7).Radius(999).Background(p.Control).Border(1, p.Border).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Text(c.Key("cfg-group-txt-"+cfg.ID), g).FontSize(11).TextColor(p.TextSecondary).SingleLine()
+					})
+				}
 				ui.Icon(c, iconFolder).FontSize(12).TextColor(p.TextMuted)
 				ui.Text(c.Key("cfg-dir-"+cfg.ID), cfg.ProjectDir).FontSize(12).Font("monospace").TextColor(p.TextMuted).SingleLine().Tooltip(cfg.ProjectDir)
 				ui.Text(c.Key("cfg-dot-"+cfg.ID), "·").FontSize(12).TextColor(p.TextMuted)

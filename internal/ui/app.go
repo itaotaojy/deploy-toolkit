@@ -120,14 +120,15 @@ type App struct {
 
 	// ---------- 滚动状态（由 MyGo 维护，需跨帧保存） ----------
 	cfgList  ui.ListState // 部署配置列表模式
-	cardGrid ui.GridState // 部署配置卡片模式
+	cardGrid ui.GridState // 部署配置卡片模式（未分组时）
 	hostList ui.ListState // 主机列表（旧列表模式保留）
 	hostGrid ui.GridState // 主机卡片网格
 	runList  ui.ListState // 详情页“历史”页签的运行记录列表
 	logList  ui.ListState // 详情页“日志”页签的日志列表
 
 	// ---------- 设置页表单 ----------
-	themePref          string // 外观主题：system=跟随系统 light=浅色 dark=深色
+	cfgGroups          configGroupsState // 设置 → 通用「部署配置分组」统一管理状态（仅主线程读写）
+	themePref          string            // 外观主题：system=跟随系统 light=浅色 dark=深色
 	setInsecure        bool
 	setExecTimeout     float64
 	setMavenPath       string
@@ -1128,8 +1129,10 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 				idx = 2
 			}
 			tabs := ui.TabsBase(c.Key("nav-tabs"), &idx, len(labels))
+			homeClicked := false
 			tabs.List.Gap(4).AlignItems(ui.Center).Label("主导航").Children(func() {
 				for i, label := range labels {
+					i, label := i, label
 					tab := tabs.Tab(i).Padding(6, 14).Radius(8).FocusRing(false)
 					on := idx == i
 					if on {
@@ -1143,6 +1146,10 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 					tab.Children(func() {
 						ui.Text(c, label).FontSize(13.5).SingleLine()
 					})
+					// 已在「部署」页（含配置详情页）时再次点击「部署」：一键回到部署配置首页
+					if i == 0 && tab.Clicked() {
+						homeClicked = true
+					}
 				}
 			})
 			switch idx {
@@ -1153,9 +1160,9 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 			case 2:
 				a.navTab = 3
 			}
-			// 从其它页签切回「部署」时，总是回到列表并刷新快照
-			if a.navTab == 0 && prevTab != 0 {
-				a.detailOpen = false
+			// 点击顶栏「部署」或从其它页签切回「部署」时，总是回到配置列表并刷新快照
+			if a.navTab == 0 && (prevTab != 0 || homeClicked) {
+				a.closeDetail()
 				a.reloadSnapshots()
 			}
 		})

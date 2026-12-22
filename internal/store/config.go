@@ -14,7 +14,7 @@ import (
 
 // ListConfigs 全部部署配置（按名称排序）。
 func (s *Store) ListConfigs() ([]model.DeployConfig, error) {
-	rows, err := s.db.Query(`SELECT id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
+	rows, err := s.db.Query(`SELECT id,name,color,group_name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
 		build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
 		git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,created_at,updated_at
@@ -40,7 +40,7 @@ func scanConfig(r rowScanner) (model.DeployConfig, error) {
 	var beforeJSON, afterJSON, artifactPath, hookURL, buildModules, buildType, buildOptions, pluginSteps string
 	var backup, skipTests, buildCache, buildOffline, gitEnabled, gitAllow, gitTimeout int64
 	var buildThreads sql.NullInt64
-	if err := r.Scan(&c.ID, &c.Name, &c.ProjectDir, &c.BuildGoal, &c.PomPath, &c.ArtifactGlob, &artifactPath,
+	if err := r.Scan(&c.ID, &c.Name, &c.Color, &c.Group, &c.ProjectDir, &c.BuildGoal, &c.PomPath, &c.ArtifactGlob, &artifactPath,
 		&c.RemotePath, &backup, &c.MaxParallel, &beforeJSON, &afterJSON, &c.HealthCmd, &c.LogPath,
 		&hookURL, &skipTests, &buildThreads, &buildModules, &buildType, &buildCache, &buildOffline, &buildOptions, &pluginSteps,
 		&gitEnabled, &c.GitRemote, &c.GitBranch, &gitAllow, &gitTimeout, &c.CreatedAt, &c.UpdatedAt); err != nil {
@@ -106,12 +106,12 @@ func (s *Store) UpsertConfig(c *model.DeployConfig) error {
 	defer tx.Rollback()
 
 	_, err = tx.Exec(
-		`INSERT INTO deploy_configs (id,name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
+		`INSERT INTO deploy_configs (id,name,color,group_name,project_dir,build_goal,pom_path,artifact_glob,artifact_path,
 		 remote_path,backup,max_parallel,before,after,health_cmd,log_path,hook_url,skip_tests,
 		 build_threads,build_modules,build_type,build_cache,build_offline,build_options,plugin_steps,
 		 git_enabled,git_remote,git_branch,git_allow_branch_override,git_timeout_sec,created_at,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, project_dir=excluded.project_dir,
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, color=excluded.color, group_name=excluded.group_name, project_dir=excluded.project_dir,
 		   build_goal=excluded.build_goal, pom_path=excluded.pom_path, artifact_glob=excluded.artifact_glob,
 		   artifact_path=excluded.artifact_path, remote_path=excluded.remote_path, backup=excluded.backup,
 		   max_parallel=excluded.max_parallel, before=excluded.before, after=excluded.after,
@@ -122,7 +122,7 @@ func (s *Store) UpsertConfig(c *model.DeployConfig) error {
 		   git_enabled=excluded.git_enabled, git_remote=excluded.git_remote, git_branch=excluded.git_branch,
 		   git_allow_branch_override=excluded.git_allow_branch_override, git_timeout_sec=excluded.git_timeout_sec,
 		   updated_at=excluded.updated_at`,
-		c.ID, c.Name, c.ProjectDir, c.BuildGoal, c.PomPath, c.ArtifactGlob, c.ArtifactPath,
+		c.ID, c.Name, c.Color, c.Group, c.ProjectDir, c.BuildGoal, c.PomPath, c.ArtifactGlob, c.ArtifactPath,
 		c.RemotePath, boolToInt(c.Backup), c.MaxParallel, string(before), string(after),
 		c.HealthCmd, c.LogPath, c.HookURL, boolToInt(c.SkipTests), c.BuildThreads, c.BuildModules,
 		c.BuildType, boolToInt(c.BuildCache), boolToInt(c.BuildOffline), c.BuildOptions, c.PluginSteps,

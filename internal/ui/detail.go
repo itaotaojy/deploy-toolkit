@@ -156,6 +156,8 @@ type detailLogTab struct {
 // configForm “配置详情”页签的可编辑表单（与 model.DeployConfig 互转）。
 type configForm struct {
 	Name         string
+	Color        string // 配置配色（#RRGGBB，空表示默认）
+	Group        string // 配置分组（空表示未分组）
 	ProjectDir   string
 	BuildType    string
 	BuildGoal    string
@@ -1155,6 +1157,8 @@ func configToForm(cfg model.DeployConfig) configForm {
 	}
 	return configForm{
 		Name:         cfg.Name,
+		Color:        normalizeConfigColor(cfg.Color),
+		Group:        cfg.Group,
 		ProjectDir:   cfg.ProjectDir,
 		BuildType:    normalizeBuildType(cfg.BuildType),
 		BuildGoal:    cfg.BuildGoal,
@@ -1188,6 +1192,8 @@ func configToForm(cfg model.DeployConfig) configForm {
 func formToConfig(base model.DeployConfig, f configForm) model.DeployConfig {
 	out := base
 	out.Name = strings.TrimSpace(f.Name)
+	out.Color = normalizeConfigColor(f.Color)
+	out.Group = strings.TrimSpace(f.Group)
 	out.ProjectDir = strings.TrimSpace(f.ProjectDir)
 	out.BuildType = normalizeBuildType(f.BuildType)
 	out.BuildGoal = strings.TrimSpace(f.BuildGoal)
@@ -1386,6 +1392,12 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 					sectionTitle(c, p, "dc-basic-head", "基础", "", iconSliders)
 					a.detailField(c, t, "名称", func() ui.Element {
 						return ui.TextInput(c.Key("dc-name"), &f.Name).FillWidth()
+					})
+					a.detailField(c, t, "分组", func() ui.Element {
+						return a.configGroupPicker(c, p, f)
+					})
+					a.detailField(c, t, "颜色", func() ui.Element {
+						return a.configColorPicker(c, p, &f.Color)
 					})
 					a.detailField(c, t, "项目目录", func() ui.Element {
 						return ui.Row(c.Key("dc-dir-row")).Gap(10).AlignItems(ui.Center).Children(func() {

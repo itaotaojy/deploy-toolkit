@@ -1390,6 +1390,17 @@ func TestScreens(t *testing.T) {
 			app.closeRemoteBotForm()
 			setSvc("not_installed", "unknown", 0, false, "")
 		})
+		shotView("settings-config-groups-"+mode.suffix, mode.dark, 1120, 360, func(c *ui.Context) {
+			app.closeRemoteBotForm()
+			app.cfgGroups.loaded = true
+			app.cfgGroups.names = []string{"生产", "测试", "预发"}
+			app.cfgGroups.input = ""
+			app.cfgGroups.err = ""
+			app.cfgGroups.editing = ""
+			app.cfgGroups.confirmDel = ""
+			_, p := app.theme(c)
+			app.configGroupCard(c, p)
+		})
 		// 宽屏设置页：四组页签均应按双列铺满可用宽度
 		shotSize("settings-wide-general-"+mode.suffix, mode.dark, 1740, 980, func() {
 			app.navTab = 3

@@ -87,6 +87,8 @@ CREATE TABLE IF NOT EXISTS credentials (
 CREATE TABLE IF NOT EXISTS deploy_configs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
     project_dir TEXT NOT NULL DEFAULT '',
     build_goal TEXT NOT NULL DEFAULT 'clean install',
     pom_path TEXT NOT NULL DEFAULT '',
@@ -219,6 +221,8 @@ func (s *Store) migrate() error {
 		"ALTER TABLE deploy_configs ADD COLUMN git_timeout_sec INTEGER NOT NULL DEFAULT 120",
 		"ALTER TABLE deploy_runs ADD COLUMN branch TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE deploy_runs ADD COLUMN commit_sha TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE deploy_configs ADD COLUMN color TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE deploy_configs ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
 	}
 	for _, q := range alter {
 		if _, err := s.db.Exec(q); err != nil {
