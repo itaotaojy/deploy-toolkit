@@ -32,12 +32,9 @@ type updateState struct {
 // settingsTabLabels 设置页 5 个子页签：每页只放一类事。
 var settingsTabLabels = []string{"通用", "扩展", "通知", "集成", "维护"}
 
-// settingsWideMinWidth 宽屏阈值：窗口宽度达到该值时，设置卡片按两列自适应排布，
-// 避免宽屏下内容只占左侧固定宽度、右侧留下大片空白。
-const settingsWideMinWidth float32 = 1400
-
 // settingsPage 设置页：顶部子页签 + 按域渲染卡片（通用 / 扩展 / 通知 / 集成 / 维护）。
-// 版式：标题与页签固定并铺满可用宽度；内容区独立滚动，宽屏自动切换为双列卡片布局。
+// 版式：标题与页签固定并铺满可用宽度；内容区独立滚动，始终为单列布局
+// （与还原窗口时保持一致，最大化不再切换双列）。
 func (a *App) settingsPage(c *ui.Context) {
 	t := c.Theme()
 	p := paletteFor(t.Dark)
@@ -45,8 +42,6 @@ func (a *App) settingsPage(c *ui.Context) {
 	if a.settingsTab < 0 || a.settingsTab >= len(settingsTabLabels) {
 		a.settingsTab = 0
 	}
-	winW, _ := c.Size()
-	wide := winW >= settingsWideMinWidth
 
 	ui.Column(c.Key("settings-page")).Grow(1).FillWidth().Children(func() {
 		// 固定头部：页面标题 + 子页签栏（与内容区同宽）
@@ -65,72 +60,26 @@ func (a *App) settingsPage(c *ui.Context) {
 					a.pluginsContent(c, p)
 				case 2:
 					// ========== 通知 ==========
-					if wide {
-						a.settingsTwoCol(c, "set-cols-notify",
-							func() {
-								a.notifyCard(c, p)
-								a.notifyChannelsCard(c, p)
-							},
-							func() {
-								a.notifyPolicyCard(c, p)
-								a.notifyLogsCard(c, p)
-							})
-					} else {
-						a.notifyCard(c, p)
-						a.notifyChannelsCard(c, p)
-						a.notifyPolicyCard(c, p)
-						a.notifyLogsCard(c, p)
-					}
+					a.notifyCard(c, p)
+					a.notifyChannelsCard(c, p)
+					a.notifyPolicyCard(c, p)
+					a.notifyLogsCard(c, p)
 				case 3:
 					// ========== 集成 ==========
-					if wide {
-						a.settingsTwoCol(c, "set-cols-integrations",
-							func() {
-								a.inboundCard(c, p)
-							},
-							func() {
-								a.remoteBotCard(c, p)
-								a.remoteLogsCard(c, p)
-							})
-					} else {
-						a.inboundCard(c, p)
-						a.remoteBotCard(c, p)
-						a.remoteLogsCard(c, p)
-					}
+					a.inboundCard(c, p)
+					a.remoteBotCard(c, p)
+					a.remoteLogsCard(c, p)
 				case 4:
 					// ========== 维护 ==========
-					if wide {
-						a.settingsTwoCol(c, "set-cols-service",
-							func() {
-								a.serviceCard(c, p)
-								a.closeBehaviorCard(c, p)
-							},
-							func() {
-								a.updateCard(c, p)
-								a.appLogCard(c, p)
-							})
-					} else {
-						a.serviceCard(c, p)
-						a.closeBehaviorCard(c, p)
-						a.updateCard(c, p)
-						a.appLogCard(c, p)
-					}
+					a.serviceCard(c, p)
+					a.closeBehaviorCard(c, p)
+					a.updateCard(c, p)
+					a.appLogCard(c, p)
 				default:
 					// ========== 通用：外观 + 工具链 + 高级设置（折叠） ==========
-					if wide {
-						a.settingsTwoCol(c, "set-cols-general",
-							func() {
-								a.appearanceCard(c, p)
-								a.toolchainCard(c, p)
-							},
-							func() {
-								a.advancedSettingsCard(c, p)
-							})
-					} else {
-						a.appearanceCard(c, p)
-						a.toolchainCard(c, p)
-						a.advancedSettingsCard(c, p)
-					}
+					a.appearanceCard(c, p)
+					a.toolchainCard(c, p)
+					a.advancedSettingsCard(c, p)
 					ui.Row(c.Key("set-save-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Box(c.Key("set-save-sp")).Grow(1)
 						if appBtn(c, p, "set-save", "保存设置", btnOpts{kind: btnPrimary, icon: iconSave}).Clicked() {
@@ -140,14 +89,6 @@ func (a *App) settingsPage(c *ui.Context) {
 				}
 			})
 		})
-	})
-}
-
-// settingsTwoCol 设置页宽屏双列容器：左右两列等宽并排，卡片从各自列顶部向下堆叠。
-func (a *App) settingsTwoCol(c *ui.Context, key string, left, right func()) {
-	ui.Row(c.Key(key)).FillWidth().AlignItems(ui.Start).Gap(16).Children(func() {
-		ui.Column(c.Key(key + "-left")).Grow(1).MinWidth(0).Gap(16).Children(left)
-		ui.Column(c.Key(key + "-right")).Grow(1).MinWidth(0).Gap(16).Children(right)
 	})
 }
 

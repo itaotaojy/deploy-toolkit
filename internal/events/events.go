@@ -195,12 +195,13 @@ type ServiceActionResult struct {
 
 func (ServiceActionResult) eventKind() string { return "ServiceActionResult" }
 
-// ToolchainProbeResult 工具链检测结果（仅展示，不持久化）。
+// ToolchainProbeResult 工具链检测结果（保留最近一次结果用于汇总展示，并按 Kind 持久化）。
 type ToolchainProbeResult struct {
 	Kind    string
 	Tag     string // 对应 ProbeToolchainCmd.Tag（JDK 列表多行检测）；为空按 Kind 归位
 	OK      bool
 	Message string
+	Resolved string // 实际探测到的可执行文件路径（用于自动填充空的工具链路径输入框）
 }
 
 func (ToolchainProbeResult) eventKind() string { return "ToolchainProbeResult" }

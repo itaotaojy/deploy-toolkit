@@ -670,12 +670,12 @@ func (b *Backend) startBuildOnly(config *model.DeployConfig, opts buildOnlyOpts)
 // probeToolchain 设置页「工具链 → 检测」：解析并执行 --version 后回传结果。
 // tag 用于 JDK 列表等同类工具多行检测时把结果归位到具体行（原样透传给 UI）。
 func (b *Backend) probeToolchain(kind, path, tag string) {
-	msg, err := build.ProbeToolchain(kind, path)
+	msg, resolved, err := build.ProbeToolchainResolved(kind, path)
 	if err != nil {
 		b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, Tag: tag, OK: false, Message: err.Error()}
 		return
 	}
-	b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, Tag: tag, OK: true, Message: msg}
+	b.Deps.Evt <- events.ToolchainProbeResult{Kind: kind, Tag: tag, OK: true, Message: msg, Resolved: resolved}
 }
 
 // notifyBuildResult 仅打包结束后按通知规则分发（失败时附日志末尾）。

@@ -3,12 +3,54 @@
 package ui
 
 import (
+	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 
 	"deploy-toolkit-go/internal/events"
 )
+
+// toolProbeSettingKey 工具链最近一次检测结果的持久化设置键（JSON: kind -> 文本）。
+const toolProbeSettingKey = "tool_probe_results"
+
+// applyToolchainAutoFill 检测成功后自动填充对应工具链路径输入框：
+// 仅当输入框为空时写入，已有内容（用户填写或之前的结果）一律不覆盖。
+func (a *App) applyToolchainAutoFill(kind, resolved string) {
+	path := strings.TrimSpace(resolved)
+	if path == "" {
+		return
+	}
+	// JAVA_HOME 填 JDK 根目录（若解析到 <home>/bin/java[.exe] 则回退到 <home>）。
+	if kind == "java" {
+		base := strings.ToLower(filepath.Base(path))
+		if base == "java" || base == "java.exe" {
+			binDir := filepath.Dir(path)
+			if strings.EqualFold(filepath.Base(binDir), "bin") {
+				path = filepath.Dir(binDir)
+			}
+		}
+	}
+	var target *string
+	switch kind {
+	case "maven":
+		target = &a.setMavenPath
+	case "java":
+		target = &a.setJavaHome
+	case "gradle":
+		target = &a.setGradlePath
+	case "go":
+		target = &a.setGoPath
+	case "node":
+		target = &a.setNodePath
+	case "python":
+		target = &a.setPythonPath
+	}
+	if target == nil || strings.TrimSpace(*target) != "" {
+		return
+	}
+	*target = path
+}
 
 // toolchainRow 工具链卡片的一行定义。
 type toolchainRow struct {

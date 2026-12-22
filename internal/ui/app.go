@@ -26,8 +26,10 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,7 +142,7 @@ type App struct {
 	setGoPath          string // 工具链：Go 路径
 	setNodePath        string // 工具链：Node.js 路径
 	setPythonPath      string // 工具链：Python 路径
-	// toolProbe 最近一次「检测」的结果：kind 或 jdk:<id> -> 展示文本（受 a.mu 保护，不持久化）
+	// toolProbe 最近一次「检测」的结果：kind 或 jdk:<id> -> 展示文本（受 a.mu 保护；工具链 kind 结果持久化到设置项）
 	toolProbe map[string]string
 	// 设置页 UI 折叠态（仅主线程读写）：高级设置是否展开、工具链「自定义路径」是否展开
 	setAdvOpen   bool
@@ -619,6 +621,28 @@ func (a *App) apply(evt events.UiEvent) {
 			a.toolProbe[key] = "✗ " + e.Message
 			a.setToastLocked("检测失败："+e.Message, false)
 		}
+		// 持久化工具链（非 JDK 行）的最近检测结果，重启后仍能保留汇总状态。
+		snapshot := make(map[string]string, len(a.toolProbe))
+		for k, v := range a.toolProbe {
+			if strings.HasPrefix(k, "jdk:") || v == "" || v == "检测中…" {
+				continue
+			}
+			snapshot[k] = v
+		}
+		data, jerr := json.Marshal(snapshot)
+		raw := string(data)
+		kind, resolved, okRes := e.Kind, e.Resolved, e.OK && e.Tag == "" && strings.TrimSpace(e.Resolved) != ""
+		a.queue = append(a.queue, func() {
+			// 主线程落库最近检测结果，重启后仍保留；检测成功且解析到路径时，仅在输入框为空时自动填充。
+			if jerr == nil && a.store != nil {
+				if serr := a.store.SetSetting(toolProbeSettingKey, raw); serr != nil {
+					slog.Warn("保存工具链检测结果失败", "err", serr)
+				}
+			}
+			if okRes {
+				a.applyToolchainAutoFill(kind, resolved)
+			}
+		})
 
 	case events.ServiceStatusResult:
 		// 后台服务状态查询结果（进入设置页、每次服务操作后自动刷新）
@@ -986,6 +1010,20 @@ func (a *App) loadSettingsForm() {
 		a.setCloseAction = "tray"
 	}
 	a.schedPaused = get("scheduler_paused", "0") == "1"
+	// 恢复上次保存的工具链检测结果（汇总状态与展开行文本）
+	if raw := get(toolProbeSettingKey, ""); strings.TrimSpace(raw) != "" {
+		loaded := map[string]string{}
+		if json.Unmarshal([]byte(raw), &loaded) == nil {
+			if a.toolProbe == nil {
+				a.toolProbe = map[string]string{}
+			}
+			for k, v := range loaded {
+				if strings.TrimSpace(v) != "" {
+					a.toolProbe[k] = v
+				}
+			}
+		}
+	}
 }
 
 // settingInt 读取整型设置项，缺失时返回默认值。

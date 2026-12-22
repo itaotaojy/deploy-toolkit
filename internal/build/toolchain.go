@@ -351,67 +351,74 @@ func ResolveBasePython(configured string) (path, source string, tried []string, 
 
 // ProbeToolchain 设置页「检测」按钮：按类型解析工具并返回版本行（kind: gradle/go/node/python/maven/java）。
 func ProbeToolchain(kind, configured string) (string, error) {
+	line, _, err := ProbeToolchainResolved(kind, configured)
+	return line, err
+}
+
+// ProbeToolchainResolved 与 ProbeToolchain 相同，并额外返回解析到的可执行文件路径，
+// 供设置页在路径为空时自动回填（不覆盖用户已填写的数据）。
+func ProbeToolchainResolved(kind, configured string) (line, resolved string, err error) {
 	switch kind {
 	case "gradle":
-		p, src, _, err := ResolveGradle(configured, "")
-		if err != nil {
-			return "", err
+		p, src, _, rerr := ResolveGradle(configured, "")
+		if rerr != nil {
+			return "", "", rerr
 		}
-		line, err := probeVersion(p, []string{"--version"}, "", nil)
-		if err != nil {
-			return "", fmt.Errorf("已找到 %s（%s）但执行 --version 失败：%v", p, src, err)
+		line, verr := probeVersion(p, []string{"--version"}, "", nil)
+		if verr != nil {
+			return "", p, fmt.Errorf("已找到 %s（%s）但执行 --version 失败：%v", p, src, verr)
 		}
-		return line, nil
+		return line, p, nil
 	case "go":
-		p, src, _, err := ResolveGo(configured)
-		if err != nil {
-			return "", err
+		p, src, _, rerr := ResolveGo(configured)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		line, err := probeVersion(p, []string{"version"}, "", nil)
-		if err != nil {
-			return "", fmt.Errorf("已找到 %s（%s）但执行 go version 失败：%v", p, src, err)
+		line, verr := probeVersion(p, []string{"version"}, "", nil)
+		if verr != nil {
+			return "", p, fmt.Errorf("已找到 %s（%s）但执行 go version 失败：%v", p, src, verr)
 		}
-		return line, nil
+		return line, p, nil
 	case "node":
-		p, src, _, err := ResolveNode(configured)
-		if err != nil {
-			return "", err
+		p, src, _, rerr := ResolveNode(configured)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		line, err := probeVersion(p, []string{"--version"}, "", nil)
-		if err != nil {
-			return "", fmt.Errorf("已找到 %s（%s）但执行 node --version 失败：%v", p, src, err)
+		line, verr := probeVersion(p, []string{"--version"}, "", nil)
+		if verr != nil {
+			return "", p, fmt.Errorf("已找到 %s（%s）但执行 node --version 失败：%v", p, src, verr)
 		}
-		return line, nil
+		return line, p, nil
 	case "python":
-		p, src, _, err := ResolveBasePython(configured)
-		if err != nil {
-			return "", err
+		p, src, _, rerr := ResolveBasePython(configured)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		line, err := probeVersion(p, []string{"--version"}, "", nil)
-		if err != nil {
-			return "", fmt.Errorf("已找到 %s（%s）但执行 python --version 失败：%v", p, src, err)
+		line, verr := probeVersion(p, []string{"--version"}, "", nil)
+		if verr != nil {
+			return "", p, fmt.Errorf("已找到 %s（%s）但执行 python --version 失败：%v", p, src, verr)
 		}
-		return line, nil
+		return line, p, nil
 	case "maven":
-		p, src, err := FindMavenWith(configured)
-		if err != nil {
-			return "", err
+		p, src, rerr := FindMavenWith(configured)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		line, err := probeVersion(p, []string{"--version"}, "", nil)
-		if err != nil {
-			return "", fmt.Errorf("已找到 %s（%s）但执行 --version 失败：%v", p, src, err)
+		line, verr := probeVersion(p, []string{"--version"}, "", nil)
+		if verr != nil {
+			return "", p, fmt.Errorf("已找到 %s（%s）但执行 --version 失败：%v", p, src, verr)
 		}
-		return line, nil
+		return line, p, nil
 	case "java":
-		p, src, _, err := ResolveJava(configured)
-		if err != nil {
-			return "", err
+		p, src, _, rerr := ResolveJava(configured)
+		if rerr != nil {
+			return "", "", rerr
 		}
-		line, err := probeVersion(p, []string{"-version"}, "", nil)
-		if err != nil {
-			return "", fmt.Errorf("已找到 %s（%s）但执行 -version 失败：%v", p, src, err)
+		line, verr := probeVersion(p, []string{"-version"}, "", nil)
+		if verr != nil {
+			return "", p, fmt.Errorf("已找到 %s（%s）但执行 -version 失败：%v", p, src, verr)
 		}
-		return line, nil
+		return line, p, nil
 	}
-	return "", fmt.Errorf("未知的工具链类型: %s", kind)
+	return "", "", fmt.Errorf("未知的工具链类型: %s", kind)
 }

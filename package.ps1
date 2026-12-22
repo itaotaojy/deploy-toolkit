@@ -3,16 +3,23 @@
   一键打包当前 Go 项目（MyGo）：go build -> 收集产物到 dist/ -> 压缩为发布包。
 
 .USAGE
-  双击 package.bat，或命令行：
-    .\package.ps1              # 完整流程：构建 + 收集 + 打 zip（windows-x64）
+  双击 package.bat（无参数）：一键发布到 GitHub
+    = 自动处理版本号 -> 构建 -> 打包 -> 提交 -> push -> tag -> GitHub Release。
+  命令行：
+    .\package.ps1              # 只做本地完整流程：构建 + 收集 + 打 zip（windows-x64）
     .\package.ps1 -SkipBuild   # 跳过构建，直接用 build/ 现有产物打包
     .\package.ps1 -NoZip       # 只整理 dist 目录，不打 zip
     .\package.ps1 -NoOpen      # 结束后不自动打开 dist 文件夹
     .\package.ps1 -DryRun      # 只打印计划动作，不实际执行
+    .\package.ps1 -Publish -Bump auto   # 构建打包并发布到 GitHub（版本已打 tag 时自动升 patch）
 
 .NOTES
   加 -Publish 即一键完成：构建打包 -> 提交代码 -> push -> tag -> GitHub Release。
-  Token 读取顺序：$env:GITHUB_TOKEN -> $env:GH_TOKEN -> ~/.github-release-token（首次提示保存）。
+  -Bump auto|none|patch|minor|major：发布前调整 mygo.json 版本号。
+    auto（package.bat 默认）：当前版本尚未打 tag 时沿用当前版本，已打过 tag 时自动升 patch 版本；
+    none：保持 mygo.json 版本不变（重发同一版本请配合已有 tag/Release）；
+    也可指定 patch / minor / major 强制升级。
+  Token 读取顺序：$env:GITHUB_TOKEN -> $env:GH_TOKEN -> gh auth token -> ~/.github-release-token（首次提示保存）。
 
   Go 工具链查找顺序：$env:GOEXE -> $env:GOROOT\bin\go.exe -> D:\code_de\go\bin\go.exe -> PATH 中的 go。
   未显式设置的 GOPATH / GOPROXY / GOTOOLCHAIN 会给出本机默认值（D:\code\go、goproxy.cn）。
@@ -27,6 +34,8 @@ param(
   [switch]$NoOpen,      # 结束后不自动打开 dist 文件夹
   [switch]$DryRun,      # 试运行：只打印计划动作
   [switch]$Publish,     # 完整发布：提交 + push + tag + GitHub Release
+  [ValidateSet('auto', 'none', 'patch', 'minor', 'major')]
+  [string]$Bump,        # 发布前版本号策略（仅 -Publish 生效；auto=已有 tag 时升 patch）
   [string]$Message,     # 自定义 commit message（默认 Release v<版本>）
   [switch]$NoCommit,    # 不提交源码改动
   [switch]$NoPush,      # 不 push 分支
@@ -64,6 +73,33 @@ function Run-Git {
     Stop2 "git $($GitArgs[0]) 失败 (exit $LASTEXITCODE)"
   }
   return ($out | Out-String).Trim()
+}
+
+# 判断版本号是否已存在本地或远程 tag（用于 -Bump auto 自动决定是否升版本）
+function Test-TagExists {
+  param([string]$Tag)
+  if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git'))) { return $false }
+  $local = Run-Git rev-parse -q --verify "refs/tags/$Tag" -Optional -ReadOnly
+  if ($local) { return $true }
+  $remote = Run-Git ls-remote --tags origin "refs/tags/$Tag" -Optional -ReadOnly
+  return [bool]$remote
+}
+
+# 计算下一个语义化版本号（仅支持 X.Y.Z）
+function Step-Version {
+  param([string]$Current, [ValidateSet('patch', 'minor', 'major')][string]$Part)
+  if ($Current -notmatch '^v?(\d+)\.(\d+)\.(\d+)$') {
+    Stop2 "mygo.json 的版本号 '$Current' 不是 X.Y.Z 格式，无法自动升版本；请手动修改或使用 -Bump none"
+  }
+  $major = [int]$Matches[1]
+  $minor = [int]$Matches[2]
+  $patch = [int]$Matches[3]
+  switch ($Part) {
+    'major' { $major++; $minor = 0; $patch = 0 }
+    'minor' { $minor++; $patch = 0 }
+    'patch' { $patch++ }
+  }
+  return "$major.$minor.$patch"
 }
 
 # 定位 Go 工具链，并为未设置的 Go 环境变量补本机默认值
@@ -105,6 +141,37 @@ if (-not (Test-Path -LiteralPath $metaPath)) { Stop2 '找不到 mygo.json，无�
 $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
 $Version = [string]$meta.version
 if (-not $Version) { Stop2 'mygo.json 里找不到 version 字段' }
+
+# -Publish 时按 -Bump 策略处理版本号：
+# auto 在当前版本已有 tag（本地或远程）时自动升 patch；否则沿用当前版本。
+$BumpRequested = $Publish -and $Bump
+if ($BumpRequested) {
+  $bumpKind = $Bump
+  if ($bumpKind -eq 'none') {
+    $bumpKind = $null
+  } elseif ($bumpKind -eq 'auto') {
+    if (Test-TagExists "v$Version") {
+      $bumpKind = 'patch'
+      Info "版本 v$Version 已存在 tag，自动升级：patch"
+    } else {
+      $bumpKind = $null
+      Info "版本 v$Version 尚未发布，沿用当前版本"
+    }
+  }
+  if ($bumpKind) {
+    $NewVersion = Step-Version -Current $Version -Part $bumpKind
+    if ($DryRun) {
+      Info "DryRun: 将把 mygo.json 版本 $Version -> $NewVersion（-Bump $bumpKind）"
+    } else {
+      $metaRaw = [IO.File]::ReadAllText($metaPath)
+      $metaNew = [regex]::Replace($metaRaw, '("version"\s*:\s*")[^"]+(")', '${1}' + $NewVersion + '${2}')
+      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+      [IO.File]::WriteAllText($metaPath, $metaNew, $utf8NoBom)
+      Ok "版本号已更新：v$Version -> v$NewVersion（mygo.json）"
+    }
+    $Version = $NewVersion
+  }
+}
 
 # 与 internal/updater 的 PlatformArtifact / PlatformAssetSuffix 保持一致（Windows x64）
 $Platform   = 'windows-x64'
@@ -279,6 +346,13 @@ if ($Publish) {
   } else {
     $token = $env:GITHUB_TOKEN
     if (-not $token) { $token = $env:GH_TOKEN }
+    if (-not $token) {
+      $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+      if ($ghCmd) {
+        $ghToken = (& $ghCmd "auth" "token" 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $ghToken) { $token = $ghToken }
+      }
+    }
     $tokenFile = Join-Path $env:USERPROFILE '.github-release-token'
     if (-not $token -and (Test-Path -LiteralPath $tokenFile)) { $token = (Get-Content -LiteralPath $tokenFile -Raw).Trim() }
     if (-not $token -and [Environment]::UserInteractive) {
@@ -303,6 +377,7 @@ if ($Publish) {
       Authorization          = "Bearer $token"
       Accept                 = 'application/vnd.github+json'
       'X-GitHub-Api-Version' = '2022-11-28'
+      'User-Agent'           = 'deploy-toolkit-release-script'
     }
     $body = @{
       tag_name               = $TagName
@@ -332,7 +407,12 @@ if ($Publish) {
     $shaFile = "$ZipPath.sha256"
     $sha = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLower()
     "$sha  $([IO.Path]::GetFileName($ZipPath))" | Set-Content -Encoding Ascii $shaFile
-    $uploadHeaders = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.github+json' }
+    $uploadHeaders = @{
+      Authorization          = "Bearer $token"
+      Accept                 = 'application/vnd.github+json'
+      'X-GitHub-Api-Version' = '2022-11-28'
+      'User-Agent'           = 'deploy-toolkit-release-script'
+    }
     foreach ($file in @($ZipPath, $shaFile)) {
       $name = [IO.Path]::GetFileName($file)
       $enc = [Uri]::EscapeDataString($name)
