@@ -608,6 +608,56 @@ func entryAvailableHosts(hosts []model.Host, targets []entryTargetForm) []model.
 	return out
 }
 
+// targetHostSelectOptions 目标主机下拉选项（展示标签 → HostID）：
+// 当前目标的主机始终保留（即使主机已被删除），其它已用于同一产物的主机不重复出现，避免重复部署到同一主机。
+func targetHostSelectOptions(hosts []model.Host, targets []entryTargetForm, idx int) (options []string, labelToID map[string]string, currentLabel string) {
+	labelToID = map[string]string{}
+	seenLabel := map[string]bool{}
+	curID := ""
+	usedElse := map[string]bool{}
+	if idx >= 0 && idx < len(targets) {
+		curID = targets[idx].HostID
+	}
+	for i, tg := range targets {
+		if i != idx && tg.HostID != "" {
+			usedElse[tg.HostID] = true
+		}
+	}
+	add := func(id, base string) {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			return
+		}
+		label := base
+		if seenLabel[label] {
+			label = base + " · " + shortID(id)
+		}
+		for n := 2; seenLabel[label]; n++ {
+			label = fmt.Sprintf("%s · %s-%d", base, shortID(id), n)
+		}
+		seenLabel[label] = true
+		options = append(options, label)
+		labelToID[label] = id
+		if id == curID && currentLabel == "" {
+			currentLabel = label
+		}
+	}
+	if curID == "" {
+		options = append(options, "请选择主机")
+		labelToID["请选择主机"] = ""
+		currentLabel = "请选择主机"
+	} else {
+		add(curID, hostInlineLabel(hosts, curID))
+	}
+	for _, h := range hosts {
+		if h.ID == curID || usedElse[h.ID] {
+			continue
+		}
+		add(h.ID, hostInlineLabel(hosts, h.ID))
+	}
+	return options, labelToID, currentLabel
+}
+
 // filterHosts 按主机名 / 地址关键字过滤；空关键字返回全部。
 func filterHosts(hosts []model.Host, q string) []model.Host {
 	q = strings.ToLower(strings.TrimSpace(q))
@@ -1426,7 +1476,7 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 					// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====
 					targetsCard := ui.Column(c.Key("dc-entries")).FillWidth().Gap(12)
 					targetsCard.Children(func() {
-						sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录", iconServer)
+						sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录；主机可随时切换，已填目录会保留", iconServer)
 						hosts := a.snapshotHosts()
 						if len(a.detail.editEntries) == 0 {
 							ui.Text(c.Key("dc-entries-empty"), "该配置还没有产物与目标主机，点击下方「新增产物」添加。").FontSize(12.5).TextColor(p.TextMuted)
@@ -1488,16 +1538,21 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 									}
 								})
 
-								// 已添加的目标主机：主机 + 远程目录 + 移除
+								// 已添加的目标主机：可直接切换主机（保留远程目录）+ 移除
 								if len(ef.Targets) == 0 {
-									ui.Text(c.Key("dc-targets-empty-"+strconv.Itoa(ei)), "尚未添加目标主机。").FontSize(11.5).TextColor(p.TextMuted)
+									ui.Text(c.Key("dc-targets-empty-"+strconv.Itoa(ei)), "尚未添加目标主机，点击右上角「添加主机」选择。").FontSize(11.5).TextColor(p.TextMuted)
 								}
 								for tj := range ef.Targets {
 									tj := tj
 									tg := &ef.Targets[tj]
 									ui.Row(c.Key("dc-tg-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj))).FillWidth().AlignItems(ui.Center).Gap(10).Padding(2, 0).Children(func() {
-										label := hostInlineLabel(hosts, tg.HostID)
-										ui.Text(c.Key("dc-tg-host-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), label).FontSize(12.5).TextColor(p.Text).SingleLine().Width(210).Shrink(0)
+										options, labelToID, currentLabel := targetHostSelectOptions(hosts, ef.Targets, tj)
+										pick := currentLabel
+										ui.Select(c.Key("dc-tg-host-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), &pick, options).Width(230).
+											Tooltip("切换目标主机，已填写的远程目录会保留")
+										if newID, ok := labelToID[pick]; ok && newID != "" && newID != tg.HostID {
+											tg.HostID = newID
+										}
 										ui.TextInput(c.Key("dc-tg-dir-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), &tg.RemoteDir).Placeholder("远程目录（留空用默认：" + cfg.RemotePath + "）").Grow(1).Font("monospace").FontSize(12.5)
 										if appBtn(c, p, "dc-tg-del-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj), "移除", btnOpts{kind: btnGhost, small: true, icon: iconTrash, tip: "移除目标主机"}).Clicked() {
 											if dropTargetHosts[ef.ID] == nil {
