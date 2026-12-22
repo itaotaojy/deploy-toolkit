@@ -479,8 +479,9 @@ func (a *App) logConfigPanel(c *ui.Context, p appPalette) {
 		a.detail.newLogHost = hostLabel(hosts[0])
 	}
 	curHost := a.findHostByLabel(hosts, a.detail.newLogHost)
-	// 主机切换后，已打开的远程浏览器针对旧主机，直接收起
-	if a.detail.browseOpen && curHost != nil && a.detail.browseHostID != curHost.ID {
+	// 主机切换后，已打开的远程浏览器针对旧主机，直接收起；
+	// 主机列表为空时也必须收起，避免浏览器在无效主机上下文里继续渲染。
+	if a.detail.browseOpen && (curHost == nil || a.detail.browseHostID != curHost.ID) {
 		a.closeRemoteBrowser()
 	}
 
@@ -621,7 +622,7 @@ func (a *App) remoteBrowser(c *ui.Context, p appPalette, host *model.Host) {
 				})
 			default:
 				entries := a.detail.browseEntries
-				ui.List(c.Key("rb-list"), &a.detail.browseList, len(entries), func(i int) {
+				ui.List(c.Key("rb-list"), nil, len(entries), func(i int) {
 					e := entries[i]
 					row := ui.ButtonBase(c.Key("rb-item-"+strconv.Itoa(i))).FillWidth().Padding(5, 8).Radius(6).Gap(8).AlignItems(ui.Center).
 						Background(ui.Transparent).Border(1, ui.Transparent).Label(e.Name).Tooltip(e.Path)
@@ -687,7 +688,7 @@ func (a *App) browseRemoteDir(hostID, dir string) {
 	a.detail.browsePath = dir
 	a.detail.browseInput = dir
 	a.detail.browseEntries = nil
-	a.detail.browseList = ui.ListState{}
+	// 保留 ListState 内部绑定与滚动状态；目录切换只替换条目，不重建框架状态。
 	a.detail.browseLoading = true
 	a.detail.browseErr = ""
 	a.send(&events.ListRemoteDirCmd{HostID: hostID, Path: dir})
@@ -696,6 +697,9 @@ func (a *App) browseRemoteDir(hostID, dir string) {
 // closeRemoteBrowser 收起远程文件浏览器并清理临时列表状态。
 func (a *App) closeRemoteBrowser() {
 	a.detail.browseOpen = false
+	a.detail.browseHostID = ""
+	a.detail.browsePath = ""
+	a.detail.browseInput = ""
 	a.detail.browseEntries = nil
 	a.detail.browseLoading = false
 	a.detail.browseErr = ""

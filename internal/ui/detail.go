@@ -74,7 +74,6 @@ type detailState struct {
 	browseEntries []model.RemoteEntry // 当前目录条目
 	browseLoading bool                // 是否正在读取目录
 	browseErr     string              // 读取目录失败信息
-	browseList    ui.ListState        // 文件列表滚动状态
 
 	// 日志标签栏：新打开的标签需要在下一帧滚动到可见位置
 	revealLogTab bool
@@ -86,11 +85,11 @@ type detailState struct {
 	selHint   string    // 工具栏提示，例如“已复制 42 字符”
 
 	// ---------- 自动化页签状态（定时任务 + 日志源 + 通知规则） ----------
-	newCron        string // 自定义 Cron 表达式
-	newCronPreset  int    // 0=每天 1=每周 2=每小时 3=自定义
-	newCronTime    string // 每天/每周/每小时预设的时间 HH:MM
-	newCronWeekday int    // 每周预设的星期下标（0=周日）
-	newSchedEnabled bool  // 新增任务是否启用
+	newCron         string // 自定义 Cron 表达式
+	newCronPreset   int    // 0=每天 1=每周 2=每小时 3=自定义
+	newCronTime     string // 每天/每周/每小时预设的时间 HH:MM
+	newCronWeekday  int    // 每周预设的星期下标（0=周日）
+	newSchedEnabled bool   // 新增任务是否启用
 
 	// ---------- 通知页签状态 ----------
 	notifyRules    map[string]notifyRuleEdit // 事件 -> 可编辑规则（事件列表见 notify.AllEvents）
@@ -481,6 +480,8 @@ func (a *App) closeDetail() {
 		a.send(&events.StopTailCmd{HostID: tt.HostID, Path: &path})
 	}
 	a.detailOpen = false
+	// 重置前先停止远程目录浏览请求，避免后台结果回到已经销毁的详情页状态。
+	a.closeRemoteBrowser()
 	a.detail = detailState{}
 }
 
@@ -1422,198 +1423,198 @@ func (a *App) detailConfigTab(c *ui.Context, t *ui.Theme, p appPalette) {
 					a.detailBuildSection(c, t, p)
 					ui.Box(c.Key("dc-targets-div")).FillWidth().Height(1).Background(p.Divider)
 
-				// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====
-				targetsCard := ui.Column(c.Key("dc-entries")).FillWidth().Gap(12)
-				targetsCard.Children(func() {
-					sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录", iconServer)
-					hosts := a.snapshotHosts()
-				if len(a.detail.editEntries) == 0 {
-					ui.Text(c.Key("dc-entries-empty"), "该配置还没有产物与目标主机，点击下方「新增产物」添加。").FontSize(12.5).TextColor(p.TextMuted)
-				}
-				for ei := range a.detail.editEntries {
-					ei := ei
-					ef := &a.detail.editEntries[ei]
-					eid := ef.ID
-					if eid == "" {
-						eid = fmt.Sprintf("new-%d", ei)
-					}
-					entry := ui.Column(c.Key("dc-entry-"+strconv.Itoa(ei))).FillWidth().Gap(10).Padding(12, 14).Background(p.Inset).Border(1, p.Border).Radius(10)
-					entry.Children(func() {
-						// 条目头：启用状态 + 产物路径 + 浏览/删除
-						ui.Row(c.Key("dc-entry-head-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Text(c.Key("dc-entry-no-"+strconv.Itoa(ei)), fmt.Sprintf("#%d", ei+1)).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-							ui.Checkbox(c.Key("dc-entry-en-"+strconv.Itoa(ei)), &ef.Enabled, "启用")
-							ui.TextInput(c.Key("dc-entry-art-"+strconv.Itoa(ei)), &ef.Artifact).Placeholder("产物路径或 glob，如 monitor-manager/target/*.jar").Grow(1).Font("monospace").FontSize(12.5)
-							if appBtn(c, p, "dc-entry-browse-"+strconv.Itoa(ei), "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从项目文件夹中选择产物文件"}).Clicked() {
-								a.browseArtifact(ef, f.ProjectDir)
+					// ===== 部署目标：可编辑多个产物品目 + 每个产物多个目标主机 =====
+					targetsCard := ui.Column(c.Key("dc-entries")).FillWidth().Gap(12)
+					targetsCard.Children(func() {
+						sectionTitle(c, p, "dc-entries-head", "部署目标", "每个产物选择目标主机并填写远程目录", iconServer)
+						hosts := a.snapshotHosts()
+						if len(a.detail.editEntries) == 0 {
+							ui.Text(c.Key("dc-entries-empty"), "该配置还没有产物与目标主机，点击下方「新增产物」添加。").FontSize(12.5).TextColor(p.TextMuted)
+						}
+						for ei := range a.detail.editEntries {
+							ei := ei
+							ef := &a.detail.editEntries[ei]
+							eid := ef.ID
+							if eid == "" {
+								eid = fmt.Sprintf("new-%d", ei)
 							}
-							if appBtn(c, p, "dc-entry-del-"+strconv.Itoa(ei), "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash, tip: "删除产物"}).Clicked() {
-								dropEntryIDs = append(dropEntryIDs, ef.ID)
-							}
-						})
-						// 上传后命令：支持手工填写，也可从命令库下拉选择并填入。
-						ui.Row(c.Key("dc-entry-after-row-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Text(c.Key("dc-entry-after-l-"+strconv.Itoa(ei)), "命令").FontSize(12).TextColor(p.TextMuted).Width(60).Shrink(0)
-							ui.TextInput(c.Key("dc-entry-after-"+strconv.Itoa(ei)), &ef.AfterCmd).Placeholder("可选，上传后在目标主机执行").Grow(1).Font("monospace").FontSize(12.5)
-							if len(a.savedCommands) > 0 {
-								ui.Select(c.Key("dc-entry-cmd-pick-"+strconv.Itoa(ei)), &ef.CommandPick, a.savedCommands).Width(180)
-								if appBtn(c, p, "dc-entry-cmd-apply-"+strconv.Itoa(ei), "填入", btnOpts{kind: btnGhost, small: true, icon: iconChevron, tip: "使用命令库选中的命令"}).Clicked() {
-									ef.AfterCmd = ef.CommandPick
-								}
-							}
-							if appBtn(c, p, "dc-entry-cmd-save-"+strconv.Itoa(ei), "存入库", btnOpts{kind: btnGhost, small: true, icon: iconSave, tip: "保存当前命令到命令库"}).Clicked() {
-								a.saveCurrentCommand(ef.AfterCmd)
-							}
-						})
+							entry := ui.Column(c.Key("dc-entry-"+strconv.Itoa(ei))).FillWidth().Gap(10).Padding(12, 14).Background(p.Inset).Border(1, p.Border).Radius(10)
+							entry.Children(func() {
+								// 条目头：启用状态 + 产物路径 + 浏览/删除
+								ui.Row(c.Key("dc-entry-head-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+									ui.Text(c.Key("dc-entry-no-"+strconv.Itoa(ei)), fmt.Sprintf("#%d", ei+1)).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+									ui.Checkbox(c.Key("dc-entry-en-"+strconv.Itoa(ei)), &ef.Enabled, "启用")
+									ui.TextInput(c.Key("dc-entry-art-"+strconv.Itoa(ei)), &ef.Artifact).Placeholder("产物路径或 glob，如 monitor-manager/target/*.jar").Grow(1).Font("monospace").FontSize(12.5)
+									if appBtn(c, p, "dc-entry-browse-"+strconv.Itoa(ei), "浏览", btnOpts{kind: btnSecondary, small: true, icon: iconFolder, tip: "从项目文件夹中选择产物文件"}).Clicked() {
+										a.browseArtifact(ef, f.ProjectDir)
+									}
+									if appBtn(c, p, "dc-entry-del-"+strconv.Itoa(ei), "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash, tip: "删除产物"}).Clicked() {
+										dropEntryIDs = append(dropEntryIDs, ef.ID)
+									}
+								})
+								// 上传后命令：支持手工填写，也可从命令库下拉选择并填入。
+								ui.Row(c.Key("dc-entry-after-row-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+									ui.Text(c.Key("dc-entry-after-l-"+strconv.Itoa(ei)), "命令").FontSize(12).TextColor(p.TextMuted).Width(60).Shrink(0)
+									ui.TextInput(c.Key("dc-entry-after-"+strconv.Itoa(ei)), &ef.AfterCmd).Placeholder("可选，上传后在目标主机执行").Grow(1).Font("monospace").FontSize(12.5)
+									if len(a.savedCommands) > 0 {
+										ui.Select(c.Key("dc-entry-cmd-pick-"+strconv.Itoa(ei)), &ef.CommandPick, a.savedCommands).Width(180)
+										if appBtn(c, p, "dc-entry-cmd-apply-"+strconv.Itoa(ei), "填入", btnOpts{kind: btnGhost, small: true, icon: iconChevron, tip: "使用命令库选中的命令"}).Clicked() {
+											ef.AfterCmd = ef.CommandPick
+										}
+									}
+									if appBtn(c, p, "dc-entry-cmd-save-"+strconv.Itoa(ei), "存入库", btnOpts{kind: btnGhost, small: true, icon: iconSave, tip: "保存当前命令到命令库"}).Clicked() {
+										a.saveCurrentCommand(ef.AfterCmd)
+									}
+								})
 
-						// 目标主机：标题 + 展开多选面板的入口
-						avail := entryAvailableHosts(hosts, ef.Targets)
-						open := ef.pickerOpen
-						ui.Row(c.Key("dc-targets-head-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Text(c.Key("dc-targets-title-"+strconv.Itoa(ei)), fmt.Sprintf("目标主机 · %d", len(ef.Targets))).FontSize(12).TextColor(p.TextSecondary).FontWeight(600).Shrink(0)
-							ui.Box(c.Key("dc-targets-sp-" + strconv.Itoa(ei))).Grow(1)
-							if len(hosts) == 0 {
-								ui.Text(c.Key("dc-targets-no-host-"+strconv.Itoa(ei)), "暂无主机，请到主机管理新增").FontSize(11.5).TextColor(p.TextMuted)
-							} else if len(avail) == 0 {
-								ui.Text(c.Key("dc-add-target-none-"+strconv.Itoa(ei)), "所有主机已添加").FontSize(11.5).TextColor(p.TextMuted)
-							} else {
-								toggleLabel, toggleIcon := "＋ 添加主机", iconPlus
+								// 目标主机：标题 + 展开多选面板的入口
+								avail := entryAvailableHosts(hosts, ef.Targets)
+								open := ef.pickerOpen
+								ui.Row(c.Key("dc-targets-head-" + strconv.Itoa(ei))).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+									ui.Text(c.Key("dc-targets-title-"+strconv.Itoa(ei)), fmt.Sprintf("目标主机 · %d", len(ef.Targets))).FontSize(12).TextColor(p.TextSecondary).FontWeight(600).Shrink(0)
+									ui.Box(c.Key("dc-targets-sp-" + strconv.Itoa(ei))).Grow(1)
+									if len(hosts) == 0 {
+										ui.Text(c.Key("dc-targets-no-host-"+strconv.Itoa(ei)), "暂无主机，请到主机管理新增").FontSize(11.5).TextColor(p.TextMuted)
+									} else if len(avail) == 0 {
+										ui.Text(c.Key("dc-add-target-none-"+strconv.Itoa(ei)), "所有主机已添加").FontSize(11.5).TextColor(p.TextMuted)
+									} else {
+										toggleLabel, toggleIcon := "＋ 添加主机", iconPlus
+										if open {
+											toggleLabel, toggleIcon = "收起面板", iconWinMin
+										}
+										if appBtn(c, p, "dc-picker-toggle-"+eid, toggleLabel, btnOpts{kind: btnSecondary, small: true, icon: toggleIcon, tip: "勾选一台或多台主机加入目标"}).Clicked() {
+											ef.pickerOpen = !open
+										}
+									}
+								})
+
+								// 已添加的目标主机：主机 + 远程目录 + 移除
+								if len(ef.Targets) == 0 {
+									ui.Text(c.Key("dc-targets-empty-"+strconv.Itoa(ei)), "尚未添加目标主机。").FontSize(11.5).TextColor(p.TextMuted)
+								}
+								for tj := range ef.Targets {
+									tj := tj
+									tg := &ef.Targets[tj]
+									ui.Row(c.Key("dc-tg-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj))).FillWidth().AlignItems(ui.Center).Gap(10).Padding(2, 0).Children(func() {
+										label := hostInlineLabel(hosts, tg.HostID)
+										ui.Text(c.Key("dc-tg-host-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), label).FontSize(12.5).TextColor(p.Text).SingleLine().Width(210).Shrink(0)
+										ui.TextInput(c.Key("dc-tg-dir-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), &tg.RemoteDir).Placeholder("远程目录（留空用默认：" + cfg.RemotePath + "）").Grow(1).Font("monospace").FontSize(12.5)
+										if appBtn(c, p, "dc-tg-del-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj), "移除", btnOpts{kind: btnGhost, small: true, icon: iconTrash, tip: "移除目标主机"}).Clicked() {
+											if dropTargetHosts[ef.ID] == nil {
+												dropTargetHosts[ef.ID] = map[string]bool{}
+											}
+											dropTargetHosts[ef.ID][tg.HostID] = true
+										}
+									})
+								}
+
+								// 多选面板：搜索 + 卡片勾选 + 批量添加
 								if open {
-									toggleLabel, toggleIcon = "收起面板", iconWinMin
+									if ef.pickerSel == nil {
+										ef.pickerSel = map[string]bool{}
+									}
+									sel := ef.pickerSel
+									filtered := filterHosts(avail, ef.pickerFilter)
+									checked := 0
+									for _, h := range filtered {
+										if sel[h.ID] {
+											checked++
+										}
+									}
+									panel := ui.Column(c.Key("dc-picker-panel-"+eid)).FillWidth().Gap(10).Padding(10, 12).Background(p.Control).Border(1, p.Border).Radius(8)
+									panel.Children(func() {
+										// 工具条：搜索 + 已选计数 + 全选 / 清空 + 批量添加
+										ui.Row(c.Key("dc-picker-bar-" + eid)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+											ui.TextInput(c.Key("dc-picker-filter-"+eid), &ef.pickerFilter).Placeholder("搜索主机名 / 地址").Grow(1).Padding(7, 10).Radius(8)
+											ui.Box(c.Key("dc-picker-sp-" + eid)).Grow(1)
+											if checked > 0 {
+												ui.Text(c.Key("dc-picker-count-"+eid), fmt.Sprintf("已选 %d 台", checked)).FontSize(12).TextColor(p.TextMuted).Shrink(0)
+											}
+											if appBtn(c, p, "dc-picker-all-"+eid, "全选", btnOpts{kind: btnGhost, small: true, disabled: len(filtered) == 0}).Clicked() {
+												for _, h := range filtered {
+													sel[h.ID] = true
+												}
+											}
+											if appBtn(c, p, "dc-picker-clear-"+eid, "清空", btnOpts{kind: btnGhost, small: true, disabled: checked == 0}).Clicked() {
+												ef.pickerSel = map[string]bool{}
+												sel = ef.pickerSel
+											}
+											if appBtn(c, p, "dc-picker-add-"+eid, fmt.Sprintf("添加所选 (%d)", checked), btnOpts{kind: btnPrimary, small: true, icon: iconPlus, disabled: checked == 0, tip: "把勾选的主机加入目标"}).Clicked() {
+												already := map[string]bool{}
+												for _, tg := range ef.Targets {
+													already[tg.HostID] = true
+												}
+												for _, h := range hosts {
+													if sel[h.ID] && !already[h.ID] {
+														ef.Targets = append(ef.Targets, entryTargetForm{HostID: h.ID})
+														already[h.ID] = true
+													}
+												}
+												ef.pickerSel = map[string]bool{}
+											}
+										})
+										if len(filtered) == 0 {
+											ui.Text(c.Key("dc-picker-empty-"+eid), "没有匹配的可用主机，可调整搜索关键字。").FontSize(12).TextColor(p.TextMuted)
+											return
+										}
+										// 主机卡片网格：整张卡片可点击切换勾选
+										ui.Row(c.Key("dc-picker-chips-" + eid)).FillWidth().Wrap().Gap(8).Children(func() {
+											for _, h := range filtered {
+												h := h
+												active := sel[h.ID]
+												card := ui.ButtonBase(c.Key("dc-picker-chip-"+h.ID)).MinWidth(230).Grow(1).Padding(9, 11).Radius(9).Gap(10).AlignItems(ui.Center).Border(1, p.Border)
+												if active {
+													card.Background(p.AccentSoft).BorderColor(p.AccentBorder)
+												} else {
+													card.Background(p.Inset)
+													if card.Hovered() {
+														card.Background(p.ControlHover)
+													}
+												}
+												card.Children(func() {
+													// 方形勾选框：选中为强调底 + 对勾，未选中为描边方框
+													box := ui.Box(c.Key("dc-picker-box-"+h.ID)).Size(16, 16).Radius(5).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+													if active {
+														box.Background(p.Accent)
+														box.Children(func() {
+															ui.Icon(c, iconCheck).FontSize(11).TextColor(p.AccentText)
+														})
+													} else {
+														box.Border(1.5, p.BorderStrong)
+													}
+													// 名称 + 地址信息
+													col := ui.Column(c.Key("dc-picker-info-" + h.ID)).Grow(1).Gap(2)
+													col.Children(func() {
+														ui.Row(c.Key("dc-picker-name-row-" + h.ID)).AlignItems(ui.Center).Gap(6).Children(func() {
+															nameColor := p.Text
+															if active {
+																nameColor = p.AccentTextSoft
+															}
+															ui.Text(c.Key("dc-picker-name-"+h.ID), hostDisplayName(h)).FontSize(13).FontWeight(600).TextColor(nameColor).SingleLine().MaxWidth(180)
+															if h.Tag != "" {
+																chip(c, "dc-picker-tag-"+h.ID, h.Tag, p.AccentTextSoft, p.AccentSoft, false)
+															}
+														})
+														ui.Text(c.Key("dc-picker-addr-"+h.ID), hostAddrLine(h)).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine()
+													})
+												})
+												if card.Clicked() {
+													sel[h.ID] = !sel[h.ID]
+												}
+											}
+										})
+									})
 								}
-								if appBtn(c, p, "dc-picker-toggle-"+eid, toggleLabel, btnOpts{kind: btnSecondary, small: true, icon: toggleIcon, tip: "勾选一台或多台主机加入目标"}).Clicked() {
-									ef.pickerOpen = !open
-								}
+							})
+						}
+						addEntryRow := ui.Row(c.Key("dc-add-entry-row")).FillWidth().Justify(ui.Start)
+						addEntryRow.Children(func() {
+							if appBtn(c, p, "dc-add-entry", "新增产物", btnOpts{kind: btnSecondary, small: true, icon: iconPlus}).Clicked() {
+								a.detail.editEntries = append(a.detail.editEntries, entryForm{ID: uuid.NewString(), Enabled: true, CommandPick: commandPick("", a.savedCommands)})
 							}
 						})
-
-						// 已添加的目标主机：主机 + 远程目录 + 移除
-						if len(ef.Targets) == 0 {
-							ui.Text(c.Key("dc-targets-empty-"+strconv.Itoa(ei)), "尚未添加目标主机。").FontSize(11.5).TextColor(p.TextMuted)
-						}
-						for tj := range ef.Targets {
-							tj := tj
-							tg := &ef.Targets[tj]
-							ui.Row(c.Key("dc-tg-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj))).FillWidth().AlignItems(ui.Center).Gap(10).Padding(2, 0).Children(func() {
-								label := hostInlineLabel(hosts, tg.HostID)
-								ui.Text(c.Key("dc-tg-host-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), label).FontSize(12.5).TextColor(p.Text).SingleLine().Width(210).Shrink(0)
-								ui.TextInput(c.Key("dc-tg-dir-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj)), &tg.RemoteDir).Placeholder("远程目录（留空用默认：" + cfg.RemotePath + "）").Grow(1).Font("monospace").FontSize(12.5)
-								if appBtn(c, p, "dc-tg-del-"+strconv.Itoa(ei)+"-"+strconv.Itoa(tj), "移除", btnOpts{kind: btnGhost, small: true, icon: iconTrash, tip: "移除目标主机"}).Clicked() {
-									if dropTargetHosts[ef.ID] == nil {
-										dropTargetHosts[ef.ID] = map[string]bool{}
-									}
-									dropTargetHosts[ef.ID][tg.HostID] = true
-								}
-							})
-						}
-
-						// 多选面板：搜索 + 卡片勾选 + 批量添加
-						if open {
-							if ef.pickerSel == nil {
-								ef.pickerSel = map[string]bool{}
-							}
-							sel := ef.pickerSel
-							filtered := filterHosts(avail, ef.pickerFilter)
-							checked := 0
-							for _, h := range filtered {
-								if sel[h.ID] {
-									checked++
-								}
-							}
-							panel := ui.Column(c.Key("dc-picker-panel-"+eid)).FillWidth().Gap(10).Padding(10, 12).Background(p.Control).Border(1, p.Border).Radius(8)
-							panel.Children(func() {
-								// 工具条：搜索 + 已选计数 + 全选 / 清空 + 批量添加
-								ui.Row(c.Key("dc-picker-bar-" + eid)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-									ui.TextInput(c.Key("dc-picker-filter-"+eid), &ef.pickerFilter).Placeholder("搜索主机名 / 地址").Grow(1).Padding(7, 10).Radius(8)
-									ui.Box(c.Key("dc-picker-sp-" + eid)).Grow(1)
-									if checked > 0 {
-										ui.Text(c.Key("dc-picker-count-"+eid), fmt.Sprintf("已选 %d 台", checked)).FontSize(12).TextColor(p.TextMuted).Shrink(0)
-									}
-									if appBtn(c, p, "dc-picker-all-"+eid, "全选", btnOpts{kind: btnGhost, small: true, disabled: len(filtered) == 0}).Clicked() {
-										for _, h := range filtered {
-											sel[h.ID] = true
-										}
-									}
-									if appBtn(c, p, "dc-picker-clear-"+eid, "清空", btnOpts{kind: btnGhost, small: true, disabled: checked == 0}).Clicked() {
-										ef.pickerSel = map[string]bool{}
-										sel = ef.pickerSel
-									}
-									if appBtn(c, p, "dc-picker-add-"+eid, fmt.Sprintf("添加所选 (%d)", checked), btnOpts{kind: btnPrimary, small: true, icon: iconPlus, disabled: checked == 0, tip: "把勾选的主机加入目标"}).Clicked() {
-										already := map[string]bool{}
-										for _, tg := range ef.Targets {
-											already[tg.HostID] = true
-										}
-										for _, h := range hosts {
-											if sel[h.ID] && !already[h.ID] {
-												ef.Targets = append(ef.Targets, entryTargetForm{HostID: h.ID})
-												already[h.ID] = true
-											}
-										}
-										ef.pickerSel = map[string]bool{}
-									}
-								})
-								if len(filtered) == 0 {
-									ui.Text(c.Key("dc-picker-empty-"+eid), "没有匹配的可用主机，可调整搜索关键字。").FontSize(12).TextColor(p.TextMuted)
-									return
-								}
-								// 主机卡片网格：整张卡片可点击切换勾选
-								ui.Row(c.Key("dc-picker-chips-" + eid)).FillWidth().Wrap().Gap(8).Children(func() {
-									for _, h := range filtered {
-										h := h
-										active := sel[h.ID]
-										card := ui.ButtonBase(c.Key("dc-picker-chip-"+h.ID)).MinWidth(230).Grow(1).Padding(9, 11).Radius(9).Gap(10).AlignItems(ui.Center).Border(1, p.Border)
-										if active {
-											card.Background(p.AccentSoft).BorderColor(p.AccentBorder)
-										} else {
-											card.Background(p.Inset)
-											if card.Hovered() {
-												card.Background(p.ControlHover)
-											}
-										}
-										card.Children(func() {
-											// 方形勾选框：选中为强调底 + 对勾，未选中为描边方框
-											box := ui.Box(c.Key("dc-picker-box-"+h.ID)).Size(16, 16).Radius(5).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-											if active {
-												box.Background(p.Accent)
-												box.Children(func() {
-													ui.Icon(c, iconCheck).FontSize(11).TextColor(p.AccentText)
-												})
-											} else {
-												box.Border(1.5, p.BorderStrong)
-											}
-											// 名称 + 地址信息
-											col := ui.Column(c.Key("dc-picker-info-" + h.ID)).Grow(1).Gap(2)
-											col.Children(func() {
-												ui.Row(c.Key("dc-picker-name-row-" + h.ID)).AlignItems(ui.Center).Gap(6).Children(func() {
-													nameColor := p.Text
-													if active {
-														nameColor = p.AccentTextSoft
-													}
-													ui.Text(c.Key("dc-picker-name-"+h.ID), hostDisplayName(h)).FontSize(13).FontWeight(600).TextColor(nameColor).SingleLine().MaxWidth(180)
-													if h.Tag != "" {
-														chip(c, "dc-picker-tag-"+h.ID, h.Tag, p.AccentTextSoft, p.AccentSoft, false)
-													}
-												})
-												ui.Text(c.Key("dc-picker-addr-"+h.ID), hostAddrLine(h)).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine()
-											})
-										})
-										if card.Clicked() {
-											sel[h.ID] = !sel[h.ID]
-										}
-									}
-								})
-							})
-						}
+						ui.Text(c.Key("dc-targets-hint"), "保存配置后生效；执行动作时还可勾选本次操作的目标。").FontSize(11.5).TextColor(p.TextMuted)
 					})
-				}
-				addEntryRow := ui.Row(c.Key("dc-add-entry-row")).FillWidth().Justify(ui.Start)
-				addEntryRow.Children(func() {
-					if appBtn(c, p, "dc-add-entry", "新增产物", btnOpts{kind: btnSecondary, small: true, icon: iconPlus}).Clicked() {
-						a.detail.editEntries = append(a.detail.editEntries, entryForm{ID: uuid.NewString(), Enabled: true, CommandPick: commandPick("", a.savedCommands)})
-					}
-				})
-				ui.Text(c.Key("dc-targets-hint"), "保存配置后生效；执行动作时还可勾选本次操作的目标。").FontSize(11.5).TextColor(p.TextMuted)
-				})
 				})
 
 				// ===== 高级设置（折叠：Git 拉取与分支 / 插件步骤） =====
