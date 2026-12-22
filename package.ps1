@@ -12,6 +12,7 @@
     .\package.ps1 -NoOpen      # 结束后不自动打开 dist 文件夹
     .\package.ps1 -DryRun      # 只打印计划动作，不实际执行
     .\package.ps1 -Publish -Bump auto   # 构建打包并发布到 GitHub（版本已打 tag 时自动升 patch）
+    .\package.bat token        # 交互式修改并保存 GitHub Release Token（不构建不发布）
 
 .NOTES
   加 -Publish 即一键完成：构建打包 -> 提交代码 -> push -> tag -> GitHub Release。
@@ -45,7 +46,9 @@ param(
   [string]$Remote,      # 首次运行时设置 origin
   [string]$Repo,        # 覆盖 owner/name（默认从 origin 推导）
   [string]$Proxy,       # GitHub API 代理，如 http://127.0.0.1:7897
-  [switch]$NoProxy      # 强制直连 GitHub API
+  [switch]$NoProxy,     # 强制直连 GitHub API
+  [switch]$SetToken,    # 仅交互式修改并保存 GitHub Release Token（不构建不发布）
+  [switch]$Help         # 显示中文帮助
 )
 
 $ErrorActionPreference = 'Stop'
@@ -122,7 +125,82 @@ function Resolve-GoExe {
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Set-Location -Path $PSScriptRoot
+
+# ---------------------------------------------------------------- 帮助（package.bat help）
+if ($Help) {
+  Write-Host @'
+Deploy Toolkit 打包与一键发布脚本
+
+用法：
+  package.bat                         一键发布到 GitHub（自动版本 -> 构建 -> 打包 -> 提交 -> push -> tag -> Release）
+  package.bat local [选项]            仅本地打包：构建 + 整理 dist + 生成 zip，不提交、不推送、不发布
+  package.bat token                   修改并保存 GitHub Release Token（输入不显示，不构建、不发布）
+  package.bat help                    显示本帮助
+
+本地打包选项（与 package.bat local 搭配）：
+  -SkipBuild        跳过构建，复用 build 目录现有 exe
+  -NoZip            只整理 dist 目录，不生成 zip
+  -NoOpen           结束后不自动打开 dist 文件夹
+  -DryRun           只预览流程，不实际执行
+
+发布选项：
+  -Publish          启用发布流程（直接传参给 package.ps1 时需要显式加上）
+  -Bump <策略>      发布前版本号策略：auto（默认，版本已打 tag 时自动升 patch）
+                    | none（保持当前版本，重发时覆盖同名 Release 资产）
+                    | patch | minor | major
+  -Message <文本>   自定义 commit message（默认 Release v<版本>）
+  -NoCommit         不提交源码改动
+  -NoPush           不推送分支
+  -NoTag            不创建、不推送 tag
+  -NoRelease        不创建 GitHub Release
+  -Draft            将 GitHub Release 创建为草稿
+  -Remote <URL>     首次运行设置 origin 仓库地址
+  -Repo <owner/name> 覆盖 GitHub 仓库（默认从 origin 推导）
+  -Proxy <URL>      GitHub API 代理，例如 http://127.0.0.1:7897
+  -NoProxy          强制直连 GitHub API
+
+Token 读取顺序：
+  GITHUB_TOKEN 环境变量 -> GH_TOKEN 环境变量 -> gh auth token -> ~/.github-release-token
+  首次发布时按提示输入即可；之后可用 `package.bat token` 修改。
+
+常用示例：
+  package.bat                         直接一键发布当前版本（有 tag 则自动升 patch）
+  package.bat local                   只打包，不发布到 GitHub
+  package.bat local -SkipBuild -NoOpen
+  package.bat -DryRun -Publish -Bump auto    预览发布流程
+  package.bat -Publish -Bump patch           强制升级 patch 版本后发布
+  package.bat -Publish -Bump none            重发当前版本并替换 Release 资产
+  package.bat token                   修改已保存的 GitHub Token
+'@ | Write-Host
+  exit 0
+}
+
 $IsGitRepo = Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git')
+$TokenFilePath = Join-Path $env:USERPROFILE '.github-release-token'
+
+# ---------------------------------------------------------------- 修改 GitHub Token（package.bat token）
+if ($SetToken) {
+  if ($env:GITHUB_TOKEN -or $env:GH_TOKEN) {
+    Warn '当前终端已设置 GITHUB_TOKEN/GH_TOKEN，发布时会优先使用环境变量；这里保存的文件仅在未设置环境变量时生效。'
+  }
+  $newToken = $null
+  if ([Console]::IsInputRedirected) {
+    $newToken = [Console]::In.ReadLine()
+  } else {
+    $sec = Read-Host '请输入新的 GitHub token（输入不显示）' -AsSecureString
+    $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try { $newToken = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+  }
+  if ($newToken) { $newToken = $newToken.Trim() }
+  if (-not $newToken) { Stop2 'Token 不能为空，未修改' }
+  if ($newToken -match '\s') { Stop2 'Token 中不应包含空白字符，未修改' }
+  [IO.File]::WriteAllText($TokenFilePath, $newToken, [Text.Encoding]::ASCII)
+  $masked = if ($newToken.Length -gt 8) { $newToken.Substring(0, 4) + '...' + $newToken.Substring($newToken.Length - 4) } else { '****' }
+  Ok "GitHub Token 已更新：$masked"
+  Ok "保存位置：$TokenFilePath"
+  exit 0
+}
 
 # ---------------------------------------------------------------- 0. 工具链与环境
 $GoExe = Resolve-GoExe
@@ -353,8 +431,7 @@ if ($Publish) {
         if ($LASTEXITCODE -eq 0 -and $ghToken) { $token = $ghToken }
       }
     }
-    $tokenFile = Join-Path $env:USERPROFILE '.github-release-token'
-    if (-not $token -and (Test-Path -LiteralPath $tokenFile)) { $token = (Get-Content -LiteralPath $tokenFile -Raw).Trim() }
+    if (-not $token -and (Test-Path -LiteralPath $TokenFilePath)) { $token = (Get-Content -LiteralPath $TokenFilePath -Raw).Trim() }
     if (-not $token -and [Environment]::UserInteractive) {
       Write-Host ''
       $sec = Read-Host '请输入有 repo 权限的 GitHub token（输入不显示）' -AsSecureString
@@ -362,8 +439,9 @@ if ($Publish) {
       $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)
       [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)
       if ($token) {
-        Set-Content -Path $tokenFile -Value $token -Encoding Ascii
-        Ok "Token 已保存到 $tokenFile（下次免输入）"
+        $token = $token.Trim()
+        [IO.File]::WriteAllText($TokenFilePath, $token, [Text.Encoding]::ASCII)
+        Ok "Token 已保存到 $TokenFilePath（下次免输入）"
       }
     }
     if (-not $token) { Stop2 '没有 GitHub token，Release 未创建。代码与 tag 已推送；设置 GITHUB_TOKEN 后可重跑并加 -NoCommit -NoPush -NoTag' }

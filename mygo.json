@@ -2,7 +2,7 @@
   "name": "Deploy Toolkit",
   "identifier": "com.deploytoolkit.app",
   "publisher": "itaotaojy",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "main": "./cmd/toolkit",
   "out": "build"
 }
