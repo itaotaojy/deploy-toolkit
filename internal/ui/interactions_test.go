@@ -318,6 +318,74 @@ func TestLogInteractions(t *testing.T) {
 	}
 }
 
+// TestHistoryViewLogStaysInHistoryTab 历史页签点击「查看日志」应在当前页签内联展示日志，不跳转到运行页签。
+func TestHistoryViewLogStaysInHistoryTab(t *testing.T) {
+	app := newInteractionApp(t)
+	var cfg model.DeployConfig
+	for _, c := range app.configs {
+		if c.ID == "cfg-alpha" {
+			cfg = c
+		}
+	}
+	app.openDetail(cfg)
+	app.detail.tab = 3
+	rid := ""
+	for _, r := range app.detail.runs {
+		if r.ConfigID == "cfg-alpha" {
+			rid = r.ID
+			break
+		}
+	}
+	if rid == "" {
+		t.Fatal("测试前置：cfg-alpha 应有运行记录")
+	}
+	app.mu.Lock()
+	app.logs[rid] = []logLine{{Text: "HISTORY INLINE LOG", Level: events.LevelInfo}}
+	app.logLoaded[rid] = true
+	app.mu.Unlock()
+	beforeRunID := app.detail.runID
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.Frame()
+	if err := tt.Click("查看日志"); err != nil {
+		t.Fatalf("click 查看日志: %v", err)
+	}
+	tt.Frame()
+	if app.detail.tab != 3 {
+		t.Fatalf("点击历史查看日志后 tab=%d，期望仍为历史页签 3", app.detail.tab)
+	}
+	if app.detail.histRunID != rid {
+		t.Fatalf("histRunID=%q，期望 %q", app.detail.histRunID, rid)
+	}
+	if app.detail.runID != beforeRunID {
+		t.Fatalf("历史内联查看日志不应改动运行页签 runID：%q -> %q", beforeRunID, app.detail.runID)
+	}
+	for _, want := range []string{"运行日志", "HISTORY INLINE LOG", "收起日志"} {
+		if !tt.HasText(want) {
+			t.Fatalf("历史页内联日志缺少文本 %q；文本: %v", want, tt.Texts())
+		}
+	}
+
+	// 运行中的历史记录日志应实时追加显示
+	app.apply(events.DeployLog{RunID: rid, Line: "HISTORY LIVE APPEND", Level: events.LevelInfo})
+	tt.Frame()
+	if !tt.HasText("HISTORY LIVE APPEND") {
+		t.Fatalf("历史内联日志未实时追加；文本: %v", tt.Texts())
+	}
+
+	// 再次点击「收起日志」：留在历史页签，仅收起日志面板
+	if err := tt.Click("收起日志"); err != nil {
+		t.Fatalf("click 收起日志: %v", err)
+	}
+	tt.Frame()
+	if app.detail.tab != 3 || app.detail.histRunID != "" {
+		t.Fatalf("收起日志后 tab=%d histRunID=%q，期望 3/空", app.detail.tab, app.detail.histRunID)
+	}
+	if tt.HasText("HISTORY INLINE LOG") {
+		t.Fatalf("收起后不应再显示内联日志")
+	}
+}
+
 // TestViewDeployLogSwitchesToActiveRun 用户停留在同配置的历史运行日志上时，点击「部署过程」应立即切到正在运行的任务日志。
 func TestViewDeployLogSwitchesToActiveRun(t *testing.T) {
 	app := newInteractionApp(t)

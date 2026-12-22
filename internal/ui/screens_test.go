@@ -1067,6 +1067,38 @@ func TestScreens(t *testing.T) {
 			app.openDetail(app.configs[0])
 			app.detail.tab = 3
 		})
+		shot("detail-history-log-"+mode.suffix, mode.dark, func() {
+			app.navTab = 0
+			app.openDetail(app.configs[0])
+			app.detail.tab = 3
+			rid := ""
+			for _, r := range app.detail.runs {
+				if r.ConfigID == app.detail.cfg.ID {
+					rid = r.ID
+					break
+				}
+			}
+			if rid == "" {
+				rid = app.detail.runID
+			}
+			app.mu.Lock()
+			if rid != "" && len(app.logs[rid]) == 0 {
+				app.logs[rid] = []logLine{
+					{Text: "[16:01:02] ▶ 开始部署 cmdb（触发方式：手动）", Level: events.LevelInfo},
+					{Text: "[16:01:02] [1/5] 本地构建：mvn clean package -DskipTests", Level: events.LevelInfo},
+					{Text: "[16:01:18] [WARN] 未找到 target/classes 下的静态资源，跳过压缩", Level: events.LevelWarn},
+					{Text: "[16:01:42] 构建完成，产物 target/cmdb-1.4.2.jar（48.6 MB）", Level: events.LevelSuccess},
+					{Text: "[16:01:43] [2/5] 上传产物 → 145.170.38.218:/opt/app/cmdb", Level: events.LevelInfo},
+					{Text: "[16:01:44] [ERROR] 主机 145.170.39.63 上传失败：connection reset by peer", Level: events.LevelError},
+					{Text: "[16:01:45] [3/5] 执行远程命令：systemctl restart cmdb", Level: events.LevelInfo},
+					{Text: "[16:01:52] ✔ 部署成功，用时 50.2s", Level: events.LevelSuccess},
+				}
+				app.logLoaded[rid] = true
+			}
+			app.mu.Unlock()
+			app.detail.histRunID = rid
+			app.detail.histLogList.ScrollToEnd()
+		})
 		shot("detail-sched-"+mode.suffix, mode.dark, func() {
 			app.navTab = 0
 			app.openDetail(app.configs[0])

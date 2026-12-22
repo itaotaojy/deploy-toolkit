@@ -41,6 +41,10 @@ type detailState struct {
 	runs       []model.DeployRun     // 全局运行记录（按 started_at 倒序，渲染时按 cfg.ID 过滤）
 	schedules  []model.Schedule      // 全局定时任务（渲染时按 cfg.ID 过滤）
 
+	// 「历史」页签内联日志：不切换页签，直接在当前页签内查看所选运行记录
+	histRunID   string       // 历史页签当前展开日志的运行 ID（空=未展开）
+	histLogList ui.ListState // 历史页签日志列表滚动状态
+
 	// 执行操作栏
 	runID     string // 日志页当前查看的运行 ID（默认最近一次/正在运行的）
 	skipBuild bool   // “跳过构建”勾选：点「部署」时传给 StartDeployCmd
@@ -1789,7 +1793,7 @@ func runDurationText(start, finish string) string {
 	return fmt.Sprintf("%d 小时 %02d 分", int(d.Hours()), int(d.Minutes())%60)
 }
 
-// detailHistoryTab “历史”页签：该配置的运行记录，可查看日志或删除记录。
+// detailHistoryTab “历史”页签：该配置的运行记录，可在当前页签内联查看日志或删除记录。
 func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 	cfg := a.detail.cfg
 	// 过滤出当前配置的运行记录（保持 started_at 倒序）
@@ -1799,11 +1803,28 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			runs = append(runs, r)
 		}
 	}
+	// 选中的历史运行若已被删除/切换配置则自动收起日志面板
+	if a.detail.histRunID != "" {
+		found := false
+		for _, r := range runs {
+			if r.ID == a.detail.histRunID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			a.detail.histRunID = ""
+		}
+	}
 
 	ui.Column(c.Key("detail-history")).Grow(1).FillWidth().Gap(12).Children(func() {
 		ui.Row(c.Key("hist-head")).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c.Key("hist-title"), "运行历史").FontSize(14.5).Bold().TextColor(p.Text)
 			chip(c, "hist-count", strconv.Itoa(len(runs))+" 条", p.TextSecondary, p.NeutralSoft, false)
+			ui.Box(c.Key("hist-head-sp")).Grow(1)
+			if a.detail.histRunID == "" {
+				ui.Text(c.Key("hist-head-tip"), "点击「查看日志」在当前页签内展开").FontSize(11.5).TextColor(p.TextMuted)
+			}
 		})
 
 		if len(runs) == 0 {
@@ -1812,14 +1833,18 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 		}
 
 		a.runList.FollowEnd = false
-		ui.List(c.Key("run-list"), &a.runList, len(runs), func(i int) {
+		runList := ui.List(c.Key("run-list"), &a.runList, len(runs), func(i int) {
 			r := runs[i]
 			hosts := parseRunSummary(r.Summary)
 			duration := runDurationText(r.StartedAt, r.FinishedAt)
+			selected := a.detail.histRunID == r.ID
 			// 外层包裹容器用于在虚拟列表项之间留出间距
 			wrap := ui.Column(c.Key("run-wrap-"+r.ID)).FillWidth().Padding(0, 0, 8, 0)
 			wrap.Children(func() {
 				card := p.cardInteractive(ui.Column(c.Key("run-"+r.ID))).FillWidth().Gap(8).Padding(12, 14)
+				if selected {
+					card.BorderColor(p.AccentBorder).Background(p.AccentSoft)
+				}
 				card.Children(func() {
 					// 第一行：状态 · 触发 · 编号 · 耗时 · 操作
 					ui.Row(c.Key("run-top-" + r.ID)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
@@ -1830,13 +1855,24 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 						if duration != "" {
 							ui.Text(c.Key("run-dur-"+r.ID), duration).FontSize(12).TextColor(p.TextSecondary).SingleLine()
 						}
-						if appBtn(c, p, "run-view-"+r.ID, "查看日志", btnOpts{kind: btnSecondary, small: true}).Clicked() {
-							a.loadRunLog(r.ID)
-							a.detail.runID = r.ID
-							a.detail.tab = 0
-							a.detail.pickerOpen = false
-							a.detail.logCfgOpen = false
-							a.selectLogView(0)
+						viewLabel := "查看日志"
+						if selected {
+							viewLabel = "收起日志"
+						}
+						if appBtn(c, p, "run-view-"+r.ID, viewLabel, btnOpts{kind: btnSecondary, small: true}).Clicked() {
+							if selected {
+								a.detail.histRunID = ""
+							} else {
+								a.mu.Lock()
+								if len(a.logs[r.ID]) == 0 {
+									// 之前可能被清屏/尚未落盘：允许从日志文件重新读取
+									delete(a.logLoaded, r.ID)
+								}
+								a.mu.Unlock()
+								a.loadRunLog(r.ID)
+								a.detail.histRunID = r.ID
+								a.detail.histLogList.ScrollToEnd()
+							}
 						}
 						if appBtn(c, p, "run-del-"+r.ID, "删除", btnOpts{kind: btnDanger, small: true, icon: iconTrash}).Clicked() {
 							if err := a.store.DeleteRun(r.ID); err != nil {
@@ -1844,6 +1880,9 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 							} else {
 								if a.detail.runID == r.ID {
 									a.detail.runID = ""
+								}
+								if a.detail.histRunID == r.ID {
+									a.detail.histRunID = ""
 								}
 								a.refreshDetailData()
 								a.reloadSnapshots()
@@ -1889,7 +1928,61 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 					}
 				})
 			})
-		}).Grow(1).FillWidth()
+		})
+		if a.detail.histRunID != "" {
+			// 展开日志时列表固定为可滚动的紧凑高度，日志面板紧跟其下，保持同一页签内上下文
+			runList = runList.Height(200).Shrink(0)
+		} else {
+			runList = runList.Grow(1)
+		}
+		runList.FillWidth()
+
+		if a.detail.histRunID != "" {
+			status := "success"
+			for _, r := range runs {
+				if r.ID == a.detail.histRunID {
+					status = r.Status
+					break
+				}
+			}
+			a.detailHistoryLogPanel(c, t, p, a.detail.histRunID, status)
+		}
+	})
+}
+
+// detailHistoryLogPanel 「历史」页签内联日志面板：展示所选运行记录的部署日志，支持滚动与实时追加。
+func (a *App) detailHistoryLogPanel(c *ui.Context, t *ui.Theme, p appPalette, runID, status string) {
+	panel := ui.Column(c.Key("hist-log-panel")).FillWidth().Grow(1).Gap(8).Padding(12, 14).Background(p.Surface).Border(1, p.Border).Radius(12)
+	panel.Children(func() {
+		ui.Row(c.Key("hist-log-head")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Icon(c, iconTerminal).FontSize(14).TextColor(p.AccentTextSoft).Shrink(0)
+			ui.Text(c.Key("hist-log-title"), "运行日志").FontSize(13).Bold().TextColor(p.Text)
+			ui.Text(c.Key("hist-log-runid"), "run "+shortID(runID)).Font("monospace").FontSize(11.5).TextColor(p.TextMuted)
+			a.statusBadge(c, "hist-log-badge-"+runID, status, "")
+			ui.Box(c.Key("hist-log-sp")).Grow(1)
+			if appBtn(c, p, "hist-log-close", "收起", btnOpts{kind: btnGhost, small: true, tip: "收起当前历史运行日志"}).Clicked() {
+				a.detail.histRunID = ""
+			}
+		})
+
+		a.mu.Lock()
+		lines := append([]logLine(nil), a.logs[runID]...)
+		a.mu.Unlock()
+		if len(lines) == 0 {
+			empty := p.inset(ui.Row(c.Key("hist-log-empty"))).FillWidth().Grow(1).AlignItems(ui.Center).Justify(ui.Center)
+			empty.Children(func() {
+				ui.Text(c.Key("hist-log-empty-text"), "该次运行暂无日志输出").FontSize(12.5).TextColor(p.TextMuted)
+			})
+			return
+		}
+		a.detail.histLogList.FollowEnd = status == "running"
+		p.inset(ui.List(c.Key("hist-log-list"), &a.detail.histLogList, len(lines), func(i int) {
+			l := lines[i]
+			col := levelColor(t, l.Level)
+			ui.Row(c.Key("hl-"+strconv.Itoa(i))).Padding(1, 8).Children(func() {
+				ui.Text(c.Key("hl-text-"+strconv.Itoa(i)), l.Text).FontSize(12).Font("monospace").TextColor(col).SingleLine()
+			})
+		})).Grow(1).FillWidth().Background(p.Inset).Border(1, p.Border).Radius(10).Padding(8, 6)
 	})
 }
 
