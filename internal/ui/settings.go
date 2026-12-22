@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -216,6 +217,8 @@ func (a *App) appearanceCard(c *ui.Context, p appPalette) {
 // 只在首次打开设置页或点击“刷新日志”时读盘，避免每帧都读文件。
 func (a *App) reloadAppLogPreview() {
 	a.appLogLoaded = true
+	a.appLogLastCopied = ""
+	a.appLogCopied = ""
 	logDir := filepath.Join(a.be.Deps.DataDir, "logs")
 	data, err := os.ReadFile(filepath.Join(logDir, "dtk.log"))
 	if err != nil {
@@ -301,19 +304,76 @@ func (a *App) appLogCard(c *ui.Context, p appPalette) {
 				FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 		}
 
-		// 日志预览区：只读等宽字体，最多 240 高度可滚动
-		preview := p.inset(ui.Scroll(c.Key("applog-scroll"))).FillWidth().Height(230).Padding(10, 12).Gap(1)
+		// 日志预览区：拖动鼠标可选中文/英文日志，选中后自动复制到剪贴板
+		preview := p.inset(ui.Scroll(c.Key("applog-scroll"))).FillWidth().Height(230)
 		preview.Children(func() {
-			if len(lines) == 0 {
-				ui.Text(c.Key("applog-empty"), "dtk.log 暂无日志记录。").FontSize(12).TextColor(p.TextMuted).Padding(4)
-				return
+			linesCol := ui.Column(c.Key("applog-preview")).FillWidth().Padding(10, 12).Gap(1).Selectable().SelectionColor(p.Accent.Alpha(0.28))
+			linesCol.Children(func() {
+				if len(lines) == 0 {
+					ui.Text(c.Key("applog-empty"), "dtk.log 暂无日志记录。").FontSize(12).TextColor(p.TextMuted).Padding(4)
+					return
+				}
+				for i, line := range lines {
+					ui.Text(c.Key("applog-line-"+strconv.Itoa(i)), line).FontSize(11.5).Font("monospace").
+						TextColor(appLogLineColor(p, line)).SingleLine()
+				}
+			})
+			a.autoCopyAppLogSelection(c, linesCol)
+		})
+
+		// 选择提示 / 自动复制状态
+		ui.Row(c.Key("applog-sel-hint-row")).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Icon(c, iconCopy).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
+			hintText := "按住鼠标拖动选择日志文本，松开后自动复制到剪贴板（也可 Ctrl+C 复制、Ctrl+A 全选）。"
+			if a.appLogCopied != "" {
+				hintText = fmt.Sprintf("已自动复制 %d 个字符到剪贴板，可直接粘贴。", utf8.RuneCountInString(a.appLogCopied))
 			}
-			for i, line := range lines {
-				ui.Text(c.Key("applog-line-"+strconv.Itoa(i)), line).FontSize(11.5).Font("monospace").
-					TextColor(appLogLineColor(p, line)).SingleLine()
+			ui.Text(c.Key("applog-sel-hint"), hintText).FontSize(11.5).TextColor(p.TextMuted).Grow(1)
+			if a.appLogCopied != "" {
+				chip(c, "applog-copied-chip", "已复制", p.SuccessText, p.SuccessSoft, true)
 			}
 		})
 	})
+}
+
+// autoCopyAppLogSelection 读取日志选择区当前选中的文本；内容变化且非空时写入剪贴板。
+// 选区清空后重置去重标记，便于再次选择同一段日志时重新复制。
+func (a *App) autoCopyAppLogSelection(c *ui.Context, preview ui.Element) {
+	selected := selectedAppLogText(preview.SelectedTexts())
+	if selected == "" {
+		a.appLogLastCopied = ""
+		a.appLogCopied = ""
+		return
+	}
+	if selected == a.appLogLastCopied {
+		return
+	}
+	c.WriteClipboard(selected)
+	a.appLogLastCopied = selected
+	a.appLogCopied = selected
+}
+
+// selectedAppLogText 把 mygo 选区片段拼成纯文本（多行按行拼接）。
+func selectedAppLogText(parts []ui.SelectedText) string {
+	var sb strings.Builder
+	for i, part := range parts {
+		runes := []rune(part.Text)
+		start, end := part.Start, part.End
+		if start < 0 {
+			start = 0
+		}
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if start > end {
+			start = end
+		}
+		if i > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(string(runes[start:end]))
+	}
+	return sb.String()
 }
 
 // updateCard “版本更新”卡片：显示当前版本，提供检查更新 / 下载更新。

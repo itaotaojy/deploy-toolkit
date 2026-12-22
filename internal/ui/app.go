@@ -202,8 +202,10 @@ type App struct {
 	upd updateState
 
 	// ---------- 设置页“软件运行日志”预览状态（仅主线程读写） ----------
-	appLogLoaded bool     // 是否已读取过 logs/dtk.log 末尾内容
-	appLogLines  []string // logs/dtk.log 末尾最近 200 行（展示用）
+	appLogLoaded     bool     // 是否已读取过 logs/dtk.log 末尾内容
+	appLogLines      []string // logs/dtk.log 末尾最近 200 行（展示用）
+	appLogLastCopied string   // 上一次自动复制到剪贴板的选区文本（用于去重）
+	appLogCopied     string   // 当前选区已自动复制的文本（空=无选区）
 
 	// ---------- 设置页“通知渠道”状态（仅主线程读写） ----------
 	notifyChLoaded     bool                  // 是否已从存储加载过渠道列表
