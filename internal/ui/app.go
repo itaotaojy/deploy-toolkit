@@ -63,16 +63,16 @@ type App struct {
 	queue    []func()    // 待主线程执行的任务队列
 
 	// ---------- 顶部导航与页面切换 ----------
-	navTab      int      // 顶部页签：0=部署 1=主机 2=插件（旧入口，保留兼容）3=设置
-	settingsTab int      // 设置页子页签：0=通用 1=扩展 2=通知 3=集成 4=维护
-	scene       viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
-	cfgFilter   string   // 部署配置页状态筛选：""=全部 running success fail idle
-	cfgSearch   string   // 部署配置页搜索关键字（按配置名 / 项目路径过滤）
-	homeMoreOpen   bool  // 首页「⋯」更多菜单（导入 / 导出配置）
-	hostsMoreOpen  bool  // 主机页「更多」菜单（导入 / 导出主机或命令）
-	detailMoreOpen bool  // 配置页信息卡「更多」菜单（删除配置）
-	delCfgConfirm  bool  // 删除配置确认弹窗
-	taskDrawerOpen bool  // 右侧全局任务抽屉是否展开
+	navTab         int                       // 顶部页签：0=部署 1=主机 2=插件（旧入口，保留兼容）3=设置
+	settingsTab    int                       // 设置页子页签：0=通用 1=扩展 2=通知 3=集成 4=维护
+	scene          viewMode                  // 部署配置页的展示方式：卡片（默认）/ 列表
+	cfgFilter      string                    // 部署配置页状态筛选：""=全部 running success fail idle
+	cfgSearch      string                    // 部署配置页搜索关键字（按配置名 / 项目路径过滤）
+	homeMoreOpen   bool                      // 首页「⋯」更多菜单（导入 / 导出配置）
+	hostsMoreOpen  bool                      // 主机页「更多」菜单（导入 / 导出主机或命令）
+	detailMoreOpen bool                      // 配置页信息卡「更多」菜单（删除配置）
+	delCfgConfirm  bool                      // 删除配置确认弹窗
+	taskDrawerOpen bool                      // 右侧全局任务抽屉是否展开
 	runStages      map[string]map[string]int // runID -> 阶段(BUILD/UPLOAD/EXEC/HEALTH) -> 0 进行中 / 1 完成 / 2 失败
 	wizard         newConfigWizardState      // 新建配置 3 步向导状态
 
@@ -152,15 +152,14 @@ type App struct {
 	jdkSeq  int // 行内稳定控件 ID 分配器（仅 UI 运行期）
 
 	// ---------- 托盘与退出（T-S-08，仅主线程读写；trayAvailable 供截图测试预置） ----------
-	setCloseAction string           // 关闭窗口行为：tray=最小化到托盘（默认） quit=退出应用
-	schedPaused    bool             // 定时任务全局暂停（与设置 scheduler_paused 同步）
-	tray           *mygo.Tray       // 托盘图标（Run 就绪后创建；nil=不可用）
-	trayAvailable  bool             // 托盘是否可用（创建成功；不可用时关闭窗口退化为退出）
-	trayRunAll     []trayRunAllItem // 「立即执行全部」确认弹窗的配置列表
-	exitRunning    []string         // 退出确认弹窗打开时的运行中配置名（最多 4 个）
-	exitTotal      int              // 退出确认弹窗打开时的运行中任务总数
-	trayModal      string           // "" | exit | runall
-	quitting       bool             // 已确认退出：放行窗口关闭并结束事件循环
+	setCloseAction string     // 关闭窗口行为：tray=最小化到托盘（默认） quit=退出应用
+	schedPaused    bool       // 定时任务全局暂停（与设置 scheduler_paused 同步）
+	tray           *mygo.Tray // 托盘图标（Run 就绪后创建；nil=不可用）
+	trayAvailable  bool       // 托盘是否可用（创建成功；不可用时关闭窗口退化为退出）
+	exitRunning    []string   // 退出确认弹窗打开时的运行中配置名（最多 4 个）
+	exitTotal      int        // 退出确认弹窗打开时的运行中任务总数
+	trayModal      string     // "" | exit | about
+	quitting       bool       // 已确认退出：放行窗口关闭并结束事件循环
 
 	// ---------- 设置页「后台服务」状态（受 a.mu 保护，由 ServiceStatusResult / ServiceActionResult 更新） ----------
 	svcLoaded    bool               // 是否已收到过一次状态查询结果
@@ -182,18 +181,18 @@ type App struct {
 	svcPurge     bool               // 卸载确认弹窗：同时删除数据目录
 
 	// ---------- 主机管理内联编辑表单 ----------
-	editingHost bool
-	hf          hostForm
-	hostTags    []string // 主机标签库（持久化在 settings.host_tags）
-	hfTagAddOpen bool    // 表单：是否展开「新增标签」输入行
-	hfNewTag     string  // 表单：「新增标签」输入内容
-	hfShowPw    bool     // 表单：密码是否明文显示（眼睛按钮切换）
-	hfShowPh    bool   // 表单：私钥口令是否明文显示
-	hfTesting   bool   // 表单：“测试连接”是否进行中
-	hfTestDone  bool   // 表单：是否已有一次测试结果（用于展示内联结果）
-	hfTestOK    bool   // 表单：最近一次测试是否通过
-	hfTestMsg   string // 表单：最近一次测试结果文案
-	hfTestSig   string // 表单：发起测试时的表单签名（字段改动后旧结果自动视为过期）
+	editingHost  bool
+	hf           hostForm
+	hostTags     []string // 主机标签库（持久化在 settings.host_tags）
+	hfTagAddOpen bool     // 表单：是否展开「新增标签」输入行
+	hfNewTag     string   // 表单：「新增标签」输入内容
+	hfShowPw     bool     // 表单：密码是否明文显示（眼睛按钮切换）
+	hfShowPh     bool     // 表单：私钥口令是否明文显示
+	hfTesting    bool     // 表单：“测试连接”是否进行中
+	hfTestDone   bool     // 表单：是否已有一次测试结果（用于展示内联结果）
+	hfTestOK     bool     // 表单：最近一次测试是否通过
+	hfTestMsg    string   // 表单：最近一次测试结果文案
+	hfTestSig    string   // 表单：发起测试时的表单签名（字段改动后旧结果自动视为过期）
 
 	// ---------- 部署配置详情页状态 ----------
 	detailOpen bool        // 是否正在显示详情页（部署配置页签内）

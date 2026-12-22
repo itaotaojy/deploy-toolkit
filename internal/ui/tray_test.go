@@ -7,31 +7,34 @@ import (
 	"testing"
 
 	"deploy-toolkit-go/internal/events"
-	"deploy-toolkit-go/internal/model"
 )
 
-// TestBuildTrayMenuSpec 托盘菜单描述：项顺序、复选项与分隔线符合设计。
+// TestBuildTrayMenuSpec 托盘菜单描述：状态分组、动态运行中任务项、禁用态与分隔线符合设计。
 func TestBuildTrayMenuSpec(t *testing.T) {
-	wantLabels := []string{"打开主窗口", "暂停定时任务", "部署全部…", "退出"}
-	wantActions := []trayAction{trayActShow, trayActTogglePause, trayActRunAll, trayActQuit}
-	for _, paused := range []bool{false, true} {
-		spec := buildTrayMenuSpec(paused)
-		if len(spec) != len(wantLabels) {
-			t.Fatalf("paused=%v: 菜单项数量 = %d，期望 %d", paused, len(spec), len(wantLabels))
+	wantLabels := []string{"打开主窗口", "暂无运行中任务", "打开日志目录", "打开数据目录", "设置…", "关于 Deploy Toolkit…", "检查更新…", "退出"}
+	wantActions := []trayAction{trayActShow, trayActRunningTasks, trayActOpenLogs, trayActOpenData, trayActSettings, trayActAbout, trayActCheckUpdates, trayActQuit}
+	spec := buildTrayMenuSpec(0)
+	if len(spec) != len(wantLabels) {
+		t.Fatalf("菜单项数量 = %d，期望 %d", len(spec), len(wantLabels))
+	}
+	for i := range spec {
+		if spec[i].Label != wantLabels[i] || spec[i].Action != wantActions[i] {
+			t.Errorf("第 %d 项 = %q/%v，期望 %q/%v", i, spec[i].Label, spec[i].Action, wantLabels[i], wantActions[i])
 		}
-		for i := range spec {
-			if spec[i].Label != wantLabels[i] || spec[i].Action != wantActions[i] {
-				t.Errorf("paused=%v: 第 %d 项 = %q/%v，期望 %q/%v", paused, i, spec[i].Label, spec[i].Action, wantLabels[i], wantActions[i])
-			}
-			if spec[i].SepAfter != (i == 2) {
-				t.Errorf("paused=%v: 第 %d 项分隔线 = %v", paused, i, spec[i].SepAfter)
-			}
+		if spec[i].SepAfter != (i == 1 || i == 3 || i == 6) {
+			t.Errorf("第 %d 项分隔线 = %v", i, spec[i].SepAfter)
 		}
-		if !spec[1].Checkbox || spec[1].Checked != paused {
-			t.Errorf("paused=%v: 暂停项复选状态 = checkbox:%v checked:%v", paused, spec[1].Checkbox, spec[1].Checked)
-		}
-		if spec[0].Checkbox || spec[2].Checkbox || spec[3].Checkbox {
-			t.Errorf("paused=%v: 只有暂停项应为复选项", paused)
+	}
+	if !spec[1].Disabled {
+		t.Error("无运行中任务时「暂无运行中任务」应禁用")
+	}
+	spec = buildTrayMenuSpec(3)
+	if spec[1].Label != "运行中任务（3）" || spec[1].Disabled {
+		t.Errorf("运行中任务项 = %q disabled=%v，期望 运行中任务（3）/false", spec[1].Label, spec[1].Disabled)
+	}
+	for i, sp := range spec {
+		if i != 1 && sp.Disabled {
+			t.Errorf("第 %d 项不应禁用", i)
 		}
 	}
 }
@@ -90,7 +93,7 @@ func TestShouldMinimizeToTray(t *testing.T) {
 	}
 }
 
-// TestToggleSchedulerPaused 托盘「暂停定时任务」：状态持久化、发送后台命令、可再次恢复。
+// TestToggleSchedulerPaused 设置页「暂停全部定时任务」：状态持久化、发送后台命令、可再次恢复。
 func TestToggleSchedulerPaused(t *testing.T) {
 	app := newInteractionApp(t)
 	drainCmd := func() {
@@ -142,79 +145,52 @@ func TestToggleSchedulerPaused(t *testing.T) {
 	drainCmd()
 }
 
-// TestOpenTrayRunAll 「立即执行全部…」：无启用定时任务只 toast；多计划按配置去重并忽略停用计划。
-func TestOpenTrayRunAll(t *testing.T) {
-	app := newInteractionApp(t)
+// TestTrayActions 托盘菜单跳转：运行中任务、设置、关于、检查更新与无任务禁用。
+func TestTrayActions(t *testing.T) {
+	app := newInteractionApp(t) // 内置 activeRun: cfg-beta
 
-	app.openTrayRunAll()
-	if app.trayModal != "" {
-		t.Fatalf("无启用定时任务时不应打开弹窗，trayModal=%q", app.trayModal)
-	}
-	if app.toastText != "没有启用中的定时任务" {
-		t.Errorf("toast = %q，期望 没有启用中的定时任务", app.toastText)
+	// 运行中任务：展开右侧任务抽屉
+	app.onTrayAction(trayActRunningTasks)
+	if !app.taskDrawerOpen {
+		t.Fatal("运行中任务动作应展开任务抽屉")
 	}
 
-	scheds := []model.Schedule{
-		{ID: "s1", ConfigID: "cfg-alpha", Cron: "0 0 3 * * *", Enabled: true},
-		{ID: "s2", ConfigID: "cfg-alpha", Cron: "0 0 4 * * *", Enabled: true},
-		{ID: "s3", ConfigID: "cfg-beta", Cron: "0 0 5 * * *", Enabled: false},
-		{ID: "s4", ConfigID: "cfg-gamma", Cron: "0 0 6 * * *", Enabled: true},
+	// 设置：进入设置页「通用」
+	app.settingsTab = 3
+	app.onTrayAction(trayActSettings)
+	if app.navTab != 3 || app.settingsTab != 0 {
+		t.Fatalf("设置动作后 navTab=%d settingsTab=%d，期望 3/0", app.navTab, app.settingsTab)
 	}
-	for i := range scheds {
-		if err := app.store.UpsertSchedule(&scheds[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	app.openTrayRunAll()
-	if app.trayModal != "runall" {
-		t.Fatalf("trayModal = %q，期望 runall", app.trayModal)
-	}
-	if len(app.trayRunAll) != 2 {
-		t.Fatalf("去重后配置数 = %d，期望 2：%+v", len(app.trayRunAll), app.trayRunAll)
-	}
-	if app.trayRunAll[0].ID != "cfg-alpha" || app.trayRunAll[0].Name != "alpha" {
-		t.Errorf("第 1 项 = %+v，期望 cfg-alpha/alpha", app.trayRunAll[0])
-	}
-	if app.trayRunAll[1].ID != "cfg-gamma" || app.trayRunAll[1].Name != "gamma" {
-		t.Errorf("第 2 项 = %+v，期望 cfg-gamma/gamma", app.trayRunAll[1])
-	}
-}
 
-// TestConfirmTrayRunAll 确认立即执行：跳过运行中的配置，其余逐一发送 StartDeployCmd。
-func TestConfirmTrayRunAll(t *testing.T) {
-	app := newInteractionApp(t)
+	// 关于：本地弹窗
+	app.onTrayAction(trayActAbout)
+	if app.trayModal != "about" {
+		t.Fatalf("关于动作后 trayModal=%q，期望 about", app.trayModal)
+	}
+
+	// 检查更新：进入维护页并发送 CheckUpdatesCmd
 	for len(app.be.Cmd) > 0 {
 		<-app.be.Cmd
 	}
-	app.activeRun = map[string]string{"cfg-beta": "run-1"}
-	app.trayRunAll = []trayRunAllItem{
-		{ID: "cfg-alpha", Name: "alpha"},
-		{ID: "cfg-beta", Name: "beta"},
-		{ID: "cfg-gamma", Name: "gamma"},
+	app.onTrayAction(trayActCheckUpdates)
+	if app.navTab != 3 || app.settingsTab != 4 {
+		t.Fatalf("检查更新后 navTab=%d settingsTab=%d，期望 3/4", app.navTab, app.settingsTab)
 	}
-	app.trayModal = "runall"
-
-	app.confirmTrayRunAll()
-	if app.trayModal != "" || app.trayRunAll != nil {
-		t.Fatalf("确认后应关闭弹窗并清空列表：modal=%q list=%v", app.trayModal, app.trayRunAll)
-	}
-	var got []string
-loop:
-	for {
-		select {
-		case c := <-app.be.Cmd:
-			if cmd, ok := c.(*events.StartDeployCmd); ok {
-				got = append(got, cmd.ConfigID)
-			}
-		default:
-			break loop
+	select {
+	case c := <-app.be.Cmd:
+		if _, ok := c.(*events.CheckUpdatesCmd); !ok {
+			t.Fatalf("后台命令 = %#v，期望 CheckUpdatesCmd", c)
 		}
+	default:
+		t.Fatal("未发送 CheckUpdatesCmd")
 	}
-	if strings.Join(got, ",") != "cfg-alpha,cfg-gamma" {
-		t.Fatalf("触发的配置 = %v，期望 [cfg-alpha cfg-gamma]", got)
-	}
-	if app.toastText != "已触发 2 个配置的立即部署（跳过 1 个运行中）" {
-		t.Errorf("toast = %q", app.toastText)
+
+	// 无运行中任务：运行中任务动作不改变抽屉
+	app.taskDrawerOpen = false
+	app.activeRun = map[string]string{}
+	app.onTrayAction(trayActRunningTasks)
+	if app.taskDrawerOpen {
+		t.Fatal("无运行中任务时不应展开任务抽屉")
 	}
 }
 

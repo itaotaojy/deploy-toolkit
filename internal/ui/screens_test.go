@@ -730,6 +730,12 @@ func TestScreens(t *testing.T) {
 			app.detailPluginStepsCard(c, p)
 		})
 		// ---------- Iter 6：托盘与退出（T-S-08） ----------
+		shotView("settings-scheduler-pause-"+mode.suffix, mode.dark, 1120, 220, func(c *ui.Context) {
+			setSvc("not_installed", "unknown", 0, false, "")
+			app.schedPaused = false
+			_, p := app.theme(c)
+			app.schedulerPauseCard(c, p)
+		})
 		shotView("settings-close-behavior-"+mode.suffix, mode.dark, 1120, 240, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.setCloseAction = "tray"
@@ -745,15 +751,10 @@ func TestScreens(t *testing.T) {
 			_, p := app.theme(c)
 			app.trayModals(c, p)
 		})
-		shotView("tray-runall-modal-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
+		shotView("tray-about-modal-"+mode.suffix, mode.dark, 1360, 860, func(c *ui.Context) {
 			setSvc("not_installed", "unknown", 0, false, "")
 			app.trayAvailable = true
-			app.trayRunAll = []trayRunAllItem{
-				{ID: "cfg-cmdb", Name: "cmdb"},
-				{ID: "cfg-monitor", Name: "monitor"},
-				{ID: "cfg-data", Name: "data-tianmen"},
-			}
-			app.trayModal = "runall"
+			app.trayModal = "about"
 			_, p := app.theme(c)
 			app.trayModals(c, p)
 		})
@@ -762,7 +763,6 @@ func TestScreens(t *testing.T) {
 		app.trayAvailable = false
 		app.exitRunning = nil
 		app.exitTotal = 0
-		app.trayRunAll = nil
 		app.setCloseAction = "tray"
 
 		// ---------- Iter 7：通知发送策略（T-N-09） ----------

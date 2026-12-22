@@ -73,6 +73,7 @@ func (a *App) settingsPage(c *ui.Context) {
 				case 4:
 					// ========== 维护 ==========
 					a.serviceCard(c, p)
+					a.schedulerPauseCard(c, p)
 					a.closeBehaviorCard(c, p)
 					a.updateCard(c, p)
 					a.appLogCard(c, p)

@@ -1,6 +1,6 @@
 // tray.go 托盘模式与退出流程（T-S-08）。
 //
-//	托盘图标：点击弹出菜单（打开主窗口 / 暂停定时任务 / 立即执行全部… / 退出）；
+//	托盘图标：点击弹出菜单（打开主窗口 / 运行中任务 / 打开日志·数据目录 / 设置 / 关于 / 检查更新 / 退出）；
 //	关闭拦截：close_action=tray 且托盘可用时隐藏主窗口继续运行，否则走退出流程；
 //	退出确认：有运行中任务时不直接退出，弹出确认弹窗（取消 / 最小化到托盘 / 仍然退出）；
 //	单实例：再次启动只唤起已运行实例的主窗口，不新开进程。
@@ -12,6 +12,8 @@ import (
 	"image"
 	"image/png"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 
 	"github.com/egoist/mygo"
@@ -24,33 +26,41 @@ import (
 type trayAction int
 
 const (
-	trayActShow        trayAction = iota // 打开主窗口
-	trayActTogglePause                   // 暂停/恢复定时任务（复选）
-	trayActRunAll                        // 立即执行全部…
-	trayActQuit                          // 退出
+	trayActShow         trayAction = iota // 打开主窗口
+	trayActRunningTasks                   // 查看运行中任务（展开右侧任务抽屉）
+	trayActOpenLogs                       // 打开日志目录
+	trayActOpenData                       // 打开数据目录
+	trayActSettings                       // 打开设置页
+	trayActAbout                          // 本地「关于 Deploy Toolkit」弹窗
+	trayActCheckUpdates                   // 打开维护页并检查更新
+	trayActQuit                           // 退出
 )
-
-// trayRunAllItem 「立即执行全部」确认弹窗中的一条配置（启用定时任务去重后）。
-type trayRunAllItem struct {
-	ID   string
-	Name string
-}
 
 // trayMenuSpec 托盘菜单描述（纯数据，便于单测）。
 type trayMenuSpec struct {
 	Action   trayAction
 	Label    string
-	Checkbox bool
-	Checked  bool
+	Disabled bool
 	SepAfter bool
 }
 
-// buildTrayMenuSpec 按当前暂停状态生成托盘菜单描述。
-func buildTrayMenuSpec(paused bool) []trayMenuSpec {
+// buildTrayMenuSpec 按当前运行中任务数生成托盘菜单描述。
+// 托盘只提供状态查看、页面跳转与目录打开，不再放批量部署与全局暂停等高风险/低频操作。
+func buildTrayMenuSpec(running int) []trayMenuSpec {
+	runLabel := "暂无运行中任务"
+	runDisabled := true
+	if running > 0 {
+		runLabel = fmt.Sprintf("运行中任务（%d）", running)
+		runDisabled = false
+	}
 	return []trayMenuSpec{
 		{Action: trayActShow, Label: "打开主窗口"},
-		{Action: trayActTogglePause, Label: "暂停定时任务", Checkbox: true, Checked: paused},
-		{Action: trayActRunAll, Label: "部署全部…", SepAfter: true},
+		{Action: trayActRunningTasks, Label: runLabel, Disabled: runDisabled, SepAfter: true},
+		{Action: trayActOpenLogs, Label: "打开日志目录"},
+		{Action: trayActOpenData, Label: "打开数据目录", SepAfter: true},
+		{Action: trayActSettings, Label: "设置…"},
+		{Action: trayActAbout, Label: "关于 Deploy Toolkit…"},
+		{Action: trayActCheckUpdates, Label: "检查更新…", SepAfter: true},
 		{Action: trayActQuit, Label: "退出"},
 	}
 }
@@ -118,18 +128,14 @@ func (a *App) setupTray() {
 
 // buildTrayMenu 按当前状态构建 mygo 托盘菜单（主线程调用）。
 func (a *App) buildTrayMenu() *mygo.Menu {
-	spec := buildTrayMenuSpec(a.schedPaused)
-	items := make([]*mygo.MenuItem, 0, len(spec)+1)
+	spec := buildTrayMenuSpec(a.runningCount())
+	items := make([]*mygo.MenuItem, 0, len(spec)+3)
 	for _, sp := range spec {
 		sp := sp
 		it := &mygo.MenuItem{
-			Label: sp.Label,
-			Click: func(*mygo.MenuItem, *mygo.Window) { a.onTrayAction(sp.Action) },
-		}
-		if sp.Checkbox {
-			it.Type = mygo.MenuItemCheckbox
-			it.ID = "scheduler-pause"
-			it.Checked = sp.Checked
+			Label:    sp.Label,
+			Disabled: sp.Disabled,
+			Click:    func(*mygo.MenuItem, *mygo.Window) { a.onTrayAction(sp.Action) },
 		}
 		items = append(items, it)
 		if sp.SepAfter {
@@ -153,16 +159,73 @@ func (a *App) onTrayAction(act trayAction) {
 	switch act {
 	case trayActShow:
 		a.showMainWindow()
-	case trayActTogglePause:
-		// 后台服务运行中：桌面端为只读管理前端，暂停设置不落库（避免误以为已暂停服务内的调度器）
-		if a.writeBlocked() {
+	case trayActRunningTasks:
+		if a.runningCount() == 0 {
 			return
 		}
-		a.toggleSchedulerPaused()
-	case trayActRunAll:
-		a.openTrayRunAll()
+		a.showMainWindow()
+		a.taskDrawerOpen = true
+		a.invalidate()
+	case trayActOpenLogs:
+		a.openAppDirectory("logs")
+	case trayActOpenData:
+		a.openAppDirectory("")
+	case trayActSettings:
+		a.navTab = 3
+		a.settingsTab = 0
+		a.showMainWindow()
+	case trayActAbout:
+		a.showMainWindow()
+		a.trayModal = "about"
+		a.invalidate()
+	case trayActCheckUpdates:
+		a.navTab = 3
+		a.settingsTab = 4
+		a.showMainWindow()
+		a.mu.Lock()
+		checking := a.upd.checking
+		a.mu.Unlock()
+		if !checking {
+			a.send(&events.CheckUpdatesCmd{})
+		}
+		a.invalidate()
 	case trayActQuit:
 		a.requestQuit()
+	}
+}
+
+// appDataDir 返回应用数据目录（测试/托盘不可用时为空）。
+func (a *App) appDataDir() string {
+	if a.be != nil && a.be.Deps != nil {
+		return a.be.Deps.DataDir
+	}
+	return ""
+}
+
+// openAppDirectory 打开数据目录（rel 为空）或其子目录（如 logs）；目录不存在时自动创建。
+// 打开失败时唤起主窗口并 toast 提示，避免窗口隐藏时提示不可见。
+func (a *App) openAppDirectory(rel string) {
+	base := a.appDataDir()
+	if base == "" {
+		a.showMainWindow()
+		a.toast("无法获取应用数据目录", false)
+		a.invalidate()
+		return
+	}
+	dir := base
+	if rel != "" {
+		dir = filepath.Join(base, rel)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		a.showMainWindow()
+		a.toast("创建目录失败: "+err.Error(), false)
+		a.invalidate()
+		return
+	}
+	if err := openFolder(dir); err != nil {
+		a.showMainWindow()
+		a.toast("打开目录失败: "+err.Error(), false)
+		a.invalidate()
 	}
 }
 
@@ -182,67 +245,6 @@ func (a *App) toggleSchedulerPaused() {
 		a.toast("定时任务已暂停", true)
 	} else {
 		a.toast("定时任务已恢复", true)
-	}
-	a.invalidate()
-}
-
-// openTrayRunAll 托盘菜单「立即执行全部…」：唤起主窗口并准备确认弹窗。
-func (a *App) openTrayRunAll() {
-	a.showMainWindow()
-	var list []trayRunAllItem
-	if a.store != nil {
-		schs, err := a.store.ListActiveSchedules()
-		if err != nil {
-			a.toast("读取定时任务失败: "+err.Error(), false)
-			a.invalidate()
-			return
-		}
-		seen := map[string]bool{}
-		for _, s := range schs {
-			if s.ConfigID == "" || seen[s.ConfigID] {
-				continue
-			}
-			seen[s.ConfigID] = true
-			name := s.ConfigName
-			if name == "" {
-				name = s.ConfigID
-			}
-			list = append(list, trayRunAllItem{ID: s.ConfigID, Name: name})
-		}
-	}
-	if len(list) == 0 {
-		a.toast("没有启用中的定时任务", true)
-		a.invalidate()
-		return
-	}
-	a.trayRunAll = list
-	a.trayModal = "runall"
-	a.invalidate()
-}
-
-// confirmTrayRunAll 「立即执行全部」确认：对未在运行的配置逐一触发手动部署。
-func (a *App) confirmTrayRunAll() {
-	items := a.trayRunAll
-	a.trayModal = ""
-	a.trayRunAll = nil
-	triggered, skipped := 0, 0
-	for _, it := range items {
-		a.mu.Lock()
-		running := a.activeRun[it.ID] != ""
-		a.mu.Unlock()
-		if running {
-			skipped++
-			continue
-		}
-		if a.be != nil {
-			a.send(&events.StartDeployCmd{ConfigID: it.ID})
-			triggered++
-		}
-	}
-	if skipped > 0 {
-		a.toast(fmt.Sprintf("已触发 %d 个配置的立即部署（跳过 %d 个运行中）", triggered, skipped), true)
-	} else {
-		a.toast(fmt.Sprintf("已触发 %d 个配置的立即部署", triggered), true)
 	}
 	a.invalidate()
 }
