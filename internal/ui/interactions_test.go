@@ -318,6 +318,64 @@ func TestLogInteractions(t *testing.T) {
 	}
 }
 
+// TestViewDeployLogSwitchesToActiveRun 用户停留在同配置的历史运行日志上时，点击「部署过程」应立即切到正在运行的任务日志。
+func TestViewDeployLogSwitchesToActiveRun(t *testing.T) {
+	app := newInteractionApp(t)
+	// newInteractionApp 内置 activeRun["cfg-beta"] = "run-running-1"
+	active := app.activeRun["cfg-beta"]
+	if active == "" {
+		t.Fatal("测试前置：cfg-beta 应有正在运行的 run")
+	}
+	oldRunID, err := app.store.CreateRun("cfg-beta", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	app.logs[active] = []logLine{{Text: "ACTIVE LOG LINE", Level: events.LevelInfo}}
+	app.logLoaded[active] = true
+	app.logs[oldRunID] = []logLine{{Text: "OLD HISTORY LINE", Level: events.LevelInfo}}
+	app.logLoaded[oldRunID] = true
+	app.mu.Unlock()
+
+	var cfg model.DeployConfig
+	for _, c := range app.configs {
+		if c.ID == "cfg-beta" {
+			cfg = c
+		}
+	}
+	app.openDetail(cfg)
+	app.detail.runID = oldRunID // 模拟查看历史运行日志
+	app.detail.logView = 0
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.Frame()
+	if !tt.HasText("OLD HISTORY LINE") {
+		t.Fatalf("前置：应显示历史日志；文本: %v", tt.Texts())
+	}
+	if err := tt.Click("部署过程"); err != nil {
+		t.Fatalf("click 部署过程: %v", err)
+	}
+	tt.Frame()
+	if app.detail.runID != active {
+		t.Fatalf("runID=%q，期望切换到运行中的 %q", app.detail.runID, active)
+	}
+	if app.detail.logView != 0 || app.detail.logCfgOpen || app.detail.pickerOpen {
+		t.Fatalf("日志视图未复位: logView=%d logCfgOpen=%v pickerOpen=%v", app.detail.logView, app.detail.logCfgOpen, app.detail.pickerOpen)
+	}
+	if !tt.HasText("ACTIVE LOG LINE") || tt.HasText("OLD HISTORY LINE") {
+		t.Fatalf("未立即显示运行中日志；文本: %v", tt.Texts())
+	}
+
+	// 无运行中任务时，查看历史日志后点击「部署过程」仍保留当前历史运行
+	app.mu.Lock()
+	delete(app.activeRun, "cfg-beta")
+	app.mu.Unlock()
+	app.detail.runID = oldRunID
+	app.viewDeployLog()
+	if app.detail.runID != oldRunID {
+		t.Fatalf("无运行任务时不应丢失历史运行选择：runID=%q，期望 %q", app.detail.runID, oldRunID)
+	}
+}
+
 // TestDetailHeaderAndLogIsolation 验证详情页头卡的「最新日志/部署过程」跳转与不同配置的部署日志隔离。
 func TestDetailHeaderAndLogIsolation(t *testing.T) {
 	app := newInteractionApp(t)

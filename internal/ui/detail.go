@@ -1116,10 +1116,23 @@ func (a *App) ensureDeployRun() bool {
 }
 
 // viewDeployLog 从详情页头卡跳转到「日志」→「部署过程」，展示当前配置自己的部署日志。
+// 若该配置有正在运行的任务，始终优先切到运行中的 run（即使之前停留在同配置的历史运行上）。
 func (a *App) viewDeployLog() {
-	if a.detail.cfg.ID != "" {
-		if a.detail.runID == "" || !a.runOwnedByCurrentConfig(a.detail.runID) {
+	cfgID := a.detail.cfg.ID
+	if cfgID != "" {
+		a.mu.Lock()
+		active := a.activeRun[cfgID]
+		a.mu.Unlock()
+		switch {
+		case active != "":
+			if a.detail.runID != active {
+				a.detail.runID = active
+			}
+			a.loadRunLog(active)
+		case a.detail.runID == "" || !a.runOwnedByCurrentConfig(a.detail.runID):
 			a.ensureDeployRun()
+		default:
+			a.loadRunLog(a.detail.runID)
 		}
 	}
 	a.detail.tab = 0
