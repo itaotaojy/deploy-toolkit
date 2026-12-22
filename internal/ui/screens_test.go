@@ -1289,6 +1289,7 @@ func TestScreens(t *testing.T) {
 		})
 		shotView("detail-git-sync-"+mode.suffix, mode.dark, 1120, 330, func(c *ui.Context) {
 			t, p := app.theme(c)
+			app.detail.gitBranches = []string{"main", "dev", "release/1.2", "origin/feature/login"}
 			app.detail.form = configForm{GitEnabled: true, GitRemote: "origin", GitBranch: "main", GitAllowBranchOverride: true, GitTimeout: "120"}
 			app.detail.gitErrRemote, app.detail.gitErrBranch, app.detail.gitErrTimeout = "", "", ""
 			p.card(ui.Column(c.Key("shot-git-card"))).FillWidth().Padding(18, 20).Children(func() {

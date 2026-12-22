@@ -2,10 +2,45 @@
 package ui
 
 import (
+	"strings"
+
 	"github.com/egoist/mygo/ui"
 
 	"deploy-toolkit-go/internal/model"
 )
+
+// detailGitDefaultBranchOptions 默认分支下拉选项：当前已配置分支置顶，随后合并从项目目录读取的分支。
+// 远端独有分支（remote/branch）转为同步逻辑需要的分支名 branch；过滤分离 HEAD 标记与重复项。
+func (a *App) detailGitDefaultBranchOptions(remote, cur string) []string {
+	cur = strings.TrimSpace(cur)
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	out := make([]string, 0, len(a.detail.gitBranches)+1)
+	seen := map[string]bool{}
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || name == "HEAD" || strings.HasSuffix(name, "/HEAD") || strings.HasPrefix(name, "HEAD@") || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	add(cur)
+	remotePrefix := remote + "/"
+	for _, b := range a.detail.gitBranches {
+		name := strings.TrimSpace(b)
+		if strings.HasPrefix(name, remotePrefix) {
+			name = strings.TrimPrefix(name, remotePrefix)
+		}
+		add(name)
+	}
+	if len(out) == 0 {
+		add("main")
+	}
+	return out
+}
 
 // detailGitSection 渲染配置详情页签中的 Git 同步设置（位于项目目录之后、构建之前）。
 func (a *App) detailGitSection(c *ui.Context, t *ui.Theme, p appPalette) {
@@ -29,8 +64,16 @@ func (a *App) detailGitSection(c *ui.Context, t *ui.Theme, p appPalette) {
 			formCol(c, p, "dc-git-f-remote", "远端名称", "", func() ui.Element {
 				return ui.TextInput(c.Key("cfg-git-remote"), &f.GitRemote).Placeholder("origin").Width(220).Font("monospace").Padding(7, 10).Radius(8)
 			}).Grow(0)
-			formCol(c, p, "dc-git-f-branch", "默认分支", "", func() ui.Element {
-				return ui.TextInput(c.Key("cfg-git-branch"), &f.GitBranch).Placeholder("main").Width(220).Font("monospace").Padding(7, 10).Radius(8)
+			formCol(c, p, "dc-git-f-branch", "默认分支", "项目目录分支，可点右侧刷新", func() ui.Element {
+				row := ui.Row(c.Key("dc-git-branch-row")).AlignItems(ui.Center).Gap(6)
+				row.Children(func() {
+					opts := a.detailGitDefaultBranchOptions(f.GitRemote, f.GitBranch)
+					ui.Select(c.Key("cfg-git-branch"), &f.GitBranch, opts).Width(220).Tooltip("选择构建前要同步的默认 Git 分支")
+					if appBtn(c, p, "cfg-git-branch-refresh", "", btnOpts{kind: btnGhost, small: true, icon: iconRefresh, tip: "重新读取项目目录的 Git 分支"}).Clicked() {
+						a.loadDetailGitBranch(a.detailBranchTargetDir())
+					}
+				})
+				return row
 			}).Grow(0)
 			ui.Box(c.Key("dc-git-row1-sp")).Grow(1)
 		})

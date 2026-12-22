@@ -91,3 +91,24 @@ func TestDetailGitBranchNonRepo(t *testing.T) {
 		t.Fatal("应记录非 Git 仓库原因")
 	}
 }
+
+// TestDetailGitDefaultBranchOptions 验证高级设置中的默认分支下拉：当前值置顶、合并本地/远端分支、去重并规范化远端分支名。
+func TestDetailGitDefaultBranchOptions(t *testing.T) {
+	app := &App{}
+	app.detail.gitBranches = []string{"main", "dev", "origin/feature/login", "origin/HEAD", "HEAD@abc123"}
+	if got, want := strings.Join(app.detailGitDefaultBranchOptions("origin", "release/1.2"), ","), "release/1.2,main,dev,feature/login"; got != want {
+		t.Fatalf("分支选项 = %q，期望 %q", got, want)
+	}
+	if got, want := strings.Join(app.detailGitDefaultBranchOptions("origin", "main"), ","), "main,dev,feature/login"; got != want {
+		t.Fatalf("当前分支已在列表时选项 = %q，期望 %q", got, want)
+	}
+	// 自定义远端名同样去掉远端前缀
+	if got, want := strings.Join(app.detailGitDefaultBranchOptions("upstream", "main"), ","), "main,dev,origin/feature/login"; got != want {
+		t.Fatalf("自定义远端选项 = %q，期望 %q", got, want)
+	}
+	// 未读取到分支列表时至少保留当前值；当前值为空时回退 main
+	empty := &App{}
+	if got := strings.Join(empty.detailGitDefaultBranchOptions("", ""), ","); got != "main" {
+		t.Fatalf("空分支列表选项 = %q，期望 main", got)
+	}
+}
