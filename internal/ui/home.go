@@ -79,6 +79,9 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 			if len(configs) >= 8 {
 				ui.TextInput(c.Key("cfg-search"), &a.cfgSearch).Placeholder("搜索配置…").Width(170).Padding(6, 10).Radius(8)
 			}
+			if appBtn(c, p, "home-manage-groups", "分组管理", btnOpts{kind: btnSecondary, icon: iconLayers, tip: "统一管理部署配置分组"}).Clicked() {
+				a.openConfigGroups()
+			}
 			if appBtn(c, p, "home-new-config", "新建配置", btnOpts{kind: btnPrimary, icon: iconPlus, tip: "新建一条部署配置"}).Clicked() {
 				a.openNewConfig()
 			}

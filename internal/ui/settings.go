@@ -79,9 +79,8 @@ func (a *App) settingsPage(c *ui.Context) {
 					a.updateCard(c, p)
 					a.appLogCard(c, p)
 				default:
-					// ========== 通用：外观 + 配置分组 + 工具链 + 高级设置（折叠） ==========
+					// ========== 通用：外观 + 工具链 + 高级设置（折叠） ==========
 					a.appearanceCard(c, p)
-					a.configGroupCard(c, p)
 					a.toolchainCard(c, p)
 					a.advancedSettingsCard(c, p)
 					ui.Row(c.Key("set-save-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {

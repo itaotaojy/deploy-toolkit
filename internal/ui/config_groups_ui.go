@@ -1,5 +1,5 @@
 // config_groups_ui.go 部署配置分组的统一管理：
-//   - 设置 → 通用「部署配置分组」卡片：新增 / 重命名 / 删除分组；
+//   - 部署页「分组管理」弹窗：新增 / 重命名 / 删除分组（配置详情页的「管理分组」也打开此弹窗）；
 //   - 分组库持久化在 settings.config_groups，配置详情页只从分组库中选择。
 package ui
 
@@ -19,15 +19,38 @@ const (
 	maxConfigGroupNameLen  = 24
 )
 
-// configGroupsState 设置页「部署配置分组」状态（仅主线程读写）。
+// configGroupsState 部署页「分组管理」弹窗状态（仅主线程读写）。
 type configGroupsState struct {
-	loaded     bool     // 是否已从 settings 加载
-	names      []string // 有序分组名
-	input      string   // 新增输入框内容
-	err        string   // 最近一次校验/持久化错误
-	editing    string   // 正在重命名的原分组名（空=无）
-	editValue  string   // 重命名输入框内容
-	confirmDel string   // 正在二次确认删除的分组名（空=无）
+	open       bool           // 管理弹窗是否打开
+	loaded     bool           // 是否已从 settings 加载
+	names      []string       // 有序分组名
+	input      string         // 新增输入框内容
+	err        string         // 最近一次校验/持久化错误
+	editing    string         // 正在重命名的原分组名（空=无）
+	editValue  string         // 重命名输入框内容
+	confirmDel string         // 正在二次确认删除的分组名（空=无）
+	scroll     ui.ScrollState // 弹窗内分组列表滚动状态
+}
+
+// openConfigGroups 打开「分组管理」弹窗（部署页与配置详情页共用）。
+func (a *App) openConfigGroups() {
+	a.ensureConfigGroups()
+	a.cfgGroups.open = true
+	a.cfgGroups.input = ""
+	a.cfgGroups.err = ""
+	a.cfgGroups.editing = ""
+	a.cfgGroups.editValue = ""
+	a.cfgGroups.confirmDel = ""
+}
+
+// closeConfigGroups 关闭「分组管理」弹窗并清理临时编辑态。
+func (a *App) closeConfigGroups() {
+	a.cfgGroups.open = false
+	a.cfgGroups.input = ""
+	a.cfgGroups.err = ""
+	a.cfgGroups.editing = ""
+	a.cfgGroups.editValue = ""
+	a.cfgGroups.confirmDel = ""
 }
 
 // ensureConfigGroups 首次使用时从设置读取分组库，并合并配置里已有的历史分组。
@@ -236,18 +259,64 @@ func (a *App) deleteConfigGroup(name string) bool {
 	return true
 }
 
-// configGroupCard 设置 → 通用「部署配置分组」卡片：统一新增、重命名、删除分组。
-func (a *App) configGroupCard(c *ui.Context, p appPalette) {
+// configGroupModal 部署页「分组管理」弹窗：统一新增、重命名、删除分组。
+func (a *App) configGroupModal(c *ui.Context, p appPalette) {
+	if !a.cfgGroups.open {
+		return
+	}
+	a.ensureConfigGroups()
+	open := a.cfgGroups.open
+	m := ui.Modal(c, &open, func() {
+		panel := p.card(ui.Column(c.Key("cfg-group-modal-panel"))).Width(580).Padding(22, 24).Gap(14).Radius(16).
+			Background(p.Surface).Border(1, p.Border).Shadow(0, 18, 48, 0, p.Shadow)
+		panel.Children(func() {
+			ui.Row(c.Key("cfg-group-modal-head")).FillWidth().AlignItems(ui.Start).Gap(12).Children(func() {
+				badge := ui.Box(c.Key("cfg-group-modal-badge")).Size(36, 36).Radius(10).Background(p.AccentSoft).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+				badge.Children(func() {
+					ui.Icon(c, iconLayers).FontSize(17).TextColor(p.AccentTextSoft)
+				})
+				ui.Column(c.Key("cfg-group-modal-titles")).Grow(1).Gap(3).Children(func() {
+					ui.Row(c.Key("cfg-group-modal-title-row")).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c.Key("cfg-group-modal-title"), "管理部署配置分组").FontSize(16).Bold().TextColor(p.Text)
+						chip(c, "cfg-group-total", fmt.Sprintf("%d 个分组", len(a.cfgGroups.names)), p.TextSecondary, p.Control, false)
+					})
+					ui.Text(c.Key("cfg-group-modal-sub"), "重命名会自动同步该分组下的配置；删除后其中的配置回到「未分组」。").FontSize(12).TextColor(p.TextMuted)
+				})
+				if appIconBtn(c, p, "cfg-group-modal-close", iconWinClose, "关闭", false).Clicked() {
+					a.closeConfigGroups()
+				}
+			})
+			ui.Box(c.Key("cfg-group-modal-div")).FillWidth().Height(1).Background(p.Border)
+
+			if len(a.cfgGroups.names) > 4 {
+				ui.Scroll(c.Key("cfg-group-modal-scroll")).Height(330).FillWidth().TrackScroll(&a.cfgGroups.scroll).Children(func() {
+					a.configGroupManagerBody(c, p)
+				})
+			} else {
+				a.configGroupManagerBody(c, p)
+			}
+
+			ui.Box(c.Key("cfg-group-modal-div2")).FillWidth().Height(1).Background(p.Border)
+			ui.Row(c.Key("cfg-group-modal-foot")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Icon(c, iconInfo).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
+				ui.Text(c.Key("cfg-group-modal-foot-tip"), "在部署配置详情的「分组」字段中可直接选择这里维护的分组").FontSize(11.5).TextColor(p.TextMuted).Grow(1)
+				if appBtn(c, p, "cfg-group-modal-done", "完成", btnOpts{kind: btnPrimary, small: true}).Clicked() {
+					a.closeConfigGroups()
+				}
+			})
+		})
+	})
+	if m.Dismissed() && a.cfgGroups.open {
+		a.closeConfigGroups()
+	}
+}
+
+// configGroupManagerBody 「分组管理」弹窗内容：新增、重命名、删除分组。
+func (a *App) configGroupManagerBody(c *ui.Context, p appPalette) {
 	a.ensureConfigGroups()
 	blocked := a.serviceRunning()
 
-	card := p.card(ui.Column(c.Key("cfg-group-manage"))).FillWidth().Padding(18, 20).Gap(12)
-	card.Children(func() {
-		ui.Row(c.Key("cfg-group-head")).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			sectionTitle(c, p, "cfg-group-sec", "部署配置分组", "统一新增、重命名、删除分组；重命名会自动同步该分组下的配置，删除后配置回到「未分组」", iconLayers).Grow(1)
-			chip(c, "cfg-group-total", fmt.Sprintf("%d 个分组", len(a.cfgGroups.names)), p.TextSecondary, p.Control, false)
-		})
-
+	ui.Column(c.Key("cfg-group-manage")).FillWidth().Gap(12).Children(func() {
 		// 新增分组
 		ui.Row(c.Key("cfg-group-add-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			inp := ui.TextInput(c.Key("cfg-group-add-input"), &a.cfgGroups.input).
@@ -280,7 +349,7 @@ func (a *App) configGroupCard(c *ui.Context, p appPalette) {
 			empty.Children(func() {
 				ui.Icon(c, iconLayers).FontSize(22).TextColor(p.TextMuted)
 				ui.Text(c.Key("cfg-group-empty-title"), "尚未创建分组").FontSize(13).TextColor(p.TextSecondary)
-				ui.Text(c.Key("cfg-group-empty-sub"), "添加分组后即可在「部署配置 → 编辑配置 → 分组」中选择；未归类的配置统一显示在「未分组」。").FontSize(11.5).TextColor(p.TextMuted)
+				ui.Text(c.Key("cfg-group-empty-sub"), "添加分组后可在配置详情的「分组」字段中选择；未归类的配置统一显示在「未分组」。").FontSize(11.5).TextColor(p.TextMuted)
 			})
 			return
 		}
@@ -364,7 +433,7 @@ func (a *App) configGroupCard(c *ui.Context, p appPalette) {
 	})
 }
 
-// configGroupPicker 详情页「分组」字段：只能从统一分组库中选择（含「未分组」），并提供设置入口。
+// configGroupPicker 详情页「分组」字段：只能从统一分组库中选择（含「未分组」），并可直接打开分组管理弹窗。
 func (a *App) configGroupPicker(c *ui.Context, p appPalette, val *configForm) ui.Element {
 	a.ensureConfigGroups()
 	cur := strings.TrimSpace(val.Group)
@@ -407,13 +476,11 @@ func (a *App) configGroupPicker(c *ui.Context, p appPalette, val *configForm) ui
 					val.Group = g
 				}
 			}
-			if appBtn(c, p, "dc-group-manage", "管理分组", btnOpts{kind: btnGhost, small: true, icon: iconSliders, tip: "前往 设置 → 通用 → 部署配置分组 统一增删改分组"}).Clicked() {
-				a.navTab = 3
-				a.settingsTab = 0
-				a.cfgGroups.err = ""
+			if appBtn(c, p, "dc-group-manage", "管理分组", btnOpts{kind: btnGhost, small: true, icon: iconSliders, tip: "打开分组管理，统一增删改分组"}).Clicked() {
+				a.openConfigGroups()
 			}
 		})
-		ui.Text(c.Key("dc-group-tip"), "分组在「设置 → 通用 → 部署配置分组」中统一管理").FontSize(11.5).TextColor(p.TextMuted)
+		ui.Text(c.Key("dc-group-tip"), "分组在「分组管理」中统一维护，修改后这里会同步更新").FontSize(11.5).TextColor(p.TextMuted)
 	})
 	return col
 }

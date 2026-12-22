@@ -127,7 +127,7 @@ type App struct {
 	logList  ui.ListState // 详情页“日志”页签的日志列表
 
 	// ---------- 设置页表单 ----------
-	cfgGroups          configGroupsState // 设置 → 通用「部署配置分组」统一管理状态（仅主线程读写）
+	cfgGroups          configGroupsState // 部署页「分组管理」弹窗状态（仅主线程读写）
 	themePref          string            // 外观主题：system=跟随系统 light=浅色 dark=深色
 	setInsecure        bool
 	setExecTimeout     float64
@@ -1085,6 +1085,8 @@ func (a *App) view(c *ui.Context) {
 		a.pluginModals(c, p)
 		// 6.1) 远程打包机器人新增/编辑弹窗（Iter 13）
 		a.remoteBotModal(c, p)
+		// 6.2) 部署配置分组统一管理弹窗（部署页 / 配置详情页共用）
+		a.configGroupModal(c, p)
 		// 7) 托盘相关弹窗（退出确认 / 部署全部确认）
 		a.trayModals(c, p)
 		// 8) 删除配置确认弹窗 / 新建配置向导

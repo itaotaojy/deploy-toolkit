@@ -130,8 +130,8 @@ func TestConfigGroupsManage(t *testing.T) {
 	}
 }
 
-// TestConfigGroupCardAndPicker 设置页统一管理卡片与详情页分组选择器渲染/交互。
-func TestConfigGroupCardAndPicker(t *testing.T) {
+// TestConfigGroupModalAndPicker 部署页分组管理弹窗与详情页分组选择器渲染/交互，且设置页不再出现分组管理。
+func TestConfigGroupModalAndPicker(t *testing.T) {
 	app := newInteractionApp(t)
 	app.ensureConfigGroups()
 	app.cfgGroups.input = "生产"
@@ -143,14 +143,24 @@ func TestConfigGroupCardAndPicker(t *testing.T) {
 	_ = app.store.UpsertConfig(&cfgs[0])
 	app.reloadSnapshots()
 
-	// 设置 → 通用渲染分组管理卡片
-	app.navTab = 3
-	app.settingsTab = 0
-	tt := ui.NewTester(app.view, 1360, 1700)
+	// 部署页头部提供「分组管理」入口，点击打开弹窗
+	app.navTab = 0
+	app.detailOpen = false
+	tt := ui.NewTester(app.view, 1360, 1000)
 	tt.Frame()
-	for _, want := range []string{"部署配置分组", "2 个分组", "生产", "1 个配置", "测试", "0 个配置"} {
+	if !tt.HasText("分组管理") {
+		t.Fatalf("部署页缺少「分组管理」入口")
+	}
+	if err := tt.Click("分组管理"); err != nil {
+		t.Fatalf("click 分组管理: %v", err)
+	}
+	tt.Frame()
+	if !app.cfgGroups.open {
+		t.Fatalf("点击后分组管理弹窗未打开")
+	}
+	for _, want := range []string{"管理部署配置分组", "2 个分组", "生产", "1 个配置", "测试", "0 个配置"} {
 		if !tt.HasText(want) {
-			t.Fatalf("设置页缺少文本 %q", want)
+			t.Fatalf("分组管理弹窗缺少文本 %q", want)
 		}
 	}
 	// 输入新分组名后点击「添加分组」
@@ -177,8 +187,16 @@ func TestConfigGroupCardAndPicker(t *testing.T) {
 		t.Fatalf("删除确认态文案缺失：%v", tt.Texts())
 	}
 	app.cfgGroups.confirmDel = ""
+	tt.Frame()
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("click 完成: %v", err)
+	}
+	tt.Frame()
+	if app.cfgGroups.open {
+		t.Fatalf("点击完成后弹窗应关闭")
+	}
 
-	// 详情页分组选择器：点击分组 chip 更新表单，点击「管理分组」跳设置
+	// 详情页分组选择器：点击分组 chip 更新表单，点击「管理分组」打开弹窗且停留在详情页
 	app.navTab = 0
 	app.openDetail(app.configs[0])
 	app.detail.tab = 1
@@ -197,7 +215,25 @@ func TestConfigGroupCardAndPicker(t *testing.T) {
 		t.Fatalf("click 管理分组: %v", err)
 	}
 	tt.Frame()
-	if app.navTab != 3 || app.settingsTab != 0 {
-		t.Fatalf("点击管理分组后 navTab=%d settingsTab=%d，期望 3/0", app.navTab, app.settingsTab)
+	if !app.cfgGroups.open || app.navTab != 0 || !app.detailOpen {
+		t.Fatalf("点击管理分组后 open=%v navTab=%d detailOpen=%v，期望在详情页打开弹窗", app.cfgGroups.open, app.navTab, app.detailOpen)
+	}
+	if !tt.HasText("管理部署配置分组") {
+		t.Fatalf("详情页打开的分组管理弹窗未渲染")
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("click 完成: %v", err)
+	}
+	tt.Frame()
+	if app.cfgGroups.open {
+		t.Fatalf("点击完成后弹窗应关闭")
+	}
+
+	// 设置 → 通用不再包含分组管理卡片
+	app.navTab = 3
+	app.settingsTab = 0
+	tt.Frame()
+	if tt.HasText("部署配置分组") {
+		t.Fatalf("设置页不应再出现「部署配置分组」")
 	}
 }
