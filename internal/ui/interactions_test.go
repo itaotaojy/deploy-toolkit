@@ -545,7 +545,7 @@ func TestDetailHeaderAndLogIsolation(t *testing.T) {
 	if app.detail.targetAction != "upload" || !app.detail.targetPickerOpen {
 		t.Fatalf("targetAction=%q targetPickerOpen=%v, want upload/true", app.detail.targetAction, app.detail.targetPickerOpen)
 	}
-	if !tt.HasText("目标主机") || !tt.HasText("已选 1 / 1") {
+	if !tt.HasText("部署目标") || !tt.HasText("已选 1 / 1") {
 		t.Fatalf("未显示内联目标选择面板；文本: %v", tt.Texts())
 	}
 	if err := tt.Click("确认上传"); err != nil {
@@ -557,7 +557,7 @@ func TestDetailHeaderAndLogIsolation(t *testing.T) {
 		if !ok {
 			t.Fatalf("cmd=%T, want *events.UploadOnlyCmd", cmd)
 		}
-		if up.ConfigID != "cfg-beta" || len(up.TargetHostIDs) != 1 || up.TargetHostIDs[0] != "h1" {
+		if up.ConfigID != "cfg-beta" || len(up.Targets) != 1 || up.Targets[0].HostID != "h1" {
 			t.Fatalf("UploadOnlyCmd=%+v, want cfg-beta targets [h1]", up)
 		}
 	default:

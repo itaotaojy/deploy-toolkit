@@ -71,6 +71,7 @@ func (a *App) notifyRunFinished(runID string, ok bool) {
 		body += "\n运行：" + shortRun
 	}
 
+	// 系统通知方式（popup / toast）：直接由调用方 goroutine 弹出，不依赖主线程帧循环。
 	if mode == "popup" {
 		notify.Show(ok, icon+" "+title, body, notify.WindowsPopup)
 		return
@@ -80,6 +81,76 @@ func (a *App) notifyRunFinished(runID string, ok bool) {
 		return
 	}
 
+	// app 模式：应用内结果弹窗需要主线程操作控件；窗口不可见时先在后台补一条系统提示，
+	// 窗口恢复后再在主线程补弹应用内弹窗。
+	if !a.windowVisible() {
+		notify.Show(ok, icon+" "+title, body, notify.Toast)
+		a.mu.Lock()
+		a.pendingResultNotify = append(a.pendingResultNotify, pendingResultNotify{RunID: runID, OK: ok})
+		a.mu.Unlock()
+		return
+	}
+
+	a.openResultModal(runID, cfgID, cfgName, summary, shortRun, icon, title, body, ok)
+}
+
+// notifyRunFinishedVisible 窗口已恢复可见后，直接在主线程补弹应用内结果弹窗（不再重复发系统 Toast）。
+func (a *App) notifyRunFinishedVisible(runID string, ok bool) {
+	if a.serviceRunning() {
+		return
+	}
+	mode := a.setNotifyMode
+	if mode == "" {
+		mode = "app"
+	}
+	if mode == "off" || mode == "popup" || mode == "toast" {
+		return // 非 app 模式在窗口不可见期间已直接弹过系统通知，这里不再补弹
+	}
+	cfgID, cfgName, summary := "", "任务", ""
+	runs, err := a.store.ListRuns(100)
+	if err == nil {
+		for _, r := range runs {
+			if r.ID == runID {
+				cfgID = r.ConfigID
+				summary = r.Summary
+				break
+			}
+		}
+	}
+	if cfgID != "" {
+		for _, cf := range a.configs {
+			if cf.ID == cfgID {
+				cfgName = cf.Name
+				break
+			}
+		}
+	}
+	if cfgName == "" {
+		cfgName = "部署任务"
+	}
+	shortRun := runID
+	if len(shortRun) > 8 {
+		shortRun = shortRun[:8]
+	}
+	icon := "✅"
+	title := "任务完成"
+	body := fmt.Sprintf("配置「%s」已成功执行完成。", cfgName)
+	if !ok {
+		icon = "❌"
+		title = "任务失败"
+		body = fmt.Sprintf("配置「%s」执行失败，请查看部署过程日志排查原因。", cfgName)
+	}
+	if summary != "" {
+		body += "\n结果：" + summary
+	}
+	if shortRun != "" {
+		body += "\n运行：" + shortRun
+	}
+	a.openResultModal(runID, cfgID, cfgName, summary, shortRun, icon, title, body, ok)
+}
+
+// openResultModal 填充并打开应用内结果弹窗（主线程操作控件）。
+func (a *App) openResultModal(runID, cfgID, cfgName, summary, shortRun, icon, title, body string, ok bool) {
 	a.modalOpen = true
 	a.modalOK = ok
 	a.modalTitle = title
@@ -91,6 +162,24 @@ func (a *App) notifyRunFinished(runID string, ok bool) {
 			a.win.Restore()
 		}
 		a.win.FlashFrame(true)
+	}
+}
+
+// notifyRunFinishedBackground 在后台 goroutine 直接处理任务结束通知（窗口不可见时调用）：
+// 系统通知立即弹出；app 模式先补一条 Toast，并把结果挂到待补弹队列，等窗口恢复后在主线程展示应用内弹窗。
+func (a *App) notifyRunFinishedBackground(runID string, ok bool) {
+	a.notifyRunFinished(runID, ok)
+}
+
+// flushPendingResultNotifies 窗口恢复可见后，在主线程补弹之前挂起的应用内结果弹窗。
+func (a *App) flushPendingResultNotifies() {
+	a.mu.Lock()
+	pending := a.pendingResultNotify
+	a.pendingResultNotify = nil
+	a.mu.Unlock()
+	for _, p := range pending {
+		// 窗口已恢复可见，直接走主线程应用内弹窗分支（不再补 Toast）。
+		a.notifyRunFinishedVisible(p.RunID, p.OK)
 	}
 }
 

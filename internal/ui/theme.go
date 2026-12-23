@@ -347,19 +347,25 @@ func statusStyle(p appPalette, status string) (string, ui.Color, ui.Color, bool)
 	}
 }
 
-// statusIndicator 统一状态表达：6px 圆点 + 文字；只有「失败」保留柔和红底，便于第一眼看到。
+// statusIndicator 统一状态表达：6px 圆点 + 文字；运行中用转圈 loading 突出；只有「失败」保留柔和红底，便于第一眼看到。
 func statusIndicator(c *ui.Context, p appPalette, key any, status, override string) ui.Element {
 	label, fg, bg, _ := statusStyle(p, status)
 	if override != "" {
 		label = override
 	}
 	isFail := status == "fail" || status == "failed"
+	isRunning := status == "running"
 	r := ui.Row(c.Key(key)).Gap(6).AlignItems(ui.Center).Shrink(0)
-	if isFail {
+	if isFail || isRunning {
 		r.Padding(2, 8).Radius(999).Background(bg)
 	}
 	r.Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(fg)
+		if isRunning {
+			// 明显的转圈 loading：与状态文字同色，尺寸略大于普通圆点。
+			ui.Spinner(c).TextColor(fg)
+		} else {
+			ui.Box(c).Size(6, 6).Radius(3).Background(fg)
+		}
 		ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
 	})
 	return r

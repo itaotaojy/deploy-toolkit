@@ -82,6 +82,11 @@ type detailState struct {
 	// 日志标签栏：新打开的标签需要在下一帧滚动到可见位置
 	revealLogTab bool
 
+	// 日志过滤结果缓存：避免每帧对全部行重复 ToLower 子串匹配。
+	// 缓存按“过滤关键字 + 源切片版本号（行数与最后一行文本指纹）”判定是否可复用。
+	filterCacheKey   string   // 缓存命中标识：关键字 + 源版本指纹
+	filterCacheLines []logLine // 上一次过滤得到的结果（空关键字时等于源切片副本）
+
 	// 日志文本选区自动复制
 	selText   string    // 上一帧观察到的选区文本
 	selCopied string    // 最近一次已复制到剪贴板的选区文本
@@ -492,6 +497,9 @@ func (a *App) closeDetail() {
 // refreshDetailData 从存储刷新详情页关联数据（主线程调用）。
 func (a *App) refreshDetailData() {
 	id := a.detail.cfg.ID
+	// 记录刷新前的可编辑表单与目标勾选状态，供刷新后比对（避免后台刷新覆盖正在编辑的内容）。
+	prevEdit := a.detail.editEntries
+	prevSel := a.detail.targetSel
 
 	// 产物品目
 	if entries, err := a.store.EntriesOfConfig(id); err == nil {
@@ -520,6 +528,17 @@ func (a *App) refreshDetailData() {
 	// 通知规则：仅在切换配置或尚未加载时读取，避免任务结束刷新快照时覆盖用户正在编辑的规则
 	if a.detail.notifyRules == nil || a.detail.notifyRulesFor != id {
 		a.loadDetailNotifyRules(id)
+	}
+
+	// 后台事件（部署完成/进度刷新）会再次调用本方法：此时若用户已在「配置」页编辑了产物/目标，
+	// 不能用落库快照覆盖可编辑表单；目标勾选状态也予以保留。
+	if len(prevEdit) > 0 {
+		a.detail.editEntries = prevEdit
+	} else {
+		a.loadEntryForms()
+	}
+	if len(prevSel) > 0 {
+		a.detail.targetSel = prevSel
 	}
 
 	// 用最新快照刷新配置本身（名称/目录等可能刚被保存），并给日志配置表单选一个默认主机
@@ -753,47 +772,98 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 	})
 }
 
-// ---------- 动作按钮的目标主机多选 ----------
+// ---------- 动作按钮的部署目标多选 ----------
 
-type targetOption struct {
+// actionTargetItem 面板中一条可勾选的执行目标：某产物条目下的某台主机（含远程目录）。
+type actionTargetItem struct {
+	EntryID  string
+	EntryNo  int    // 产物序号（1 起），用于展示
+	Artifact string // 产物路径（截断展示）
 	HostID   string
 	HostName string
 	Addr     string
-	Dirs     []string
+	RemoteDir string
 }
 
-// configuredTargets 当前配置已保存的目标主机（跨产物品目去重，保持出现顺序）。
-func (a *App) configuredTargets() []targetOption {
+// targetKey 勾选表的键：条目 ID + 主机 ID。
+func targetKey(entryID, hostID string) string { return entryID + "\x00" + hostID }
+
+// truncateMiddle 长路径中段省略：保留前后各若干字符，中间用 … 连接。
+func truncateMiddle(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	keep := (max - 1) / 2
+	return string(r[:keep]) + "…" + string(r[len(r)-keep:])
+}
+
+// actionTargets 按「产物条目 × 目标主机」列出本次动作可执行的目标项。
+// 优先取「配置」页正在编辑的产物目标（editEntries）；尚未编辑时回退已保存快照（detail.entries）。
+func (a *App) actionTargets() []actionTargetItem {
 	hosts := a.snapshotHosts()
-	byID := map[string]*targetOption{}
-	var order []string
-	for _, e := range a.detail.entries {
-		for _, tg := range e.Targets {
-			id := tg.Host.ID
-			opt, ok := byID[id]
-			if !ok {
-				name := hostNameOf(hosts, id)
-				addr := ""
-				for _, h := range hosts {
-					if h.ID == id {
-						addr = h.Host
-						break
-					}
+	hostLabel := func(id string) (name, addr string) {
+		for _, h := range hosts {
+			if h.ID == id {
+				if strings.TrimSpace(h.Name) != "" {
+					name = h.Name
+				} else {
+					name = h.Host
 				}
-				opt = &targetOption{HostID: id, HostName: name, Addr: addr}
-				byID[id] = opt
-				order = append(order, id)
-			}
-			if rd := strings.TrimSpace(tg.RemoteDir); rd != "" && !containsString(opt.Dirs, rd) {
-				opt.Dirs = append(opt.Dirs, rd)
+				return name, h.Host
 			}
 		}
+		return shortID(id), ""
 	}
-	out := make([]targetOption, 0, len(order))
-	for _, id := range order {
-		out = append(out, *byID[id])
+	var items []actionTargetItem
+
+	type srcEntry struct {
+		id    string
+		artifact string
+		targets []struct {
+			hostID  string
+			remoteDir string
+		}
 	}
-	return out
+	var src []srcEntry
+	if len(a.detail.editEntries) > 0 {
+		for _, ef := range a.detail.editEntries {
+			e := srcEntry{id: ef.ID, artifact: ef.Artifact}
+			for _, tg := range ef.Targets {
+				e.targets = append(e.targets, struct {
+					hostID  string
+					remoteDir string
+				}{hostID: tg.HostID, remoteDir: tg.RemoteDir})
+			}
+			src = append(src, e)
+		}
+	} else {
+		for _, e := range a.detail.entries {
+			se := srcEntry{id: e.ID, artifact: e.Artifact}
+			for _, tg := range e.Targets {
+				se.targets = append(se.targets, struct {
+					hostID  string
+					remoteDir string
+				}{hostID: tg.Host.ID, remoteDir: tg.RemoteDir})
+			}
+			src = append(src, se)
+		}
+	}
+	for i, e := range src {
+		for _, t := range e.targets {
+			name, addr := hostLabel(t.hostID)
+			items = append(items, actionTargetItem{
+				EntryID:   e.id,
+				EntryNo:   i + 1,
+				Artifact:  e.artifact,
+				HostID:    t.hostID,
+				HostName:  name,
+				Addr:      addr,
+				RemoteDir:  t.remoteDir,
+			})
+		}
+	}
+	return items
 }
 
 func containsString(list []string, v string) bool {
@@ -819,23 +889,23 @@ func actionTitle(action string) string {
 	return action
 }
 
-// initTargetSelection 初始化目标主机勾选状态；保留上次勾选，未记录过的主机默认勾选。
+// initTargetSelection 初始化部署目标勾选状态；保留上次勾选，未记录过的目标项默认勾选。
 func (a *App) initTargetSelection() {
 	if a.detail.targetSel == nil {
 		a.detail.targetSel = map[string]bool{}
 	}
-	for _, o := range a.configuredTargets() {
-		if _, ok := a.detail.targetSel[o.HostID]; !ok {
-			a.detail.targetSel[o.HostID] = true
+	for _, it := range a.actionTargets() {
+		if _, ok := a.detail.targetSel[targetKey(it.EntryID, it.HostID)]; !ok {
+			a.detail.targetSel[targetKey(it.EntryID, it.HostID)] = true
 		}
 	}
 }
 
-// openTargetPicker 展开目标主机内联选择面板，并记录本次要执行的动作。
+// openTargetPicker 展开部署目标内联选择面板，并记录本次要执行的动作。
 func (a *App) openTargetPicker(action string) {
-	opts := a.configuredTargets()
+	opts := a.actionTargets()
 	if len(opts) == 0 {
-		a.toast("该配置还没有目标主机，请先到「配置详情」添加目标", false)
+		a.toast("该配置还没有部署目标，请先到「配置详情」添加目标", false)
 		return
 	}
 	a.initTargetSelection()
@@ -843,79 +913,80 @@ func (a *App) openTargetPicker(action string) {
 	a.detail.targetPickerOpen = true
 }
 
-// closeTargetPicker 收起目标主机内联选择面板。
+// closeTargetPicker 收起部署目标内联选择面板。
 func (a *App) closeTargetPicker() {
 	a.detail.targetAction = ""
 	a.detail.targetPickerOpen = false
 	a.detail.targetFilter = ""
 }
 
-// filteredTargets 按主机名 / 地址关键字过滤目标主机；空关键字返回全部。
-func (a *App) filteredTargets(opts []targetOption) []targetOption {
+// filteredActionTargets 按主机名 / 地址 / 产物路径关键字过滤目标项；空关键字返回全部。
+func (a *App) filteredActionTargets(opts []actionTargetItem) []actionTargetItem {
 	q := strings.ToLower(strings.TrimSpace(a.detail.targetFilter))
 	if q == "" {
 		return opts
 	}
-	out := make([]targetOption, 0, len(opts))
+	out := make([]actionTargetItem, 0, len(opts))
 	for _, o := range opts {
-		if strings.Contains(strings.ToLower(o.HostName), q) || strings.Contains(strings.ToLower(o.Addr), q) {
+		if strings.Contains(strings.ToLower(o.HostName), q) || strings.Contains(strings.ToLower(o.Addr), q) ||
+			strings.Contains(strings.ToLower(o.Artifact), q) {
 			out = append(out, o)
 		}
 	}
 	return out
 }
 
-// confirmTargetAction 按勾选的目标主机发送对应动作命令。
+// confirmTargetAction 按勾选的部署目标项发送对应动作命令。
 func (a *App) confirmTargetAction() {
 	action := a.detail.targetAction
-	opts := a.configuredTargets()
-	var ids []string
+	opts := a.actionTargets()
+	var picks []events.TargetPick
 	for _, o := range opts {
-		if a.detail.targetSel[o.HostID] {
-			ids = append(ids, o.HostID)
+		if a.detail.targetSel[targetKey(o.EntryID, o.HostID)] {
+			picks = append(picks, events.TargetPick{EntryID: o.EntryID, HostID: o.HostID})
 		}
 	}
-	if len(ids) == 0 {
-		a.toast("请至少选择一个目标主机", false)
+	if len(picks) == 0 {
+		a.toast("请至少选择一个部署目标", false)
 		return
 	}
 	cfgID := a.detail.cfg.ID
 	switch action {
 	case "deploy":
-		a.send(&events.StartDeployCmd{ConfigID: cfgID, SkipBuild: a.detail.skipBuild, TargetHostIDs: ids})
+		a.send(&events.StartDeployCmd{ConfigID: cfgID, SkipBuild: a.detail.skipBuild, Targets: picks})
 	case "restart":
-		a.send(&events.RestartOnlyCmd{ConfigID: cfgID, TargetHostIDs: ids})
+		a.send(&events.RestartOnlyCmd{ConfigID: cfgID, Targets: picks})
 	case "upload":
-		a.send(&events.UploadOnlyCmd{ConfigID: cfgID, TargetHostIDs: ids})
+		a.send(&events.UploadOnlyCmd{ConfigID: cfgID, Targets: picks})
 	}
 	a.closeTargetPicker()
 }
 
-// detailTargetInline 动作栏下方的目标主机内联面板：主机较多时可搜索勾选，确认后再执行。
+// detailTargetInline 动作栏下方的部署目标内联面板：按「产物 × 主机」逐项勾选，确认后再执行。
 func (a *App) detailTargetInline(c *ui.Context, p appPalette) {
 	if !a.detail.targetPickerOpen {
 		return
 	}
-	opts := a.configuredTargets()
-	filtered := a.filteredTargets(opts)
+	opts := a.actionTargets()
+	filtered := a.filteredActionTargets(opts)
 
 	panel := p.card(ui.Column(c.Key("target-inline"))).FillWidth().Padding(12, 14).Gap(10)
 	panel.Children(func() {
 		ui.Row(c.Key("ti-head")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Icon(c, iconServer).FontSize(13).TextColor(p.AccentTextSoft).Shrink(0)
-			ui.Text(c.Key("ti-title"), "目标主机").FontSize(13).Bold().TextColor(p.Text).Shrink(0)
+			ui.Text(c.Key("ti-title"), "部署目标").FontSize(13).Bold().TextColor(p.Text).Shrink(0)
 			selected := 0
 			for _, o := range opts {
-				if a.detail.targetSel[o.HostID] {
+				if a.detail.targetSel[targetKey(o.EntryID, o.HostID)] {
 					selected++
 				}
 			}
 			ui.Text(c.Key("ti-count"), fmt.Sprintf("已选 %d / %d", selected, len(opts))).FontSize(12).TextColor(p.TextMuted).Shrink(0)
 			ui.Box(c.Key("ti-spacer")).Grow(1)
-			ui.TextInput(c.Key("target-filter"), &a.detail.targetFilter).Placeholder("搜索主机名 / 地址").Width(220).Padding(7, 10).Radius(8)
+			ui.TextInput(c.Key("target-filter"), &a.detail.targetFilter).Placeholder("搜索主机名 / 地址 / 产物").Width(220).Padding(7, 10).Radius(8)
 			if appBtn(c, p, "ti-all", "全选", btnOpts{kind: btnGhost, small: true}).Clicked() {
 				for _, o := range opts {
-					a.detail.targetSel[o.HostID] = true
+					a.detail.targetSel[targetKey(o.EntryID, o.HostID)] = true
 				}
 			}
 			if appBtn(c, p, "ti-none", "清空", btnOpts{kind: btnGhost, small: true}).Clicked() {
@@ -927,24 +998,25 @@ func (a *App) detailTargetInline(c *ui.Context, p appPalette) {
 		})
 
 		if len(opts) == 0 {
-			ui.Text(c.Key("ti-empty"), "尚未配置目标主机，请先到「配置详情」添加。").FontSize(12).TextColor(p.TextMuted)
+			ui.Text(c.Key("ti-empty"), "尚未配置部署目标，请先到「配置详情」添加。").FontSize(12).TextColor(p.TextMuted)
 			return
 		}
 		if len(filtered) == 0 {
-			ui.Text(c.Key("ti-no-match"), "没有匹配的主机，可调整搜索关键字。").FontSize(12).TextColor(p.TextMuted)
+			ui.Text(c.Key("ti-no-match"), "没有匹配的目标，可调整搜索关键字。").FontSize(12).TextColor(p.TextMuted)
 			return
 		}
 
-		ui.Row(c.Key("ti-options")).FillWidth().Wrap().Gap(8).Children(func() {
+		ui.Column(c.Key("ti-options")).FillWidth().Gap(8).Children(func() {
 			for _, o := range filtered {
 				o := o
-				sel := a.detail.targetSel[o.HostID]
+				key := targetKey(o.EntryID, o.HostID)
+				sel := a.detail.targetSel[key]
 				label := o.HostName
 				if o.Addr != "" {
 					label += " (" + o.Addr + ")"
 				}
-				btn := ui.ButtonBase(c.Key("ti-opt-"+o.HostID)).Padding(6, 10).Radius(8).Gap(8).AlignItems(ui.Center).
-					Border(1, p.Border).Background(p.Inset).Tooltip(strings.Join(o.Dirs, "\n"))
+				btn := ui.ButtonBase(c.Key("ti-opt-"+key)).FillWidth().Padding(9, 11).Radius(9).Gap(10).AlignItems(ui.Center).
+					Border(1, p.Border).Background(p.Inset)
 				if sel {
 					btn.Background(p.AccentSoft).BorderColor(p.AccentBorder).TextColor(p.AccentTextSoft).FontWeight(600)
 				} else {
@@ -955,26 +1027,33 @@ func (a *App) detailTargetInline(c *ui.Context, p appPalette) {
 				}
 				btn.Children(func() {
 					if sel {
-						ui.Icon(c, iconCheck).FontSize(12).TextColor(p.AccentTextSoft)
+						ui.Icon(c, iconCheck).FontSize(12).TextColor(p.AccentTextSoft).Shrink(0)
 					} else {
-						ui.Box(c.Key("ti-opt-dot-"+o.HostID)).Size(12, 12).Radius(6).Border(1.5, p.BorderStrong)
+						ui.Box(c.Key("ti-opt-dot-"+key)).Size(12, 12).Radius(6).Border(1.5, p.BorderStrong).Shrink(0)
 					}
-					ui.Text(c, label).FontSize(12.5).SingleLine()
-					if len(o.Dirs) > 0 {
-						ui.Text(c, o.Dirs[0]).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine().MaxWidth(220)
-					}
+					// 左侧：产物序号 + 主机名/地址；右侧：远程目录
+					ui.Column(c.Key("ti-opt-main-"+key)).Grow(1).Gap(2).Children(func() {
+						ui.Row(c.Key("ti-opt-host-row-"+key)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+							ui.Text(c.Key("ti-opt-host-"+key), label).FontSize(12.5).SingleLine()
+							ui.Text(c.Key("ti-opt-art-"+key), fmt.Sprintf("#%d %s", o.EntryNo, truncateMiddle(o.Artifact, 34))).
+								FontSize(11).Font("monospace").TextColor(p.TextMuted).SingleLine()
+						})
+						if rd := strings.TrimSpace(o.RemoteDir); rd != "" {
+							ui.Text(c.Key("ti-opt-dir-"+key), rd).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).SingleLine()
+						}
+					})
 				})
 				if btn.Clicked() {
 					if a.detail.targetSel == nil {
 						a.detail.targetSel = map[string]bool{}
 					}
-					a.detail.targetSel[o.HostID] = !a.detail.targetSel[o.HostID]
+					a.detail.targetSel[key] = !a.detail.targetSel[key]
 				}
 			}
 		})
 
 		ui.Row(c.Key("ti-footer")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c.Key("ti-hint"), "仅对勾选的目标主机执行；未勾选的主机不会被上传或重启。").FontSize(11.5).TextColor(p.TextMuted)
+			ui.Text(c.Key("ti-hint"), "仅对勾选的部署目标执行；未勾选的产物-主机不会被上传或重启。").FontSize(11.5).TextColor(p.TextMuted)
 			ui.Box(c.Key("ti-foot-sp")).Grow(1)
 			if appBtn(c, p, "ti-cancel", "取消", btnOpts{kind: btnGhost, small: true}).Clicked() {
 				a.closeTargetPicker()
@@ -1018,11 +1097,11 @@ func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg mode
 			if appBtn(c, p, "detail-stop", "停止", btnOpts{kind: btnDanger, tip: "立即中止当前运行的任务"}).Clicked() {
 				// 优先停止该配置当前的 activeRun（防止详情页停留在历史 run 时点停止找不到目标任务）
 				runID := a.detail.runID
-				a.mu.Lock()
+				a.logMu.Lock()
 				if rid := a.activeRun[cfg.ID]; rid != "" {
 					runID = rid
 				}
-				a.mu.Unlock()
+				a.logMu.Unlock()
 				a.send(&events.StopDeployCmd{RunID: runID})
 			}
 		}
@@ -1041,9 +1120,9 @@ func (a *App) detailRunStatus(cfgID, runID string) string {
 	if runID == "" {
 		return ""
 	}
-	a.mu.Lock()
+	a.logMu.Lock()
 	activeID := a.activeRun[cfgID]
-	a.mu.Unlock()
+	a.logMu.Unlock()
 	if activeID == runID {
 		return "running"
 	}
@@ -1094,9 +1173,9 @@ func (a *App) detailTabs(c *ui.Context, t *ui.Theme, p appPalette) {
 // 返回值表示是否存在可用运行。
 func (a *App) ensureDeployRun() bool {
 	cfgID := a.detail.cfg.ID
-	a.mu.Lock()
+	a.logMu.Lock()
 	active := a.activeRun[cfgID]
-	a.mu.Unlock()
+	a.logMu.Unlock()
 	pick := ""
 	if active != "" {
 		pick = active
@@ -1124,9 +1203,9 @@ func (a *App) ensureDeployRun() bool {
 func (a *App) viewDeployLog() {
 	cfgID := a.detail.cfg.ID
 	if cfgID != "" {
-		a.mu.Lock()
+		a.logMu.Lock()
 		active := a.activeRun[cfgID]
-		a.mu.Unlock()
+		a.logMu.Unlock()
 		switch {
 		case active != "":
 			if a.detail.runID != active {
@@ -1151,12 +1230,13 @@ func (a *App) runOwnedByCurrentConfig(runID string) bool {
 		return false
 	}
 	cfgID := a.detail.cfg.ID
-	a.mu.Lock()
+	a.logMu.Lock()
 	active := a.activeRun[cfgID]
+	a.logMu.Unlock()
 	if active == runID {
-		a.mu.Unlock()
 		return true
 	}
+	a.mu.Lock()
 	owned := false
 	for _, r := range a.runs {
 		if r.ID == runID {
@@ -1832,6 +1912,11 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			return
 		}
 
+		// 统计区：概览卡片 + 状态分布条 + 近 14 天频次柱图
+		a.detailStatsRow(c, p, runs)
+		a.detailStatusBar(c, p, runs)
+		a.detailFreqChart(c, p, runs)
+
 		a.runList.FollowEnd = false
 		runList := ui.List(c.Key("run-list"), &a.runList, len(runs), func(i int) {
 			r := runs[i]
@@ -1863,12 +1948,12 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 							if selected {
 								a.detail.histRunID = ""
 							} else {
-								a.mu.Lock()
+								a.logMu.Lock()
 								if len(a.logs[r.ID]) == 0 {
 									// 之前可能被清屏/尚未落盘：允许从日志文件重新读取
 									delete(a.logLoaded, r.ID)
 								}
-								a.mu.Unlock()
+								a.logMu.Unlock()
 								a.loadRunLog(r.ID)
 								a.detail.histRunID = r.ID
 								a.detail.histLogList.ScrollToEnd()
@@ -1945,6 +2030,7 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 					break
 				}
 			}
+			a.detailStageTimeline(c, p, a.detail.histRunID)
 			a.detailHistoryLogPanel(c, t, p, a.detail.histRunID, status)
 		}
 	})
@@ -1965,9 +2051,9 @@ func (a *App) detailHistoryLogPanel(c *ui.Context, t *ui.Theme, p appPalette, ru
 			}
 		})
 
-		a.mu.Lock()
+		a.logMu.Lock()
 		lines := append([]logLine(nil), a.logs[runID]...)
-		a.mu.Unlock()
+		a.logMu.Unlock()
 		if len(lines) == 0 {
 			empty := p.inset(ui.Row(c.Key("hist-log-empty"))).FillWidth().Grow(1).AlignItems(ui.Center).Justify(ui.Center)
 			empty.Children(func() {
@@ -1979,8 +2065,8 @@ func (a *App) detailHistoryLogPanel(c *ui.Context, t *ui.Theme, p appPalette, ru
 		p.inset(ui.List(c.Key("hist-log-list"), &a.detail.histLogList, len(lines), func(i int) {
 			l := lines[i]
 			col := levelColor(t, l.Level)
-			ui.Row(c.Key("hl-"+strconv.Itoa(i))).Padding(1, 8).Children(func() {
-				ui.Text(c.Key("hl-text-"+strconv.Itoa(i)), l.Text).FontSize(12).Font("monospace").TextColor(col).SingleLine()
+			ui.Row(c.Key("hl-"+strconv.Itoa(i))).Padding(1, 8).FillWidth().Children(func() {
+				ui.Text(c.Key("hl-text-"+strconv.Itoa(i)), l.Text).FontSize(12).Font("monospace").TextColor(col).FillWidth()
 			})
 		})).Grow(1).FillWidth().Background(p.Inset).Border(1, p.Border).Radius(10).Padding(8, 6)
 	})

@@ -286,6 +286,7 @@ func (a *App) showMainWindow() {
 	}
 	a.win.Show()
 	a.win.Focus()
+	a.clearUnreadResult() // 用户主动打开主窗口，清除未读标亮
 	a.invalidate()
 }
 

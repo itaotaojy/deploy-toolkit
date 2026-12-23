@@ -62,6 +62,16 @@ type App struct {
 	services ui.Services // 由 view 注入，用于从后台 goroutine 请求重绘
 	queue    []func()    // 待主线程执行的任务队列
 
+	// logMu 保护运行态/日志缓存（logs、logLoaded、activeRun、runStatus、runStages、
+	// tailLines、tailActive）。与主 mu 拆分：高频日志事件后台持锁追加时，不再和
+	// 主线程读取配置/主机快照的主 mu 互相阻塞，降低渲染帧被抢锁卡住的概率。
+	logMu sync.Mutex
+
+	// 日志事件节流：高频 DeployLog/TailLine 不逐条请求重绘，而是按批次刷新，
+	// 避免每条日志都触发一次整帧构建。
+	logFlushDue time.Time     // 距上次批量刷新的时间
+	logFlushMax time.Duration // 批量刷新的最大间隔（距上一帧刷新）
+
 	// ---------- 顶部导航与页面切换 ----------
 	navTab         int                       // 顶部页签：0=部署 1=主机 2=插件（旧入口，保留兼容）3=设置
 	settingsTab    int                       // 设置页子页签：0=通用 1=扩展 2=通知 3=集成 4=维护
@@ -294,6 +304,18 @@ type App struct {
 	notifyLogsStamp  int               // 通知分发器变更计数（后台 OnChange 递增）
 	notifyLogsFilter string            // 状态筛选：""=全部 success failed
 	notifyLogsErr    string            // 读取记录失败信息
+
+	// ---------- 通知去重：窗口不可见期间由后台 goroutine 直接弹出的结果通知 ----------
+	pendingResultNotify []pendingResultNotify // 等待窗口恢复后在主线程补弹的应用内结果弹窗
+
+	// ---------- 未读结果标亮（类微信/QQ 未读：任务结束后任务栏图标标亮，打开主窗口后清除） ----------
+	unreadResult bool // 有尚未被用户查看的部署结果（mu 保护）
+}
+
+// pendingResultNotify 一条在后台直接触发的部署结果通知（窗口恢复后用于补弹应用内弹窗）。
+type pendingResultNotify struct {
+	RunID string
+	OK    bool
 }
 
 // remoteBotForm 新增/编辑远程机器人内联表单字段。
@@ -348,6 +370,7 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 	a := &App{
 		be:              be,
 		store:           s,
+		logFlushMax:     100 * time.Millisecond, // 日志批量刷新间隔：约 10fps
 		navTab:          0,
 		scene:           viewModeCard, // 需求：默认卡片展示
 		hostsTab:        "hosts",
@@ -413,6 +436,9 @@ func (a *App) Run() error {
 		// 最大化 / 还原后重绘，切换最大化与还原图标
 		win.OnMaximize(func() { a.invalidate() })
 		win.OnUnmaximize(func() { a.invalidate() })
+		// 窗口获得焦点或从最小化还原时，视为用户已查看结果，清除任务栏未读标亮
+		win.OnFocus(func() { a.clearUnreadResult() })
+		win.OnRestore(func() { a.clearUnreadResult() })
 		a.setupTray()
 	})
 	// 退出前销毁托盘图标
@@ -453,32 +479,70 @@ func (a *App) send(cmd events.Command) {
 }
 
 // pump 订阅后台事件，写入状态后请求重绘（运行在独立 goroutine）。
+// 日志类高频事件（DeployLog / TailLine / HostResult）合并到同一刷新批次：
+// 不逐条 Invalidate，避免每条日志都触发一次整帧构建，把主线程帧耗时推高。
 func (a *App) pump() {
 	for evt := range a.be.Deps.Evt {
-		a.apply(evt)
-		a.invalidate()
+		kind := a.apply(evt)
+		if kind == eventKindLog {
+			a.markLogDirty()
+		} else {
+			a.invalidate()
+		}
 	}
 }
 
-// apply 在后台 goroutine 中处理一条 UiEvent（全程持有 a.mu）。
-func (a *App) apply(evt events.UiEvent) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+// eventKind 标识事件类别，供 pump 决定是否走日志批量刷新。
+type eventKind int
+
+const (
+	eventKindOther eventKind = iota // 普通状态变化：立即请求重绘
+	eventKindLog                    // 日志行追加：节流批量刷新
+)
+
+// markLogDirty 把日志缓存标记为待刷新，并按批次间隔请求一次重绘：
+// 距上一帧刷新未满 logFlushMax 时只置脏，由后续事件或下一帧收尾，避免密集日志下
+// 每收到一行都产生一次 InvalidateRect / 整帧重建。
+func (a *App) markLogDirty() {
+	a.logMu.Lock()
+	due := a.logFlushDue
+	a.logMu.Unlock()
+	now := time.Now()
+	if due.IsZero() || now.Sub(due) >= a.logFlushMax {
+		a.invalidate()
+		a.logMu.Lock()
+		a.logFlushDue = now
+		a.logMu.Unlock()
+	}
+}
+
+// apply 在后台 goroutine 中处理一条 UiEvent；返回事件类别（日志类走批量刷新）。
+// 运行态/日志缓存用 logMu 保护，其余界面快照用主 mu 保护。
+func (a *App) apply(evt events.UiEvent) eventKind {
 	switch e := evt.(type) {
 	case events.DeployLog:
 		// 部署过程日志行：追加到对应 run 的缓存
 		a.appendLogLocked(e.RunID, e.Line, e.Level)
+		return eventKindLog
 
 	case events.DeployStarted:
 		// 部署/打包/重启开始：记录运行态，并让详情页切到这次运行
+		a.logMu.Lock()
+		if a.runStatus == nil {
+			a.runStatus = map[string]string{}
+		}
 		a.runStatus[e.RunID] = "running"
 		if a.runStages == nil {
 			a.runStages = map[string]map[string]int{}
 		}
 		a.runStages[e.RunID] = map[string]int{}
+		if a.activeRun == nil {
+			a.activeRun = map[string]string{}
+		}
 		if e.ConfigID != "" {
 			a.activeRun[e.ConfigID] = e.RunID
 		}
+		a.logMu.Unlock()
 		cfgID := e.ConfigID
 		runID := e.RunID
 		a.queue = append(a.queue, func() {
@@ -499,6 +563,10 @@ func (a *App) apply(evt events.UiEvent) {
 
 	case events.DeployFinished:
 		// 运行结束：更新状态、清理 activeRun，并排队刷新快照与详情数据
+		a.logMu.Lock()
+		if a.runStatus == nil {
+			a.runStatus = map[string]string{}
+		}
 		if e.OK {
 			a.runStatus[e.RunID] = "done"
 		} else {
@@ -509,22 +577,42 @@ func (a *App) apply(evt events.UiEvent) {
 				delete(a.activeRun, cid)
 			}
 		}
+		a.logMu.Unlock()
 		runID, ok := e.RunID, e.OK
-		a.queue = append(a.queue, func() {
-			a.reloadSnapshots()
-			if a.detailOpen {
-				a.refreshDetailData()
-				// 若详情页当前停留在这次运行上，顺序补读一次完整日志文件（拿到历史行时间戳）
-				if a.detail.runID == runID {
-					a.loadRunLog(runID)
+		// 标记存在未读结果：任务结束（无论成功失败）后任务栏图标标亮，等用户打开主窗口再清除。
+		a.markUnreadResult()
+		// 窗口可见：在主线程队列里刷新快照/详情并弹应用内结果弹窗；
+		// 窗口不可见（隐藏到托盘 / 最小化）：主线程队列不会在帧循环外执行，
+		// 直接由后台 goroutine 触发系统通知，避免通知被攒到重新打开界面才弹出。
+		if a.windowVisible() {
+			a.queue = append(a.queue, func() {
+				a.reloadSnapshots()
+				if a.detailOpen {
+					a.refreshDetailData()
+					// 若详情页当前停留在这次运行上，顺序补读一次完整日志文件（拿到历史行时间戳）
+					if a.detail.runID == runID {
+						a.loadRunLog(runID)
+					}
 				}
-			}
-			a.notifyRunFinished(runID, ok)
-		})
+				a.notifyRunFinished(runID, ok)
+			})
+		} else {
+			a.notifyRunFinishedBackground(runID, ok)
+			a.queue = append(a.queue, func() {
+				a.reloadSnapshots()
+				if a.detailOpen {
+					a.refreshDetailData()
+					if a.detail.runID == runID {
+						a.loadRunLog(runID)
+					}
+				}
+			})
+		}
 		a.queue = append(a.queue, a.syncTray)
 
 	case events.HostTestResult:
 		// 主机测试结果：保存文本供主机列表展示；批量探测中同步累计进度。
+		a.mu.Lock()
 		a.testResult[e.HostID] = e.Message
 		if a.probeRunning {
 			a.probeDone++
@@ -534,25 +622,32 @@ func (a *App) apply(evt events.UiEvent) {
 				a.probeFail++
 			}
 		}
+		a.mu.Unlock()
 
 	case events.TestHostFormResult:
 		// 主机编辑表单“测试连接”结果：只更新表单内联状态，不影响主机卡片上的测试结果。
+		a.mu.Lock()
 		a.hfTesting = false
 		a.hfTestDone = true
 		a.hfTestOK = e.OK
 		a.hfTestMsg = e.Message
+		a.mu.Unlock()
 
 	case events.ProbeAllStarted:
 		// 批量探测开始：清空旧结果，卡片进入“探测中”状态。
+		a.mu.Lock()
 		a.probeRunning = true
 		a.probeTotal = e.Total
 		a.probeDone, a.probeOK, a.probeFail = 0, 0, 0
 		a.testResult = map[string]string{}
+		a.mu.Unlock()
 
 	case events.ProbeAllFinished:
+		a.mu.Lock()
 		a.probeRunning = false
 		a.probeTotal, a.probeOK, a.probeFail = e.Total, e.OKCount, e.FailCount
 		a.probeDone = e.Total
+		a.mu.Unlock()
 
 	case events.Toast:
 		// 后台主动提示（如 tail 异常）
@@ -561,9 +656,11 @@ func (a *App) apply(evt events.UiEvent) {
 	case events.HostResult:
 		// 单主机结果：按事件携带的 RunID 归入对应运行的日志流，避免串到其他配置
 		a.appendLogLocked(e.RunID, hostResultLine(e), events.LevelInfo)
+		return eventKindLog
 
 	case events.Stage:
 		// 阶段事件：记录每个阶段的进行中 / 完成 / 失败，供「运行」页签阶段进度条展示。
+		a.logMu.Lock()
 		if a.runStages == nil {
 			a.runStages = map[string]map[string]int{}
 		}
@@ -571,9 +668,17 @@ func (a *App) apply(evt events.UiEvent) {
 			a.runStages[e.RunID] = map[string]int{}
 		}
 		a.runStages[e.RunID][e.Stage] = int(e.Status)
+		a.logMu.Unlock()
 
 	case events.TailLine:
 		// 远程日志 tail 行：按 (hostID, path) 追加
+		a.logMu.Lock()
+		if a.tailLines == nil {
+			a.tailLines = map[string][]logLine{}
+		}
+		if a.tailActive == nil {
+			a.tailActive = map[string]bool{}
+		}
 		key := detailTailKey(e.HostID, e.Path)
 		lines := a.tailLines[key]
 		lines = append(lines, logLine{Text: e.Line, Level: e.Level})
@@ -582,14 +687,19 @@ func (a *App) apply(evt events.UiEvent) {
 		}
 		a.tailLines[key] = lines
 		a.tailActive[key] = true
+		a.logMu.Unlock()
+		return eventKindLog
 
 	case events.TailStopped:
 		// 远程日志流结束（用户关闭或连接断开）
+		a.logMu.Lock()
 		delete(a.tailActive, detailTailKey(e.HostID, e.Path))
+		a.logMu.Unlock()
 
 	case events.RemoteDirListed:
 		// 远程文件浏览器结果：主线程队列里写入详情页状态（忽略过期请求）
 		hostID, pathStr, entries, errStr := e.HostID, e.Path, e.Entries, e.Error
+		a.mu.Lock()
 		a.queue = append(a.queue, func() {
 			if !a.detailOpen || !a.detail.browseOpen {
 				return
@@ -606,8 +716,10 @@ func (a *App) apply(evt events.UiEvent) {
 			a.detail.browseErr = ""
 			a.detail.browseEntries = entries
 		})
+		a.mu.Unlock()
 
 	case events.ToolchainProbeResult:
+		a.mu.Lock()
 		if a.toolProbe == nil {
 			a.toolProbe = map[string]string{}
 		}
@@ -645,9 +757,11 @@ func (a *App) apply(evt events.UiEvent) {
 				a.applyToolchainAutoFill(kind, resolved)
 			}
 		})
+		a.mu.Unlock()
 
 	case events.ServiceStatusResult:
 		// 后台服务状态查询结果（进入设置页、每次服务操作后自动刷新）
+		a.mu.Lock()
 		a.svcLoaded = true
 		a.svcState = e.State
 		a.svcStartType = e.StartType
@@ -665,9 +779,11 @@ func (a *App) apply(evt events.UiEvent) {
 		if e.State == "running" {
 			a.svcPollLeft = 0
 		}
+		a.mu.Unlock()
 
 	case events.ServiceActionResult:
 		// 服务操作（提权 CLI）结果：清除处理中状态、提示并收场弹窗
+		a.mu.Lock()
 		a.svcBusy = ""
 		a.svcActionErr = ""
 		if e.OK {
@@ -677,9 +793,11 @@ func (a *App) apply(evt events.UiEvent) {
 			a.svcActionErr = e.Message
 			a.setToastLocked("服务操作失败："+e.Message, false)
 		}
+		a.mu.Unlock()
 
 	case events.UpdateCheckResult:
 		// “检查更新”结果：写入设置页版本更新状态，并弹一条 toast
+		a.mu.Lock()
 		a.upd.checking = false
 		if e.Error != nil {
 			a.upd.err = *e.Error
@@ -697,15 +815,19 @@ func (a *App) apply(evt events.UiEvent) {
 			a.upd.latest = nil
 			a.setToastLocked("已是最新版本", true)
 		}
+		a.mu.Unlock()
 
 	case events.UpdateDownloadProgress:
 		// 更新包下载进度
+		a.mu.Lock()
 		a.upd.downloading = true
 		a.upd.received = e.Received
 		a.upd.total = e.Total
+		a.mu.Unlock()
 
 	case events.UpdateDownloadDone:
 		// 更新包下载结束（仅下载并解压，不做自动安装）
+		a.mu.Lock()
 		a.upd.downloading = false
 		a.upd.doneOK = e.OK
 		a.upd.doneMsg = e.Message
@@ -719,9 +841,11 @@ func (a *App) apply(evt events.UiEvent) {
 		} else {
 			a.setToastLocked("下载更新失败: "+e.Message, false)
 		}
+		a.mu.Unlock()
 
 	case events.PluginIndexUpdated:
 		// 插件索引刷新结果：重新读取本地缓存并记录错误/回退状态
+		a.mu.Lock()
 		a.pluginIndexLoading = false
 		a.pluginIndexLoaded = true
 		if idx, fa := a.pluginManager().CachedIndex(); idx != nil {
@@ -747,9 +871,11 @@ func (a *App) apply(evt events.UiEvent) {
 			a.pluginIndexStale = false
 			a.setToastLocked(fmt.Sprintf("索引已更新（%d 个插件）", e.Count), true)
 		}
+		a.mu.Unlock()
 
 	case events.PluginPlanResult:
 		// 安装计划结果：成功打开确认弹窗，失败打开错误弹窗
+		a.mu.Lock()
 		a.pluginInstalling = false
 		a.pluginBusy = ""
 		if e.ErrorText != "" {
@@ -763,9 +889,11 @@ func (a *App) apply(evt events.UiEvent) {
 			a.pluginInstallErr = ""
 			a.pluginModalForce = e.Plan != nil && e.Plan.AlreadyInstalled && e.Plan.Force
 		}
+		a.mu.Unlock()
 
 	case events.PluginOpResult:
 		// 插件写操作结果：清理处理中状态，成功后失效已安装缓存
+		a.mu.Lock()
 		a.pluginInstalling = false
 		a.pluginBusy = ""
 		a.pluginInstalledLoaded = false
@@ -799,34 +927,50 @@ func (a *App) apply(evt events.UiEvent) {
 				a.setToastLocked(e.Message, false)
 			}
 		}
+		a.mu.Unlock()
 
 	case events.PluginRemoveBlocked:
 		// 卸载被配置引用拦截：弹出“仍然卸载”确认弹窗
+		a.mu.Lock()
 		a.pluginBusy = ""
 		a.pluginConfirmRemove = e.Name
 		a.pluginRemoveRefs = e.Refs
 		a.pluginInstallErr = ""
 		a.pluginModal = "uninstall"
+		a.mu.Unlock()
 
 	case events.InboundStatus:
 		// 入站回调监听状态回传：更新设置页卡片状态文案
+		a.mu.Lock()
 		a.inboundStatusGot = true
 		a.inboundStatusAddr = e.Addr
 		a.inboundStatusErr = e.Err
+		a.mu.Unlock()
 
 	case events.InboundNotify:
 		// 通用入站通知：刷新通知记录，并按系统通知设置提醒（主线程执行）
+		a.mu.Lock()
 		a.notifyLogsStamp++
 		ev := e
-		a.queue = append(a.queue, func() { a.showInboundNotify(ev) })
+		// 窗口不可见时由后台 goroutine 直接弹系统通知，不排队到主线程帧循环；
+		// 窗口可见时仍走主线程回调，保持现有应用内提示行为。
+		if a.windowVisible() {
+			a.queue = append(a.queue, func() { a.showInboundNotify(ev) })
+		} else {
+			a.showInboundNotifyBackground(ev)
+		}
+		a.mu.Unlock()
 
 	case events.OpenRunLog:
 		// IM 回调 view_log：主线程打开对应配置详情日志页签
 		cfgID, runID := e.ConfigID, e.RunID
+		a.mu.Lock()
 		a.queue = append(a.queue, func() { a.openRunLogMain(cfgID, runID) })
+		a.mu.Unlock()
 
 	case events.RemoteBotStatus:
 		// 远程机器人连接状态变化：更新设置页列表行状态与错误摘要
+		a.mu.Lock()
 		for i := range a.remoteBots {
 			if a.remoteBots[i].ID != e.BotID {
 				continue
@@ -846,9 +990,11 @@ func (a *App) apply(evt events.UiEvent) {
 			a.remoteBotFormErr = e.LastError
 			a.remoteBotErrAt = time.Now()
 		}
+		a.mu.Unlock()
 
 	case events.RemoteBotTestResult:
 		// 测试连接结果：更新行状态、按钮状态并 toast 提示
+		a.mu.Lock()
 		delete(a.remoteBotTesting, e.BotID)
 		for i := range a.remoteBots {
 			if a.remoteBots[i].ID != e.BotID {
@@ -872,10 +1018,12 @@ func (a *App) apply(evt events.UiEvent) {
 			a.remoteBotErrAt = time.Now()
 			a.setToastLocked("连接失败："+e.Err, false)
 		}
+		a.mu.Unlock()
 
 	default:
 		slog.Debug("未处理的后台事件", "kind", evt)
 	}
+	return eventKindOther
 }
 
 // setToastLocked 设置底部提示（调用方须持有 a.mu）。
@@ -894,11 +1042,15 @@ func hostResultLine(e events.HostResult) string {
 	return "[HOST] " + e.HostID + " " + status + " " + e.Message
 }
 
-// appendLogLocked 追加部署日志到缓存（调用方须持有 a.mu）。
+// appendLogLocked 追加部署日志到缓存（调用方须持有 a.logMu）。
 // 只接受带明确 RunID 的事件，不再兜底写入“当前正在查看的运行”，避免不同配置的日志互相污染。
 func (a *App) appendLogLocked(runID, line string, level events.LogLevel) {
 	if runID == "" || isBlankLogLine(line) {
 		return
+	}
+	a.logMu.Lock()
+	if a.logs == nil {
+		a.logs = map[string][]logLine{}
 	}
 	lines := a.logs[runID]
 	lines = append(lines, logLine{Text: line, Level: level})
@@ -906,6 +1058,7 @@ func (a *App) appendLogLocked(runID, line string, level events.LogLevel) {
 		lines = lines[len(lines)-2000:]
 	}
 	a.logs[runID] = lines
+	a.logMu.Unlock()
 }
 
 // reloadSnapshots 刷新存储快照（自己加锁，供主线程队列调用）。
@@ -1037,6 +1190,11 @@ func (a *App) settingInt(key string, def int64) int64 {
 // view 每帧构建整个窗口界面（MyGo 声明式 UI：状态变化后重建视图树）。
 func (a *App) view(c *ui.Context) {
 	a.drain() // 先执行后台排队的任务（刷新快照、切换详情等）
+	a.flushPendingResultNotifies() // 窗口恢复可见后，补弹挂起的应用内结果弹窗
+	// 主窗口可见且有未读结果时，视为用户已在查看，兜底清除任务栏标亮（聚焦/还原监听之外的保险）
+	if a.windowVisible() && a.hasUnreadResult() {
+		a.clearUnreadResult()
+	}
 
 	a.mu.Lock()
 	a.services = c.Services()
@@ -1171,8 +1329,10 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 
 		// ---------- 右：运行中任务胶囊（仅运行中显示，点击打开任务抽屉）+ 自绘窗口控制按钮 ----------
 		ui.Row(c.Key("topnav-right")).Width(278).Height(navBarHeight).Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
-			a.mu.Lock()
+			a.logMu.Lock()
 			runningN := len(a.activeRun)
+			a.logMu.Unlock()
+			a.mu.Lock()
 			drawerOn := a.taskDrawerOpen
 			a.mu.Unlock()
 			if runningN > 0 {
@@ -1184,8 +1344,13 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 				} else if pill.Hovered() {
 					pill.Background(p.Accent.Alpha(0.22))
 				}
+				// 转圈 loading 的颜色随胶囊状态联动：抽屉展开用反白，普通态用柔和强调文字色。
+				spinnerColor := p.AccentTextSoft
+				if drawerOn {
+					spinnerColor = p.AccentText
+				}
 				pill.Children(func() {
-					ui.Box(c).Size(6, 6).Radius(3).Background(p.AccentTextSoft)
+					ui.Spinner(c).TextColor(spinnerColor)
 					ui.Text(c, fmt.Sprintf("运行中 %d", runningN)).FontSize(12).FontWeight(600).SingleLine()
 				})
 				if pill.Clicked() {
@@ -1261,6 +1426,47 @@ func (a *App) drain() {
 			fn()
 		}
 	}
+}
+
+// windowVisible 主窗口当前是否可见且未最小化。窗口隐藏到托盘 / 最小化 / 被遮挡时
+// MyGo 不会持续重绘，主线程队列里的任务不会在帧循环外执行；通知需要在后台直接触发。
+func (a *App) windowVisible() bool {
+	if a.win == nil {
+		return true
+	}
+	if a.win.IsMinimized() {
+		return false
+	}
+	return a.win.IsVisible()
+}
+
+// markUnreadResult 标记存在未读部署结果：后台线程可调用；任务结束后任务栏图标标亮，
+// 直到用户把主窗口切到前台再清除。重复标记幂等。
+func (a *App) markUnreadResult() {
+	a.mu.Lock()
+	a.unreadResult = true
+	a.mu.Unlock()
+	if a.win != nil {
+		a.win.FlashFrame(true)
+	}
+}
+
+// clearUnreadResult 清除未读标亮（用户打开/聚焦主窗口后调用），停止任务栏闪烁。
+func (a *App) clearUnreadResult() {
+	a.mu.Lock()
+	had := a.unreadResult
+	a.unreadResult = false
+	a.mu.Unlock()
+	if had && a.win != nil {
+		a.win.FlashFrame(false)
+	}
+}
+
+// hasUnreadResult 是否存在未读部署结果。
+func (a *App) hasUnreadResult() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unreadResult
 }
 
 // toastBar 底部浮动提示条（3 秒后自动消失）：居中、带状态色描边与阴影。

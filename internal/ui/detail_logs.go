@@ -80,9 +80,9 @@ func (a *App) loadRunLog(runID string) {
 	if runID == "" {
 		return
 	}
-	a.mu.Lock()
+	a.logMu.Lock()
 	if a.logLoaded[runID] {
-		a.mu.Unlock()
+		a.logMu.Unlock()
 		return
 	}
 	// 优先使用详情页运行记录里的 LogPath，其次全局快照，最后按约定拼路径
@@ -94,14 +94,16 @@ func (a *App) loadRunLog(runID string) {
 		}
 	}
 	if logPath == "" {
+		a.mu.Lock()
 		for _, r := range a.runs {
 			if r.ID == runID && r.LogPath != "" {
 				logPath = r.LogPath
 				break
 			}
 		}
+		a.mu.Unlock()
 	}
-	a.mu.Unlock()
+	a.logMu.Unlock()
 
 	if logPath == "" {
 		logPath = filepath.Join(a.be.Deps.RunsDir, runID+".log")
@@ -110,9 +112,9 @@ func (a *App) loadRunLog(runID string) {
 	if err != nil {
 		// 文件还不存在（如刚启动的运行）：标记已加载，避免每帧重复读盘
 		slog.Debug("运行日志文件暂不可读", "run", runID, "path", logPath, "err", err)
-		a.mu.Lock()
+		a.logMu.Lock()
 		a.logLoaded[runID] = true
-		a.mu.Unlock()
+		a.logMu.Unlock()
 		return
 	}
 	if truncated {
@@ -136,10 +138,13 @@ func (a *App) loadRunLog(runID string) {
 		lines = lines[len(lines)-2000:]
 	}
 
-	a.mu.Lock()
+	a.logMu.Lock()
+	if a.logs == nil {
+		a.logs = map[string][]logLine{}
+	}
 	a.logs[runID] = lines
 	a.logLoaded[runID] = true
-	a.mu.Unlock()
+	a.logMu.Unlock()
 }
 
 // readFileTail 读取文件末尾最多 maxBytes 字节（文件更小时读取全部），返回内容与是否发生截断。
@@ -174,9 +179,9 @@ func (a *App) rawLogLines() []logLine {
 		if !a.runOwnedByCurrentConfig(a.detail.runID) {
 			return nil
 		}
-		a.mu.Lock()
+		a.logMu.Lock()
 		lines := a.logs[a.detail.runID]
-		a.mu.Unlock()
+		a.logMu.Unlock()
 		return lines
 	}
 	idx := a.detail.logView - 1
@@ -184,17 +189,43 @@ func (a *App) rawLogLines() []logLine {
 		return nil
 	}
 	tt := a.detail.openTails[idx]
-	a.mu.Lock()
+	a.logMu.Lock()
 	lines := a.tailLines[detailTailKey(tt.HostID, tt.Path)]
-	a.mu.Unlock()
+	a.logMu.Unlock()
 	return lines
 }
 
+// sourceVersion 给日志切片算一个轻量版本指纹：行数 + 最后一行文本前若干字符。
+// 用于判断过滤缓存是否可复用，避免每帧对全部行重复 ToLower 子串匹配。
+func sourceVersion(lines []logLine) string {
+	n := len(lines)
+	if n == 0 {
+		return "0"
+	}
+	last := lines[n-1].Text
+	if len(last) > 24 {
+		last = last[:24]
+	}
+	return strconv.Itoa(n) + ":" + last
+}
+
 // filterLogLines 按关键字过滤日志行（不区分大小写的子串匹配；空关键字返回原切片）。
-func filterLogLines(lines []logLine, q string) []logLine {
+// 结果按关键字 + 源版本指纹缓存：日志未变化、关键字未变时直接复用上一帧结果，
+// 避免每帧对全部行做 ToLower 复制与子串扫描。
+func (a *App) filterLogLines(lines []logLine, q string) []logLine {
 	q = strings.ToLower(strings.TrimSpace(q))
+	version := sourceVersion(lines)
+	key := q + "|" + version
+	if a.detail.filterCacheKey == key && a.detail.filterCacheLines != nil {
+		return a.detail.filterCacheLines
+	}
 	if q == "" {
-		return lines
+		// 空关键字：返回源切片的浅拷贝，避免后续（暂停截断）越界改到共享切片
+		out := make([]logLine, len(lines))
+		copy(out, lines)
+		a.detail.filterCacheKey = key
+		a.detail.filterCacheLines = out
+		return out
 	}
 	out := make([]logLine, 0, len(lines))
 	for _, l := range lines {
@@ -202,6 +233,8 @@ func filterLogLines(lines []logLine, q string) []logLine {
 			out = append(out, l)
 		}
 	}
+	a.detail.filterCacheKey = key
+	a.detail.filterCacheLines = out
 	return out
 }
 
@@ -769,10 +802,10 @@ func (a *App) closeTailTab(target detailLogTab) {
 	}
 	// 释放该流对应的本地缓存
 	key := detailTailKey(tt.HostID, tt.Path)
-	a.mu.Lock()
+	a.logMu.Lock()
 	delete(a.tailLines, key)
 	delete(a.tailActive, key)
-	a.mu.Unlock()
+	a.logMu.Unlock()
 }
 
 // addLogSource 把“主机 + 路径”添加为该配置的日志源并持久化。
@@ -879,7 +912,7 @@ func (a *App) logToolbar(c *ui.Context, p appPalette) {
 				a.detail.paused = true
 				a.detail.autoScroll = false
 				// 记录当前（过滤后）可见行数，暂停期间最多只显示这么多行
-				a.detail.pausedAt = len(filterLogLines(a.rawLogLines(), a.detail.filter))
+				a.detail.pausedAt = len(a.filterLogLines(a.rawLogLines(), a.detail.filter))
 			}
 		}
 
@@ -909,7 +942,7 @@ func (a *App) logToolbar(c *ui.Context, p appPalette) {
 
 // exportLogs 导出当前子标签的（过滤后）日志到 DataDir/exports/ 下。
 func (a *App) exportLogs() {
-	lines := filterLogLines(a.rawLogLines(), a.detail.filter)
+	lines := a.filterLogLines(a.rawLogLines(), a.detail.filter)
 	if len(lines) == 0 {
 		a.toast("当前没有可导出的日志", false)
 		return
@@ -946,20 +979,20 @@ func (a *App) clearLogs() {
 			a.toast("当前没有日志", false)
 			return
 		}
-		a.mu.Lock()
+		a.logMu.Lock()
 		delete(a.logs, a.detail.runID)
 		// 标记为已加载，防止下一帧又从文件里读回来
 		a.logLoaded[a.detail.runID] = true
-		a.mu.Unlock()
+		a.logMu.Unlock()
 	} else {
 		idx := a.detail.logView - 1
 		if idx < 0 || idx >= len(a.detail.openTails) {
 			return
 		}
 		tt := a.detail.openTails[idx]
-		a.mu.Lock()
+		a.logMu.Lock()
 		delete(a.tailLines, detailTailKey(tt.HostID, tt.Path))
-		a.mu.Unlock()
+		a.logMu.Unlock()
 	}
 	a.detail.paused = false
 	a.detail.pausedAt = 0
@@ -968,7 +1001,7 @@ func (a *App) clearLogs() {
 
 // logViewport 日志显示区：虚拟化 List，等宽字体按级别着色；自动跟随底部；空状态给出引导文案。
 func (a *App) logViewport(c *ui.Context, t *ui.Theme, p appPalette) {
-	lines := filterLogLines(a.rawLogLines(), a.detail.filter)
+	lines := a.filterLogLines(a.rawLogLines(), a.detail.filter)
 	// 暂停时冻结在暂停那一刻的行数（只截断不丢失：恢复后能继续看到全部）
 	if a.detail.paused && a.detail.pausedAt >= 0 && a.detail.pausedAt < len(lines) {
 		lines = lines[:a.detail.pausedAt]
@@ -988,10 +1021,11 @@ func (a *App) logViewport(c *ui.Context, t *ui.Theme, p appPalette) {
 	view := p.inset(ui.List(c.Key("detail-log-list"), &a.logList, len(lines), func(i int) {
 		l := lines[i]
 		col := levelColor(t, l.Level)
-		ui.Row(c.Key("dl-"+strconv.Itoa(i))).Padding(2, 10).Children(func() {
-			ui.Text(c.Key("dl-text-"+strconv.Itoa(i)), l.Text).
-				FontSize(12.5).Font("monospace").TextColor(col).SingleLine()
-		})
+		// 长日志行允许换行完整展示（不 SingleLine、不截断），避免信息被省略号吞掉。
+			ui.Row(c.Key("dl-"+strconv.Itoa(i))).Padding(2, 10).FillWidth().Children(func() {
+				ui.Text(c.Key("dl-text-"+strconv.Itoa(i)), l.Text).
+					FontSize(12.5).Font("monospace").TextColor(col).FillWidth()
+			})
 	})).Grow(1).FillWidth().Background(p.Inset).Border(1, p.Border).Radius(10).Padding(10, 8).Children(func() {
 		if len(lines) == 0 {
 			ui.Row(c.Key("dl-empty-row")).FillWidth().Center().Padding(24, 8).Children(func() {

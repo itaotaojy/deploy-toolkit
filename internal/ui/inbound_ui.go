@@ -90,6 +90,19 @@ func (a *App) showInboundNotify(ev events.InboundNotify) {
 	if a.serviceRunning() {
 		return
 	}
+	a.dispatchInboundNotify(ev)
+}
+
+// showInboundNotifyBackground 后台 goroutine 直接处理入站提醒（窗口不可见时调用），不排队到主线程帧循环。
+func (a *App) showInboundNotifyBackground(ev events.InboundNotify) {
+	if a.serviceRunning() {
+		return
+	}
+	a.dispatchInboundNotify(ev)
+}
+
+// dispatchInboundNotify 按系统通知设置弹出提醒；窗口不可见时 app 模式自动降级为系统 Toast，避免漏通知。
+func (a *App) dispatchInboundNotify(ev events.InboundNotify) {
 	icon := "🔔"
 	ok := true
 	switch ev.Level {
@@ -108,6 +121,11 @@ func (a *App) showInboundNotify(ev events.InboundNotify) {
 	case "off":
 		// 仅在通知记录中保留，不额外提醒
 	default: // app
+		// 窗口不可见：应用内 toast 不会渲染，降级为系统 Toast 提醒，避免通知被攒到重新打开界面。
+		if !a.windowVisible() {
+			notify.Show(ok, title, ev.Text, notify.Toast)
+			return
+		}
 		a.toast("入站通知："+ev.Title, ok)
 	}
 }

@@ -59,9 +59,9 @@ func (a *App) deleteDetailConfig() {
 		return
 	}
 	cfgID := a.detail.cfg.ID
-	a.mu.Lock()
+	a.logMu.Lock()
 	running := a.activeRun[cfgID] != ""
-	a.mu.Unlock()
+	a.logMu.Unlock()
 	if running {
 		a.delCfgConfirm = false
 		a.toast("该配置正在运行，请先停止任务再删除", false)
@@ -88,13 +88,13 @@ func (a *App) detailStageBar(c *ui.Context, p appPalette) {
 		return
 	}
 	stages := []struct{ key, label string }{{"BUILD", "构建"}, {"UPLOAD", "上传"}, {"EXEC", "执行"}}
-	a.mu.Lock()
+	a.logMu.Lock()
 	rec := a.runStages[runID]
 	recCopy := make(map[string]int, len(rec))
 	for k, v := range rec {
 		recCopy[k] = v
 	}
-	a.mu.Unlock()
+	a.logMu.Unlock()
 	status := a.detailRunStatus(a.detail.cfg.ID, runID)
 
 	row := p.card(ui.Row(c.Key("run-stage-bar"))).FillWidth().Padding(10, 14).Gap(10).AlignItems(ui.Center)

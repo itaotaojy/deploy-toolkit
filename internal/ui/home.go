@@ -519,9 +519,9 @@ func (a *App) deleteSelectedConfigs() {
 	}
 	deleted, failed := 0, 0
 	for id := range a.selectedCfgIDs {
-		a.mu.Lock()
+		a.logMu.Lock()
 		running := a.activeRun[id] != ""
-		a.mu.Unlock()
+		a.logMu.Unlock()
 		if running {
 			failed++
 			continue
@@ -549,9 +549,9 @@ func (a *App) deleteSelectedConfigs() {
 // 返回值 status: "running" | "success" | "fail" | ""（从未运行）。
 // 优先使用 activeRun（本进程正在运行的任务，最准确），否则取 runs 中该配置的第一条。
 func (a *App) configRunState(cfgID string, runs []model.DeployRun, _ bool) (runID, status string) {
-	a.mu.Lock()
+	a.logMu.Lock()
 	activeID := a.activeRun[cfgID]
-	a.mu.Unlock()
+	a.logMu.Unlock()
 	if activeID != "" {
 		return activeID, "running"
 	}

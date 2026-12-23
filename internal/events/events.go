@@ -78,11 +78,19 @@ type ProbeAllHostsCmd struct{}
 
 // StartDeployCmd 启动一次部署。EntryIDs 非空 = 弹窗勾选的精确条目集合；空 = 全部启用条目。
 // TargetHostIDs 非空 = 只对这些目标主机执行（在配置好的目标主机中多选）。
+// Targets 非空 = 精确勾选的“产物-主机”目标项（entry_id + host_id），优先级高于 EntryIDs/TargetHostIDs。
 type StartDeployCmd struct {
 	ConfigID      string
 	SkipBuild     bool
 	EntryIDs      []string
 	TargetHostIDs []string
+	Targets       []TargetPick
+}
+
+// TargetPick 一个被勾选的执行目标：指定产物条目 + 目标主机。
+type TargetPick struct {
+	EntryID string
+	HostID  string
 }
 
 // BuildOnlyCmd 仅执行 Maven 构建（不部署）。ForceClean = goal 未含 clean 时强制加 clean。
@@ -97,6 +105,7 @@ type RestartOnlyCmd struct {
 	ConfigID      string
 	EntryIDs      []string
 	TargetHostIDs []string
+	Targets       []TargetPick
 }
 
 // UploadOnlyCmd 仅上传：跳过构建、上传后命令与健康检查，只把已有产物上传到目标主机。
@@ -104,6 +113,7 @@ type UploadOnlyCmd struct {
 	ConfigID      string
 	EntryIDs      []string
 	TargetHostIDs []string
+	Targets       []TargetPick
 }
 
 // StopDeployCmd 中止一次部署。

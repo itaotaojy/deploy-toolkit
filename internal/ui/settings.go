@@ -314,8 +314,8 @@ func (a *App) appLogCard(c *ui.Context, p appPalette) {
 					return
 				}
 				for i, line := range lines {
-					ui.Text(c.Key("applog-line-"+strconv.Itoa(i)), line).FontSize(11.5).Font("monospace").
-						TextColor(appLogLineColor(p, line)).SingleLine()
+					ui.Text(c.Key("applog-line-"+strconv.Itoa(i)), line).FontSize(11.5).Font("monospace").FillWidth().
+						TextColor(appLogLineColor(p, line))
 				}
 			})
 			a.autoCopyAppLogSelection(c, linesCol)

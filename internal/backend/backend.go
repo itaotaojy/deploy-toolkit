@@ -107,19 +107,19 @@ func (b *Backend) startRemoteBotAction(action, configID, branch, trigger string)
 		}
 		return b.startBuildOnly(config, buildOnlyOpts{branch: branch, trigger: trigger})
 	case "deploy":
-		entries, err := b.selectEntries(configID, nil, nil)
+		entries, err := b.selectEntries(configID, nil, nil, nil)
 		if err != nil {
 			return "", err
 		}
 		return pipeline.StartDeployWithOptions(b.Deps, config, entries, false, trigger, pipeline.RunOptions{Branch: branch})
 	case "upload":
-		entries, err := b.selectEntries(configID, nil, nil)
+		entries, err := b.selectEntries(configID, nil, nil, nil)
 		if err != nil {
 			return "", err
 		}
 		return pipeline.StartUpload(b.Deps, config, entries, trigger)
 	case "restart":
-		entries, err := b.selectEntries(configID, nil, nil)
+		entries, err := b.selectEntries(configID, nil, nil, nil)
 		if err != nil {
 			return "", err
 		}
@@ -148,7 +148,7 @@ func (b *Backend) reloadRemoteBots(botID string, test, reconnect bool) {
 
 // redeployFromCallback 供入站 IM 回调 redeploy 动作调用：按原运行的配置重新发起一次部署。
 func (b *Backend) redeployFromCallback(configID string) (string, error) {
-	runID, err := b.startDeployByConfig(configID, false, nil, nil, "im_callback")
+	runID, err := b.startDeployByConfig(configID, false, nil, nil, nil, "im_callback")
 	if err != nil {
 		slog.Error("IM 回调重新部署失败", "config", configID, "err", err)
 		return "", err
@@ -222,13 +222,13 @@ func (b *Backend) dispatch(cmd events.Command) {
 	case *events.ProbeAllHostsCmd:
 		go b.probeAllHosts()
 	case *events.StartDeployCmd:
-		go b.startDeploy(c.ConfigID, c.SkipBuild, c.EntryIDs, c.TargetHostIDs, "manual")
+		go b.startDeploy(c.ConfigID, c.SkipBuild, c.EntryIDs, c.TargetHostIDs, c.Targets, "manual")
 	case *events.BuildOnlyCmd:
 		go b.buildOnly(c.ConfigID, c.ForceClean, c.TargetHostIDs)
 	case *events.RestartOnlyCmd:
-		go b.restartOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs)
+		go b.restartOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs, c.Targets)
 	case *events.UploadOnlyCmd:
-		go b.uploadOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs)
+		go b.uploadOnly(c.ConfigID, c.EntryIDs, c.TargetHostIDs, c.Targets)
 	case *events.StopDeployCmd:
 		b.stopRun(c.RunID)
 	case *events.StartTailCmd:
@@ -412,8 +412,8 @@ func (b *Backend) probeAllHosts() {
 	b.Deps.Evt <- events.ProbeAllFinished{Total: total, OKCount: okCount, FailCount: failCount}
 }
 
-func (b *Backend) startDeploy(configID string, skipBuild bool, entryIDs []string, targetHostIDs []string, trigger string) {
-	runID, err := b.startDeployByConfig(configID, skipBuild, entryIDs, targetHostIDs, trigger)
+func (b *Backend) startDeploy(configID string, skipBuild bool, entryIDs []string, targetHostIDs []string, targets []events.TargetPick, trigger string) {
+	runID, err := b.startDeployByConfig(configID, skipBuild, entryIDs, targetHostIDs, targets, trigger)
 	if err != nil {
 		slog.Error("启动部署失败", "config", configID, "err", err)
 		b.Deps.Evt <- events.Toast{OK: false, Message: "启动部署失败: " + err.Error()}
@@ -423,20 +423,20 @@ func (b *Backend) startDeploy(configID string, skipBuild bool, entryIDs []string
 }
 
 // startDeployByConfig 按配置 id 启动部署（manual / schedule 共用）。
-func (b *Backend) startDeployByConfig(configID string, skipBuild bool, entryIDs []string, targetHostIDs []string, trigger string) (string, error) {
+func (b *Backend) startDeployByConfig(configID string, skipBuild bool, entryIDs []string, targetHostIDs []string, targets []events.TargetPick, trigger string) (string, error) {
 	config, err := b.configByID(configID)
 	if err != nil {
 		return "", err
 	}
-	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs)
+	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs, targets)
 	if err != nil {
 		return "", err
 	}
 	return pipeline.StartDeploy(b.Deps, config, entries, skipBuild, trigger)
 }
 
-func (b *Backend) restartOnly(configID string, entryIDs []string, targetHostIDs []string) {
-	runID, err := b.restartOnlyByConfig(configID, entryIDs, targetHostIDs)
+func (b *Backend) restartOnly(configID string, entryIDs []string, targetHostIDs []string, targets []events.TargetPick) {
+	runID, err := b.restartOnlyByConfig(configID, entryIDs, targetHostIDs, targets)
 	if err != nil {
 		slog.Error("启动仅重启失败", "config", configID, "err", err)
 		b.Deps.Evt <- events.Toast{OK: false, Message: "启动重启失败: " + err.Error()}
@@ -446,12 +446,12 @@ func (b *Backend) restartOnly(configID string, entryIDs []string, targetHostIDs 
 	b.Deps.Evt <- events.Toast{OK: true, Message: "已发起重启 run=" + runID}
 }
 
-func (b *Backend) restartOnlyByConfig(configID string, entryIDs []string, targetHostIDs []string) (string, error) {
+func (b *Backend) restartOnlyByConfig(configID string, entryIDs []string, targetHostIDs []string, targets []events.TargetPick) (string, error) {
 	config, err := b.configByID(configID)
 	if err != nil {
 		return "", err
 	}
-	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs)
+	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs, targets)
 	if err != nil {
 		return "", err
 	}
@@ -459,13 +459,13 @@ func (b *Backend) restartOnlyByConfig(configID string, entryIDs []string, target
 }
 
 // uploadOnly 仅上传：不构建、不执行远端命令，只上传已有产物。
-func (b *Backend) uploadOnly(configID string, entryIDs []string, targetHostIDs []string) {
+func (b *Backend) uploadOnly(configID string, entryIDs []string, targetHostIDs []string, targets []events.TargetPick) {
 	config, err := b.configByID(configID)
 	if err != nil {
 		b.Deps.Evt <- events.Toast{OK: false, Message: "启动上传失败: " + err.Error()}
 		return
 	}
-	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs)
+	entries, err := b.selectEntries(configID, entryIDs, targetHostIDs, targets)
 	if err != nil {
 		b.Deps.Evt <- events.Toast{OK: false, Message: "启动上传失败: " + err.Error()}
 		return
@@ -787,7 +787,7 @@ func (b *Backend) fireSchedule(deps *pipeline.Deps, sched *model.Schedule) {
 	if err := b.Deps.Store.TouchSchedule(sched.ID); err != nil {
 		slog.Error("更新定时任务执行时间失败", "err", err)
 	}
-	if _, err := b.startDeployByConfig(sched.ConfigID, false, nil, nil, "schedule"); err != nil {
+	if _, err := b.startDeployByConfig(sched.ConfigID, false, nil, nil, nil, "schedule"); err != nil {
 		slog.Error("定时部署失败", "config", sched.ConfigName, "err", err)
 	}
 }
@@ -810,14 +810,26 @@ func (b *Backend) configByID(configID string) (*model.DeployConfig, error) {
 
 // selectEntries 按选择结果过滤条目与目标主机：
 // entryIDs 非空 = 精确条目集合，空 = 只看启用条目；
-// targetHostIDs 非空 = 只保留这些目标主机（勾选多选），空 = 保留全部目标。
-func (b *Backend) selectEntries(configID string, entryIDs []string, targetHostIDs []string) ([]model.ArtifactEntry, error) {
+// targetHostIDs 非空 = 只保留这些目标主机（勾选多选），空 = 保留全部目标；
+// targets 非空 = 精确勾选的“产物-主机”目标项（entry_id + host_id），优先级高于前两者。
+func (b *Backend) selectEntries(configID string, entryIDs []string, targetHostIDs []string, targets []events.TargetPick) ([]model.ArtifactEntry, error) {
 	entries, err := b.Deps.Store.EntriesOfConfig(configID)
 	if err != nil {
 		return nil, err
 	}
+	// 精确目标项：(entryID, hostID) 组合集合。
+	var targetPair map[string]map[string]bool
+	if len(targets) > 0 {
+		targetPair = map[string]map[string]bool{}
+		for _, tp := range targets {
+			if targetPair[tp.EntryID] == nil {
+				targetPair[tp.EntryID] = map[string]bool{}
+			}
+			targetPair[tp.EntryID][tp.HostID] = true
+		}
+	}
 	var targetSet map[string]bool
-	if len(targetHostIDs) > 0 {
+	if targetPair == nil && len(targetHostIDs) > 0 {
 		targetSet = map[string]bool{}
 		for _, id := range targetHostIDs {
 			targetSet[id] = true
@@ -841,7 +853,18 @@ func (b *Backend) selectEntries(configID string, entryIDs []string, targetHostID
 			}
 		}
 	}
-	if targetSet != nil {
+	if targetPair != nil {
+		// 按精确 (条目, 主机) 目标项过滤
+		for i := range out {
+			var kept []model.HostTarget
+			for _, tg := range out[i].Targets {
+				if targetPair[out[i].ID] != nil && targetPair[out[i].ID][tg.Host.ID] {
+					kept = append(kept, tg)
+				}
+			}
+			out[i].Targets = kept
+		}
+	} else if targetSet != nil {
 		for i := range out {
 			var kept []model.HostTarget
 			for _, tg := range out[i].Targets {
@@ -851,23 +874,15 @@ func (b *Backend) selectEntries(configID string, entryIDs []string, targetHostID
 			}
 			out[i].Targets = kept
 		}
-		// 过滤后没有目标主机的条目不再执行
-		filtered := out[:0]
-		for _, e := range out {
-			if len(e.Targets) > 0 {
-				filtered = append(filtered, e)
-			}
-		}
-		out = filtered
-	} else {
-		filtered := out[:0]
-		for _, e := range out {
-			if len(e.Targets) > 0 {
-				filtered = append(filtered, e)
-			}
-		}
-		out = filtered
 	}
+	// 过滤后没有目标主机的条目不再执行
+	filtered := out[:0]
+	for _, e := range out {
+		if len(e.Targets) > 0 {
+			filtered = append(filtered, e)
+		}
+	}
+	out = filtered
 	if len(out) == 0 {
 		return nil, fmt.Errorf("没有可执行的产物品目或目标主机（可能均未勾选、已停用或未配置目标）")
 	}
