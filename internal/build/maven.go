@@ -3,7 +3,6 @@
 package build
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,21 +135,36 @@ func (p MavenPlugin) Run(req *BuildRequest) error {
 		}
 	}
 
+	var usedEmbeddedMaven atomic.Bool
+	onLine := req.OnLine
+	if mvndTool && onLine != nil {
+		// Windows 下 JDK<11 时 mvnd.cmd 会自动回退到内置 Maven，首屏输出
+		// “Found old JDK, fallback to the embedded maven!”；此时没有守护进程可停，
+		// 跳过 --stop，避免无意义的进程启动/6 秒超时。
+		onLine = func(line string) {
+			if isMvndFallbackLine(line) {
+				usedEmbeddedMaven.Store(true)
+			}
+			req.OnLine(line)
+		}
+	}
 	runErr := RunTool(&ToolRun{
 		Label:      p.Label(),
 		Program:    mvn,
 		Args:       args,
 		CurrentDir: req.ProjectDir,
 		Envs:       envs,
-		OnLine:     req.OnLine,
+		OnLine:     onLine,
 		Stop:       ctx,
 	})
 
-	// 构建成功后可选清理 mvnd 守护进程，回收常驻内存。
-	// 构建失败/被用户中止时直接跳过：一是用户点停止后要立刻返回、尽快允许重新打包；
-	// 二是 JDK8 回退到内置 Maven 时 mvnd.cmd 实际不是守护进程客户端，--stop 只会打印一屏用法帮助。
-	if req.StopDaemon && mvndTool && runErr == nil {
-		stopMavenDaemon(mvn, envs, req)
+	// 构建成功后回收 mvnd 守护进程：不再每次构建后立即 --stop，而是空闲一段时间后由
+	// 定时器统一清理（连续构建复用守护进程；应用退出时也会清理）。
+	// 构建失败/被用户中止时跳过；回退到内置 Maven 时没有守护进程可停，也跳过。
+	if !req.StopDaemon {
+		cancelMavenDaemonStop()
+	} else if mvndTool && runErr == nil && !usedEmbeddedMaven.Load() {
+		scheduleMavenDaemonStop(mvn, envs, req.ProjectDir)
 	}
 	return runErr
 }
@@ -204,25 +219,6 @@ func withMavenOptsHeap(envs []EnvVar, heap string) []EnvVar {
 		}
 	}
 	return append(envs, EnvVar{Key: "MAVEN_OPTS", Value: opt})
-}
-
-// stopMavenDaemon 结束后调用 mvnd --stop 关闭已注册的守护进程；失败仅记日志，不影响构建结果。
-// 必须带超时（stopDaemonTimeout）：这是收尾动作，不能因为守护进程无响应把整条流水线卡住，
-// 超时后 RunTool 会强杀该命令；日志回调置空，避免收尾阶段再往已经关闭的 run 日志写内容。
-func stopMavenDaemon(program string, envs []EnvVar, req *BuildRequest) {
-	ctx, cancel := context.WithTimeout(context.Background(), stopDaemonTimeout)
-	defer cancel()
-	err := RunTool(&ToolRun{
-		Label:      "mvnd --stop",
-		Program:    program,
-		Args:       []string{"--stop"},
-		CurrentDir: req.ProjectDir,
-		Envs:       envs,
-		Stop:       ctx,
-	})
-	if err != nil {
-		slog.Warn("停止 mvnd 守护进程失败（可忽略）", "err", err)
-	}
 }
 
 // stopDaemonTimeout 清理 mvnd 守护进程的最长等待时间。

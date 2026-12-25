@@ -27,6 +27,10 @@ func (a *App) hostsPage(c *ui.Context) {
 	for k, v := range a.testResult {
 		results[k] = v
 	}
+	resultOK := make(map[string]bool, len(a.testResultOK))
+	for k, v := range a.testResultOK {
+		resultOK[k] = v
+	}
 	commands := append([]string(nil), a.savedCommands...)
 	editing := a.editingHost
 	hostsTab := a.hostsTab
@@ -119,7 +123,7 @@ func (a *App) hostsPage(c *ui.Context) {
 		// ---------- 主机卡片：两列网格（minWidth=430），每张卡片含名称、连接信息与测试状态 ----------
 		ui.GridView(c.Key("host-grid"), &a.hostGrid, len(hosts), 540, 94, func(i int) {
 			h := hosts[i]
-			a.hostCard(c, p, h, results[h.ID], probeRunning, a.selectedHostIDs[h.ID])
+			a.hostCard(c, p, h, results[h.ID], resultOK[h.ID], probeRunning, a.selectedHostIDs[h.ID])
 		}).Grow(1).FillWidth().Gap(12)
 	})
 }
@@ -357,7 +361,7 @@ func (a *App) saveCurrentCommand(cmd string) {
 }
 
 // hostCard 单台主机卡片：选择框 + 图标块 + 名称/标签 + 连接信息 + 测试状态 + 操作按钮。
-func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string, probeRunning, selected bool) {
+func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string, ok bool, probeRunning, selected bool) {
 	auth := h.AuthType
 	authLabel := "密码认证"
 	if auth == "private_key" {
@@ -407,9 +411,7 @@ func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string,
 					ui.Box(c.Key("host-result-dot-"+h.ID)).Size(6, 6).Radius(3).Border(1, p.TextMuted)
 					ui.Text(c.Key("host-result-"+h.ID), "未测试").FontSize(12).TextColor(p.TextMuted).SingleLine()
 				} else {
-					col := hostResultColor(p, result)
-					ui.Box(c.Key("host-result-dot-"+h.ID)).Size(6, 6).Radius(3).Background(col)
-					ui.Text(c.Key("host-result-"+h.ID), result).FontSize(12).TextColor(col).SingleLine().Tooltip(result)
+					hostResultBadge(c, p, h.ID, result, ok)
 				}
 			})
 		})
@@ -432,13 +434,54 @@ func (a *App) hostCard(c *ui.Context, p appPalette, h model.Host, result string,
 	})
 }
 
-// hostResultColor 主机连通性测试结果的颜色：含成功 / ok 为绿色，否则为红色。
-func hostResultColor(p appPalette, msg string) ui.Color {
-	low := strings.ToLower(msg)
-	if strings.Contains(msg, "成功") || strings.Contains(low, "ok") || strings.Contains(low, "success") {
-		return p.SuccessText
+// hostResultBadge 探测结果徽章：成功绿底、失败红底的柔和胶囊，文案由结果归类，原始错误作为提示。
+func hostResultBadge(c *ui.Context, p appPalette, hostID, result string, ok bool) {
+	label, fg, bg, detail := hostResultStyle(p, result, ok)
+	badge := ui.Row(c.Key("host-result-badge-"+hostID)).Gap(6).AlignItems(ui.Center).Shrink(0).
+		Padding(2, 9).Radius(999).Background(bg)
+	if detail != "" {
+		badge.Tooltip(detail)
 	}
-	return p.DangerText
+	badge.Children(func() {
+		ui.Box(c.Key("host-result-dot-"+hostID)).Size(6, 6).Radius(3).Background(fg)
+		ui.Text(c.Key("host-result-"+hostID), label).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
+	})
+}
+
+// hostResultStyle 按探测结果（成功/失败 + 原始消息）归类展示文案与配色；
+// 返回 (文案, 前景色, 底色, 详情提示)。判定以 ok 为准，不再靠文本关键字猜测。
+func hostResultStyle(p appPalette, msg string, ok bool) (label string, fg, bg ui.Color, detail string) {
+	if ok {
+		return "连接正常", p.SuccessText, p.SuccessSoft, msg
+	}
+	label, detail = classifyHostFail(msg)
+	return label, p.DangerText, p.DangerSoft, detail
+}
+
+// classifyHostFail 把底层 SSH/网络错误归类为友好的失败文案；原始错误放入 detail 作为悬停提示。
+func classifyHostFail(msg string) (label, detail string) {
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "未填写密码"):
+		return "缺少密码", msg
+	case strings.Contains(low, "未填写私钥") || strings.Contains(low, "私钥路径"):
+		return "缺少私钥", msg
+	case strings.Contains(low, "未填写") && strings.Contains(low, "私钥"):
+		return "缺少私钥", msg
+	case strings.Contains(low, "认证") || strings.Contains(low, "auth") || strings.Contains(low, "password") ||
+		strings.Contains(low, "permission denied") || strings.Contains(low, "publickey"):
+		return "认证失败", msg
+	case strings.Contains(low, "i/o timeout") || strings.Contains(low, "timeout") || strings.Contains(low, "timed out"):
+		return "连接超时", msg
+	case strings.Contains(low, "refused"):
+		return "连接被拒绝", msg
+	case strings.Contains(low, "no such host") || strings.Contains(low, "resolve") || strings.Contains(low, "dns"):
+		return "主机无法解析", msg
+	case strings.Contains(low, "连接失败") || strings.Contains(low, "dial tcp") || strings.Contains(low, "connect"):
+		return "无法连接", msg
+	default:
+		return "连接失败", msg
+	}
 }
 
 // resetHostFormState 重置编辑表单的临时 UI 状态（明文显示开关、测试连接状态、新增标签输入）。
@@ -896,16 +939,18 @@ func (a *App) hostEditor(c *ui.Context, t *ui.Theme, p appPalette) {
 				ui.Box(c.Key("hf-test-dot")).Size(7, 7).Radius(4).Background(p.Accent)
 				ui.Text(c.Key("hf-test-running"), "正在测试连接…").FontSize(12.5).TextColor(p.AccentTextSoft).SingleLine()
 			case testDone:
-				if testOK {
-					chip(c, "hf-test-chip", "测试通过", p.SuccessText, p.SuccessSoft, true)
-				} else {
-					chip(c, "hf-test-chip", "测试失败", p.DangerText, p.DangerSoft, true)
+				// 与主机卡片探测结果统一：成功绿徽章「连接正常」，失败按类型归类的红徽章，原始错误作悬停提示。
+				label, fg, bg, detail := hostResultStyle(p, testMsg, testOK)
+				badge := ui.Row(c.Key("hf-test-chip")).Gap(6).AlignItems(ui.Center).Shrink(0).
+					Padding(2, 9).Radius(999).Background(bg)
+				if detail != "" {
+					badge.Tooltip(detail)
 				}
-				msgColor := p.DangerText
-				if testOK {
-					msgColor = p.SuccessText
-				}
-				ui.Text(c.Key("hf-test-msg"), testMsg).FontSize(12).TextColor(msgColor).SingleLine().Grow(1).Tooltip(testMsg)
+				badge.Children(func() {
+					ui.Box(c.Key("hf-test-dot")).Size(6, 6).Radius(3).Background(fg)
+					ui.Text(c.Key("hf-test-label"), label).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
+				})
+				ui.Text(c.Key("hf-test-msg"), testMsg).FontSize(12).TextColor(p.TextMuted).SingleLine().Grow(1).Tooltip(testMsg)
 			default:
 				ui.Text(c.Key("hf-hint"), "可先测试当前填写的信息，确认连通后再保存").FontSize(12).TextColor(p.TextMuted).SingleLine()
 			}

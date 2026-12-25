@@ -22,17 +22,31 @@ func (a *App) taskDrawer(c *ui.Context, p appPalette) {
 	for _, cfg := range a.configs {
 		cfgNames[cfg.ID] = cfg.Name
 	}
-	type runningItem struct{ cfgID, runID string }
-	items := make([]runningItem, 0, len(a.activeRun))
-	for cfgID, runID := range a.activeRun {
-		items = append(items, runningItem{cfgID, runID})
-	}
 	runs := append([]model.DeployRun(nil), a.runs...)
 	a.mu.Unlock()
 
-	sort.Slice(items, func(i, j int) bool {
-		return cfgNames[items[i].cfgID] < cfgNames[items[j].cfgID]
-	})
+	// activeRun 与 runStatus 由 logMu 保护；按是否排队拆成「待执行」与「运行中」两组
+	type runningItem struct{ cfgID, runID string }
+	queuedItems := make([]runningItem, 0)
+	runningItems := make([]runningItem, 0)
+	a.logMu.Lock()
+	for cfgID, runID := range a.activeRun {
+		if a.runStatus[runID] == "queued" {
+			queuedItems = append(queuedItems, runningItem{cfgID, runID})
+		} else {
+			runningItems = append(runningItems, runningItem{cfgID, runID})
+		}
+	}
+	a.logMu.Unlock()
+	items := append(append([]runningItem(nil), queuedItems...), runningItems...)
+
+	lessByName := func(list []runningItem) {
+		sort.Slice(list, func(i, j int) bool {
+			return cfgNames[list[i].cfgID] < cfgNames[list[j].cfgID]
+		})
+	}
+	lessByName(queuedItems)
+	lessByName(runningItems)
 
 	// 最近完成：按时间倒序取 5 条已结束的运行
 	done := make([]model.DeployRun, 0, 5)
@@ -85,33 +99,44 @@ func (a *App) taskDrawer(c *ui.Context, p appPalette) {
 
 		ui.Scroll(c.Key("td-scroll")).Grow(1).FillWidth().Children(func() {
 			ui.Column(c.Key("td-col")).FillWidth().Gap(10).Padding(0, 0, 8, 0).Children(func() {
-				ui.Text(c.Key("td-running-title"), fmt.Sprintf("运行中 · %d", len(items))).FontSize(12).FontWeight(600).TextColor(p.TextMuted)
-				if len(items) == 0 {
-					ui.Text(c.Key("td-no-running"), "当前没有正在运行的任务").FontSize(12.5).TextColor(p.TextMuted)
-				}
-				for _, it := range items {
-					it := it
-					name := cfgNames[it.cfgID]
-					if name == "" {
-						name = it.cfgID
+				renderItems := func(keyPrefix, title string, list []runningItem, status string) {
+					ui.Text(c.Key(keyPrefix+"-title"), fmt.Sprintf("%s · %d", title, len(list))).FontSize(12).FontWeight(600).TextColor(p.TextMuted)
+					if len(list) == 0 {
+						if status == "queued" {
+							return
+						}
+						ui.Text(c.Key("td-no-running"), "当前没有正在运行的任务").FontSize(12.5).TextColor(p.TextMuted)
 					}
-					row := p.card(ui.Column(c.Key("td-run-" + it.runID))).FillWidth().Padding(10, 12).Gap(8)
-					row.Children(func() {
-						ui.Row(c.Key("td-run-top-"+it.runID)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-							statusIndicator(c, p, "td-run-st-"+it.runID, "running", "")
-							ui.Text(c.Key("td-run-name-"+it.runID), name).FontSize(13).FontWeight(600).TextColor(p.Text).Grow(1).SingleLine()
+					for _, it := range list {
+						it := it
+						name := cfgNames[it.cfgID]
+						if name == "" {
+							name = it.cfgID
+						}
+						row := p.card(ui.Column(c.Key("td-run-"+it.runID))).FillWidth().Padding(10, 12).Gap(8)
+						row.Children(func() {
+							ui.Row(c.Key("td-run-top-" + it.runID)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								statusIndicator(c, p, "td-run-st-"+it.runID, status, "")
+								ui.Text(c.Key("td-run-name-"+it.runID), name).FontSize(13).FontWeight(600).TextColor(p.Text).Grow(1).SingleLine()
+							})
+							ui.Row(c.Key("td-run-act-" + it.runID)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Text(c.Key("td-run-id-"+it.runID), shortID(it.runID)).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).Grow(1)
+								if appBtn(c, p, "td-view-"+it.runID, "查看日志", btnOpts{kind: btnSecondary, small: true}).Clicked() {
+									a.openRunFromDrawer(it.cfgID, it.runID)
+								}
+								if appBtn(c, p, "td-stop-"+it.runID, "停止", btnOpts{kind: btnDanger, small: true, tip: "停止该任务（排队中则移出队列）"}).Clicked() {
+									a.send(&events.StopDeployCmd{RunID: it.runID})
+								}
+							})
 						})
-						ui.Row(c.Key("td-run-act-"+it.runID)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Text(c.Key("td-run-id-"+it.runID), shortID(it.runID)).FontSize(11.5).Font("monospace").TextColor(p.TextMuted).Grow(1)
-							if appBtn(c, p, "td-view-"+it.runID, "查看日志", btnOpts{kind: btnSecondary, small: true}).Clicked() {
-								a.openRunFromDrawer(it.cfgID, it.runID)
-							}
-							if appBtn(c, p, "td-stop-"+it.runID, "停止", btnOpts{kind: btnDanger, small: true}).Clicked() {
-								a.send(&events.StopDeployCmd{RunID: it.runID})
-							}
-						})
-					})
+					}
 				}
+				// 排队等待构建槽位的任务单独列出，状态为「待执行」
+				if len(queuedItems) > 0 {
+					renderItems("td-queued", "待执行", queuedItems, "queued")
+					ui.Box(c.Key("td-gap-queued")).Height(2)
+				}
+				renderItems("td-running", "运行中", runningItems, "running")
 
 				ui.Box(c.Key("td-gap")).Height(2)
 				ui.Text(c.Key("td-done-title"), "最近完成").FontSize(12).FontWeight(600).TextColor(p.TextMuted)
@@ -131,7 +156,7 @@ func (a *App) taskDrawer(c *ui.Context, p appPalette) {
 					row := p.cardInteractive(ui.Row(c.Key("td-done-"+r.ID))).FillWidth().Padding(9, 12).Gap(8).AlignItems(ui.Center)
 					row.Children(func() {
 						statusIndicator(c, p, "td-done-st-"+r.ID, status, "")
-						ui.Column(c.Key("td-done-info-"+r.ID)).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Column(c.Key("td-done-info-" + r.ID)).Grow(1).MinWidth(0).Gap(2).Children(func() {
 							ui.Text(c.Key("td-done-name-"+r.ID), name).FontSize(12.5).FontWeight(600).TextColor(p.Text).SingleLine()
 							meta := r.StartedAt
 							if d := runDurationText(r.StartedAt, r.FinishedAt); d != "" {

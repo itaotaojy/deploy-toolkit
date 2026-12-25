@@ -338,6 +338,8 @@ func statusStyle(p appPalette, status string) (string, ui.Color, ui.Color, bool)
 	switch status {
 	case "running":
 		return "运行中", p.AccentTextSoft, p.AccentSoft, true
+	case "queued":
+		return "待执行", p.WarningText, p.WarningSoft, true
 	case "success", "done":
 		return "成功", p.SuccessText, p.SuccessSoft, true
 	case "fail", "failed":
@@ -355,8 +357,9 @@ func statusIndicator(c *ui.Context, p appPalette, key any, status, override stri
 	}
 	isFail := status == "fail" || status == "failed"
 	isRunning := status == "running"
+	isQueued := status == "queued"
 	r := ui.Row(c.Key(key)).Gap(6).AlignItems(ui.Center).Shrink(0)
-	if isFail || isRunning {
+	if isFail || isRunning || isQueued {
 		r.Padding(2, 8).Radius(999).Background(bg)
 	}
 	r.Children(func() {
@@ -376,6 +379,8 @@ func statusColors(p appPalette, status string) (fg, bg ui.Color) {
 	switch status {
 	case "running":
 		return p.AccentTextSoft, p.AccentSoft
+	case "queued":
+		return p.WarningText, p.WarningSoft
 	case "success", "done":
 		return p.SuccessText, p.SuccessSoft
 	case "fail", "failed":

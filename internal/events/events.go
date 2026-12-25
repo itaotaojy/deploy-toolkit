@@ -207,10 +207,10 @@ func (ServiceActionResult) eventKind() string { return "ServiceActionResult" }
 
 // ToolchainProbeResult 工具链检测结果（保留最近一次结果用于汇总展示，并按 Kind 持久化）。
 type ToolchainProbeResult struct {
-	Kind    string
-	Tag     string // 对应 ProbeToolchainCmd.Tag（JDK 列表多行检测）；为空按 Kind 归位
-	OK      bool
-	Message string
+	Kind     string
+	Tag      string // 对应 ProbeToolchainCmd.Tag（JDK 列表多行检测）；为空按 Kind 归位
+	OK       bool
+	Message  string
 	Resolved string // 实际探测到的可执行文件路径（用于自动填充空的工具链路径输入框）
 }
 
@@ -244,6 +244,18 @@ type DeployLog struct {
 	Level LogLevel
 }
 
+// DeployLogItem 批量部署日志中的一条。
+type DeployLogItem struct {
+	Line  string
+	Level LogLevel
+}
+
+// DeployLogBatch 批量部署日志（构建工具高频输出时按时间/条数合并，一条事件携带多行）。
+type DeployLogBatch struct {
+	RunID string
+	Items []DeployLogItem
+}
+
 // Stage 某主机进入/离开某阶段。Stage: BUILD|UPLOAD|EXEC|HEALTH。
 type Stage struct {
 	RunID  string
@@ -265,6 +277,14 @@ type HostResult struct {
 type DeployStarted struct {
 	RunID    string
 	ConfigID string
+}
+
+// DeployQueued 任务因构建并发闸门进入/离开排队队列：
+// Queued=true 表示进入待执行队列，false 表示已获得构建槽位、开始执行（或排队被中止）。
+type DeployQueued struct {
+	RunID    string
+	ConfigID string
+	Queued   bool
 }
 
 // DeployFinished 整次部署结束。
@@ -346,9 +366,11 @@ type UpdateDownloadDone struct {
 }
 
 func (DeployLog) eventKind() string              { return "DeployLog" }
+func (DeployLogBatch) eventKind() string         { return "DeployLogBatch" }
 func (Stage) eventKind() string                  { return "Stage" }
 func (HostResult) eventKind() string             { return "HostResult" }
 func (DeployStarted) eventKind() string          { return "DeployStarted" }
+func (DeployQueued) eventKind() string           { return "DeployQueued" }
 func (DeployFinished) eventKind() string         { return "DeployFinished" }
 func (HostTestResult) eventKind() string         { return "HostTestResult" }
 func (TestHostFormResult) eventKind() string     { return "TestHostFormResult" }

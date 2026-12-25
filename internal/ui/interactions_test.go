@@ -758,17 +758,17 @@ func TestHostEditorForm(t *testing.T) {
 		t.Fatalf("测试中应显示状态文案；texts=%v", tt.Texts())
 	}
 
-	// 6) 结果事件回传后内联展示“测试通过”；修改地址后旧结果自动过期
+	// 6) 结果事件回传后内联展示绿色「连接正常」徽章；修改地址后旧结果自动过期
 	app.apply(events.TestHostFormResult{OK: true, Message: "连接正常 10.0.0.9:2222"})
 	tt.Frame()
-	if !tt.HasText("测试通过") || !tt.HasText("连接正常") {
-		t.Fatalf("应展示测试通过结果；texts=%v", tt.Texts())
+	if !tt.HasText("连接正常") {
+		t.Fatalf("应展示连接正常徽章；texts=%v", tt.Texts())
 	}
 	app.mu.Lock()
 	app.hf.Addr = "10.0.0.10"
 	app.mu.Unlock()
 	tt.Frame()
-	if tt.HasText("测试通过") {
+	if tt.HasText("连接正常") {
 		t.Fatal("修改表单后旧测试结果应隐藏")
 	}
 }

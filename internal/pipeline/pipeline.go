@@ -54,17 +54,31 @@ type Deps struct {
 	mu       sync.Mutex
 	stopMap  map[string]context.CancelFunc
 	finished map[string]bool // 已经有人认领收尾（落库 + 发结束事件）的 runID，防止重复收尾
+
+	// 全局构建并发闸门：打包（含部署流水线的构建阶段）同时最多 MaxConcurrentBuilds 个，
+	// 超出后按 FIFO 排队，避免一次性启动几十个 Maven/Java 进程把整机与界面拖垮。
+	buildSem     chan struct{}
+	buildQueueMu sync.Mutex
+	buildQueue   []chan struct{} // FIFO 等待队列；队首被唤醒时直接继承已占用的槽位
+
+	// 每个 run 的日志批处理器：高频逐行日志合并为批量事件 + 单次文件写入。
+	logBatchMu sync.Mutex
+	logBatches map[string]*logBatcher
 }
+
+// MaxConcurrentBuilds 同时进行的构建任务上限；超出后进入排队，有空位自动开始。
+const MaxConcurrentBuilds = 2
 
 // NewDeps 创建依赖集合。
 func NewDeps(s *store.Store, pool *ssh.Pool, evt chan events.UiEvent, dataDir, runsDir string) *Deps {
 	return &Deps{
-		Store:   s,
-		SSH:     pool,
-		Evt:     evt,
-		DataDir: dataDir,
-		RunsDir: runsDir,
-		stopMap: map[string]context.CancelFunc{},
+		Store:    s,
+		SSH:      pool,
+		Evt:      evt,
+		DataDir:  dataDir,
+		RunsDir:  runsDir,
+		stopMap:  map[string]context.CancelFunc{},
+		buildSem: make(chan struct{}, MaxConcurrentBuilds),
 	}
 }
 
@@ -128,6 +142,89 @@ func (d *Deps) StopRun(runID string) bool {
 }
 
 // ActiveRuns 返回当前登记中的运行数量（含部署/构建/上传等）。
+// TryAcquireBuildSlot 尝试立即占用一个全局构建并发槽位（不排队）。
+func (d *Deps) TryAcquireBuildSlot() (func(), bool) {
+	d.buildQueueMu.Lock()
+	defer d.buildQueueMu.Unlock()
+	if len(d.buildQueue) > 0 {
+		return nil, false
+	}
+	select {
+	case d.buildSem <- struct{}{}:
+		return d.releaseBuildSlot, true
+	default:
+		return nil, false
+	}
+}
+
+// WaitBuildSlot 按 FIFO 排队等待全局构建并发槽位；ctx 取消（用户停止）时退出并返回 false。
+func (d *Deps) WaitBuildSlot(ctx context.Context) (func(), bool) {
+	ch := make(chan struct{}, 1)
+	d.buildQueueMu.Lock()
+	d.buildQueue = append(d.buildQueue, ch)
+	d.buildQueueMu.Unlock()
+
+	select {
+	case <-ch:
+		return d.releaseBuildSlot, true
+	case <-ctx.Done():
+		d.buildQueueMu.Lock()
+		found := false
+		for i, w := range d.buildQueue {
+			if w == ch {
+				d.buildQueue = append(d.buildQueue[:i], d.buildQueue[i+1:]...)
+				found = true
+				break
+			}
+		}
+		d.buildQueueMu.Unlock()
+		if !found {
+			// 已经轮到我们（release 已把槽位转交过来），立刻归还给下一个等待者。
+			select {
+			case <-ch:
+				d.releaseBuildSlot()
+			default:
+			}
+		}
+		return nil, false
+	}
+}
+
+// WaitBuildSlotQueued 排队等待构建槽位，并通过 DeployQueued 事件让 UI 在排队期间显示「待执行」。
+// 获得槽位或 ctx 被取消（用户停止）后都会发送 Queued=false 清除排队状态。
+func (d *Deps) WaitBuildSlotQueued(ctx context.Context, runID, configID string) (func(), bool) {
+	emitDeployQueued(d, runID, configID, true)
+	release, ok := d.WaitBuildSlot(ctx)
+	emitDeployQueued(d, runID, configID, false)
+	return release, ok
+}
+
+// emitDeployQueued 通知 UI 任务进入/离开构建排队队列（UI 据此把配置状态显示为「待执行」）。
+func emitDeployQueued(deps *Deps, runID, configID string, queued bool) {
+	if deps == nil || deps.Evt == nil {
+		return
+	}
+	deps.Evt <- events.DeployQueued{RunID: runID, ConfigID: configID, Queued: queued}
+}
+
+// releaseBuildSlot 释放构建槽位：若队列中有等待者，直接把槽位转交给队首（保持 FIFO），
+// 否则归还到信号量。
+func (d *Deps) releaseBuildSlot() {
+	d.buildQueueMu.Lock()
+	for len(d.buildQueue) > 0 {
+		ch := d.buildQueue[0]
+		d.buildQueue = d.buildQueue[1:]
+		select {
+		case ch <- struct{}{}:
+			d.buildQueueMu.Unlock()
+			return
+		default:
+		}
+	}
+	<-d.buildSem
+	d.buildQueueMu.Unlock()
+}
+
 func (d *Deps) ActiveRuns() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -175,10 +272,19 @@ type runLog struct {
 	f  *os.File
 }
 
-// logLine 写一行日志：UI 事件 + run 日志文件 + slog。
+// logLine 写一行日志：UI 事件 + run 日志文件。
+// 高频构建/部署日志不再逐行写入应用日志 dtk.log（slog），只在错误级别保留一份，
+// 避免几十路构建同时输出时每条日志都经过 slog 文本格式化与全局写锁。
 func logLine(deps *Deps, runID string, rl *runLog, line string, level events.LogLevel) {
 	// 纯空白行一律丢弃：构建工具高频输出的空行只会把界面刷成一片 “[时间]”，并让日志文件暴涨。
 	if strings.TrimSpace(line) == "" {
+		return
+	}
+	// 有批处理器时走批量落盘 + 批量事件；已关闭/未注册时退回逐行直写。
+	if deps.AddLogLine(runID, line, level) {
+		if level == events.LevelError {
+			slog.Error(line, "run", runID)
+		}
 		return
 	}
 	deps.Evt <- events.DeployLog{RunID: runID, Line: line, Level: level}
@@ -187,13 +293,27 @@ func logLine(deps *Deps, runID string, rl *runLog, line string, level events.Log
 		fmt.Fprintf(rl.f, "[%s] %s\n", time.Now().Format("15:04:05"), line)
 		rl.mu.Unlock()
 	}
-	switch level {
-	case events.LevelError:
+	if level == events.LevelError {
 		slog.Error(line, "run", runID)
-	case events.LevelWarn:
-		slog.Warn(line, "run", runID)
-	default:
-		slog.Info(line, "run", runID)
+	}
+}
+
+// uploadDirFileLogger 目录上传进度日志节流：大量小文件场景下不再每个文件刷一条日志
+// （最多每 500ms 或每 20 个文件记一次），避免日志洪峰拖慢上传与界面。
+func uploadDirFileLogger(deps *Deps, runID string, rl *runLog, hostName, artName string) func(rel string, size, count uint64) {
+	var mu sync.Mutex
+	var last time.Time
+	return func(rel string, size, count uint64) {
+		mu.Lock()
+		now := time.Now()
+		write := count == 1 || count%20 == 0 || now.Sub(last) >= 500*time.Millisecond
+		if write {
+			last = now
+		}
+		mu.Unlock()
+		if write {
+			logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s/%s (%dB，已完成 %d 个文件)", hostName, artName, rel, size, count), events.LevelInfo)
+		}
 	}
 }
 
@@ -232,6 +352,7 @@ func prepareRunWithBranch(deps *Deps, config *model.DeployConfig, trigger, branc
 		return "", nil, nil, nil, fmt.Errorf("打开 run 日志失败: %w", err)
 	}
 	rl := &runLog{f: f}
+	deps.RegisterLogBatch(runID, f)
 	ctx, cancel := context.WithCancel(context.Background())
 	deps.RegisterStop(runID, cancel)
 	return runID, rl, ctx, cancel, nil
@@ -244,6 +365,7 @@ func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLo
 	// 这里构建进程稍后退出，只负责关闭日志文件，不再重复写库/发事件/发通知。
 	if !deps.ClaimFinish(runID) {
 		deps.RemoveStop(runID)
+		deps.CloseLogBatch(runID)
 		if rl != nil && rl.f != nil {
 			_ = rl.f.Close()
 		}
@@ -299,6 +421,8 @@ func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLo
 	if deps.OnRunFinished != nil {
 		deps.OnRunFinished(runID, ok, config, result)
 	}
+	// 失败摘要要读日志文件末尾几行，先刷出批处理中尚未落盘的日志。
+	deps.FlushLogBatch(runID)
 	if deps.Notify != nil {
 		var logTail []string
 		if !ok && rl != nil && rl.f != nil {
@@ -342,6 +466,8 @@ func finalizeRun(deps *Deps, config *model.DeployConfig, runID string, rl *runLo
 			}
 		}()
 	}
+	// 先关闭批处理器（刷出剩余日志并停止定时器），再关文件、发结束事件，保证顺序。
+	deps.CloseLogBatch(runID)
 	if rl != nil {
 		_ = rl.f.Close()
 	}
@@ -493,19 +619,35 @@ func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEnt
 	if skipBuild {
 		logLine(deps, runID, rl, "[BUILD] 已跳过构建（skip-build）", events.LevelInfo)
 	} else {
-		plugin := build.ByID(config.BuildType)
-		desc := fmt.Sprintf("type=%s dir=%s", plugin.ID(), config.ProjectDir)
-		if len(plugin.ConfigSchema()) == 0 {
-			desc = "goal=" + strings.TrimSpace(config.BuildGoal)
+		if err := func() error {
+			// 与「仅打包」共用全局构建并发闸门：超过上限时排队，避免同时起大量 Maven/Java 进程。
+			releaseSlot, acquired := deps.TryAcquireBuildSlot()
+			if !acquired {
+				logLine(deps, runID, rl, fmt.Sprintf("[BUILD] 当前已有 %d 个构建任务在运行，本次已进入排队，等待空闲后自动开始…", MaxConcurrentBuilds), events.LevelInfo)
+				releaseSlot, acquired = deps.WaitBuildSlotQueued(ctx, runID, config.ID)
+				if !acquired {
+					return fmt.Errorf("[BUILD] 排队期间已被中止")
+				}
+			}
+			defer releaseSlot()
+
+			plugin := build.ByID(config.BuildType)
+			desc := fmt.Sprintf("type=%s dir=%s", plugin.ID(), config.ProjectDir)
+			if len(plugin.ConfigSchema()) == 0 {
+				desc = "goal=" + strings.TrimSpace(config.BuildGoal)
+			}
+			logLine(deps, runID, rl, fmt.Sprintf("[BUILD] 构建开始（%s）%s", plugin.Label(), desc), events.LevelInfo)
+			req := build.RequestFromConfig(config, func(k string) string { return deps.settingString(k, "") }, runID, func(line string) {
+				logLine(deps, runID, rl, line, events.FromLine(line))
+			}, ctx)
+			if err := plugin.Run(req); err != nil {
+				return fmt.Errorf("[BUILD] %w", err)
+			}
+			logLine(deps, runID, rl, "[BUILD] 构建完成", events.LevelInfo)
+			return nil
+		}(); err != nil {
+			return nil, err
 		}
-		logLine(deps, runID, rl, fmt.Sprintf("[BUILD] 构建开始（%s）%s", plugin.Label(), desc), events.LevelInfo)
-		req := build.RequestFromConfig(config, func(k string) string { return deps.settingString(k, "") }, runID, func(line string) {
-			logLine(deps, runID, rl, line, events.FromLine(line))
-		}, ctx)
-		if err := plugin.Run(req); err != nil {
-			return nil, fmt.Errorf("[BUILD] %w", err)
-		}
-		logLine(deps, runID, rl, "[BUILD] 构建完成", events.LevelInfo)
 	}
 
 	// ---- PLUGIN：构建成功后依次执行配置的插件步骤 ----
@@ -586,9 +728,7 @@ func execute(deps *Deps, config *model.DeployConfig, entries []model.ArtifactEnt
 					}
 					if fileIsDir(artifactPath) {
 						count, total, err := sftp.UploadDir(client, hostName, artifactPath, remoteDir,
-							func(rel string, size, count uint64) {
-								logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s/%s (%dB，已完成文件)", hostName, artName, rel, size), events.LevelInfo)
-							})
+							uploadDirFileLogger(deps, runID, rl, hostName, artName))
 						if err != nil {
 							return "", fmt.Errorf("[UPLOAD] %w", err)
 						}
@@ -764,9 +904,7 @@ func executeUpload(deps *Deps, config *model.DeployConfig, entries []model.Artif
 					}
 					if fileIsDir(artifactPath) {
 						count, total, err := sftp.UploadDir(client, hostName, artifactPath, remoteDir,
-							func(rel string, size, count uint64) {
-								logLine(deps, runID, rl, fmt.Sprintf("[UPLOAD] host=%s %s/%s (%dB，已完成文件)", hostName, artName, rel, size), events.LevelInfo)
-							})
+							uploadDirFileLogger(deps, runID, rl, hostName, artName))
 						if err != nil {
 							return "", fmt.Errorf("[UPLOAD] %w", err)
 						}

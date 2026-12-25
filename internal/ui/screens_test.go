@@ -184,7 +184,9 @@ func TestScreens(t *testing.T) {
 	app := NewApp(be, db)
 	app.activeRun = runningIDs
 	app.testResult["host-145.170.38.218"] = "连接成功 (12ms)"
+	app.testResultOK["host-145.170.38.218"] = true
 	app.testResult["host-145.170.38.219"] = "dial tcp: i/o timeout"
+	app.testResultOK["host-145.170.38.219"] = false
 	sampleCommands := []string{
 		"systemctl restart cmdb",
 		"/opt/app/restart.sh --force",

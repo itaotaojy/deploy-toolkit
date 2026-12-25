@@ -564,3 +564,47 @@ func TestRunToolBehavior(t *testing.T) {
 		t.Errorf("目录不存在应报错: %v", err)
 	}
 }
+
+// TestRunToolNoPumpLeak 回归：正常结束/用户中止后，读日志的 pump goroutine 必须全部退出，
+// 不能因管道关闭错误被吞而无限空转或泄漏；同时验证转发给 OnLine 的行不带重复内容。
+func TestRunToolNoPumpLeak(t *testing.T) {
+	base := runtime.NumGoroutine()
+	for i := 0; i < 3; i++ {
+		lastOutput = nil
+		if err := helperTool(t, "long", context.Background()); err != nil {
+			t.Fatalf("long 模式失败: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			cancel()
+		}()
+		_ = helperTool(t, "sleep", ctx)
+		cancel()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		now := runtime.NumGoroutine()
+		if now <= base+2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("RunTool 结束后仍有 goroutine 泄漏：before=%d after=%d", base, now)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestMvndFallbackLine 验证 mvnd.cmd 回退内置 Maven 的提示识别（命中后不再调用 --stop）。
+func TestMvndFallbackLine(t *testing.T) {
+	cases := map[string]bool{
+		"[WARNING] Found old JDK, fallback to the embedded maven!": true,
+		"[WARNING] Use JDK 11+ to run maven-mvnd client!":          false,
+		"[INFO] BUILD SUCCESS":                                      false,
+	}
+	for line, want := range cases {
+		if got := isMvndFallbackLine(line); got != want {
+			t.Errorf("isMvndFallbackLine(%q) = %v, want %v", line, got, want)
+		}
+	}
+}

@@ -177,10 +177,18 @@ func RunTool(t *ToolRun) error {
 	}
 }
 
+// logLineBufPool 复用逐行读取缓冲区，减少高频构建日志下的临时分配与 GC 压力。
+var logLineBufPool = sync.Pool{New: func() any { return make([]byte, 0, 1024) }}
+
 // readLogLine 读取一行（不含换行符）；超过 MaxLogLineBytes 的部分丢弃并标记 tooLong。
 // 返回的 rerr 仅在 EOF 或读错误时非 nil（EOF 前若有内容仍会先返回该行）。
 func readLogLine(br *bufio.Reader) (line string, tooLong bool, rerr error) {
-	var buf []byte
+	buf := logLineBufPool.Get().([]byte)[:0]
+	defer func() {
+		if cap(buf) <= 2*MaxLogLineBytes {
+			logLineBufPool.Put(buf[:0])
+		}
+	}()
 	for {
 		chunk, err := br.ReadSlice('\n')
 		if len(buf) < MaxLogLineBytes {
@@ -197,21 +205,22 @@ func readLogLine(br *bufio.Reader) (line string, tooLong bool, rerr error) {
 		if err == bufio.ErrBufferFull {
 			continue
 		}
-		if err != nil && err != io.EOF {
-			rerr = err
-		} else if err == io.EOF {
-			rerr = io.EOF
-		}
 		line = strings.TrimRight(decodeToolOutput(buf), "\r\n")
 		if tooLong {
 			line += " …（行过长已截断）"
 		}
-		if rerr == io.EOF && len(line) == 0 && !tooLong {
-			return "", false, io.EOF
-		}
-		if rerr == io.EOF {
+		if err == io.EOF {
+			if len(line) == 0 && !tooLong {
+				return "", false, io.EOF
+			}
 			// 返回最后一行内容，同时提示调用方结束
 			return line, tooLong, io.EOF
+		}
+		if err != nil {
+			// 非 EOF 读错误（典型：管道被 cmd.Wait/Close 打断后返回 ErrClosed）必须透传给调用方；
+			// 若这里返回 nil，pump 会把它当正常行无限重试，bufio 缓存错误后每次立即返回空行，
+			// 形成空转死循环并持续占满多核 CPU。
+			return line, tooLong, err
 		}
 		return line, tooLong, nil
 	}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"deploy-toolkit-go/internal/backend"
+	"deploy-toolkit-go/internal/build"
 	"deploy-toolkit-go/internal/events"
 	"deploy-toolkit-go/internal/instance"
 	"deploy-toolkit-go/internal/logging"
@@ -194,6 +195,8 @@ func (c *Core) Shutdown(timeout time.Duration) {
 			// 3) 停止通知队列（进行中的发送最多等待 sendTimeout；未发完的保持 pending 下次启动恢复）
 			c.Backend.Stop()
 		}
+		// 应用退出：清理尚未到空闲超时的 mvnd 守护进程，避免残留常驻内存。
+		build.StopMavenDaemonOnExit(2 * time.Second)
 		instance.RemoveReady(c.DataDir)
 		if c.DB != nil {
 			_ = c.DB.Close()
@@ -214,6 +217,12 @@ func drainEvents(evt <-chan events.UiEvent) {
 		switch v := e.(type) {
 		case events.DeployStarted:
 			slog.Info("任务开始", "run", v.RunID, "config", v.ConfigID)
+		case events.DeployQueued:
+			if v.Queued {
+				slog.Info("任务进入排队，待执行", "run", v.RunID, "config", v.ConfigID)
+			} else {
+				slog.Info("任务离开排队，开始执行", "run", v.RunID, "config", v.ConfigID)
+			}
 		case events.DeployFinished:
 			slog.Info("任务结束", "run", v.RunID, "ok", v.OK)
 		case events.Toast:
@@ -228,6 +237,8 @@ func drainEvents(evt <-chan events.UiEvent) {
 			}
 		case events.DeployLog:
 			// 流水线已通过 slog 写入同一条日志，这里不重复记录
+		case events.DeployLogBatch:
+			// 批量日志同上：服务模式无需逐行落应用日志
 		}
 	}
 }

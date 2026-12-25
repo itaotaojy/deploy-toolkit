@@ -1001,6 +1001,16 @@ func (a *App) clearLogs() {
 
 // logViewport 日志显示区：虚拟化 List，等宽字体按级别着色；自动跟随底部；空状态给出引导文案。
 func (a *App) logViewport(c *ui.Context, t *ui.Theme, p appPalette) {
+	// 登记当前正在查看的日志目标：只有目标匹配的日志事件才会触发重绘。
+	if a.detail.logView == 0 {
+		if a.detail.runID != "" && a.runOwnedByCurrentConfig(a.detail.runID) {
+			a.setLogViewTarget(logViewRun, a.detail.runID)
+		}
+	} else if idx := a.detail.logView - 1; idx >= 0 && idx < len(a.detail.openTails) {
+		tt := a.detail.openTails[idx]
+		a.setLogViewTarget(logViewTail, detailTailKey(tt.HostID, tt.Path))
+	}
+
 	lines := a.filterLogLines(a.rawLogLines(), a.detail.filter)
 	// 暂停时冻结在暂停那一刻的行数（只截断不丢失：恢复后能继续看到全部）
 	if a.detail.paused && a.detail.pausedAt >= 0 && a.detail.pausedAt < len(lines) {
@@ -1022,10 +1032,10 @@ func (a *App) logViewport(c *ui.Context, t *ui.Theme, p appPalette) {
 		l := lines[i]
 		col := levelColor(t, l.Level)
 		// 长日志行允许换行完整展示（不 SingleLine、不截断），避免信息被省略号吞掉。
-			ui.Row(c.Key("dl-"+strconv.Itoa(i))).Padding(2, 10).FillWidth().Children(func() {
-				ui.Text(c.Key("dl-text-"+strconv.Itoa(i)), l.Text).
-					FontSize(12.5).Font("monospace").TextColor(col).FillWidth()
-			})
+		ui.Row(c.Key("dl-"+strconv.Itoa(i))).Padding(2, 10).FillWidth().Children(func() {
+			ui.Text(c.Key("dl-text-"+strconv.Itoa(i)), l.Text).
+				FontSize(12.5).Font("monospace").TextColor(col).FillWidth()
+		})
 	})).Grow(1).FillWidth().Background(p.Inset).Border(1, p.Border).Radius(10).Padding(10, 8).Children(func() {
 		if len(lines) == 0 {
 			ui.Row(c.Key("dl-empty-row")).FillWidth().Center().Padding(24, 8).Children(func() {

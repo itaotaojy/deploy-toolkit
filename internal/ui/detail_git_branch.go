@@ -13,10 +13,14 @@ import (
 // detailGitBranchSelectWidth 动作栏分支下拉宽度：足够显示常见分支名，又不挤压执行按钮。
 const detailGitBranchSelectWidth = 168
 
-// loadDetailGitBranch 读取项目目录的 Git 分支（同步、只读、短超时）。
-// 读取失败（目录为空、非 Git 仓库、未安装 git）时只记录原因，不影响详情页其它功能。
+// loadDetailGitBranch 异步读取项目目录的 Git 分支（只读、短超时）。
+// 读取需要启动多个 git 子进程，在 Windows 上可能阻塞数百毫秒到 1 秒以上；
+// 因此不能在 UI 主线程同步等待：先标记“读取中”立即返回，后台完成后通过 a.post 回填。
+// 若期间又发起了新的读取、关闭了详情页或切换了配置/目录，则丢弃过期结果。
 func (a *App) loadDetailGitBranch(projectDir string) {
 	dir := strings.TrimSpace(projectDir)
+	a.detailGitSeq++
+	seq := a.detailGitSeq
 	a.detail.gitDir = dir
 	a.detail.gitRepo = false
 	a.detail.gitBranch = ""
@@ -24,19 +28,33 @@ func (a *App) loadDetailGitBranch(projectDir string) {
 	a.detail.gitBranchErr = ""
 	a.detail.gitBranchBusy = false
 	a.detail.gitBranchTarget = ""
+	a.detail.gitBranchLoading = false
 	if dir == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	bl, err := gitsync.ListBranches(ctx, dir)
-	if err != nil {
-		a.detail.gitBranchErr = err.Error()
-		return
-	}
-	a.detail.gitRepo = true
-	a.detail.gitBranch = bl.Current
-	a.detail.gitBranches = bl.Branches
+	a.detail.gitBranchLoading = true
+	cfgID := a.detail.cfg.ID
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		bl, err := gitsync.ListBranches(ctx, dir)
+		cancel()
+		a.post(func() {
+			if a.detailGitSeq != seq || !a.detail.gitBranchLoading || !a.detailOpen || a.detail.cfg.ID != cfgID || a.detail.gitDir != dir {
+				return
+			}
+			a.detail.gitBranchLoading = false
+			if err != nil {
+				a.detail.gitBranchErr = err.Error()
+			} else {
+				a.detail.gitRepo = true
+				a.detail.gitBranch = bl.Current
+				a.detail.gitBranches = bl.Branches
+			}
+			a.invalidate()
+		})
+	}()
 }
 
 // detailBranchTargetDir 返回刷新分支时要读取的目录：配置详情页优先使用当前输入框，
@@ -69,6 +87,14 @@ func (a *App) detailBranchOptions() []string {
 func (a *App) detailBranchControl(c *ui.Context, p appPalette) {
 	targetDir := a.detailBranchTargetDir()
 	if targetDir == "" && a.detail.gitDir == "" && !a.detail.gitRepo {
+		return
+	}
+	// 后台读取分支期间展示占位状态，避免先闪一下“非 Git 仓库”再变成分支下拉。
+	if a.detail.gitBranchLoading {
+		ui.Row(c.Key("dh-branch-row")).AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Icon(c.Key("dh-branch-icon"), iconBranch).FontSize(13).TextColor(p.TextMuted)
+			ui.Text(c.Key("dh-branch-loading"), "读取分支中…").FontSize(12).TextColor(p.TextMuted).SingleLine()
+		})
 		return
 	}
 	// 非 Git 仓库：给出轻量提示，同时保留刷新入口（目录初始化 git 后可重新读取）。

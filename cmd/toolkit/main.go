@@ -42,6 +42,9 @@ func main() {
 	// 提前注册系统 Toast 所需的 AUMID 快捷方式，确保首次发送通知即可正常弹出。
 	notify.EnsureToastReady()
 
+	// 仅当 DTK_PPROF=1 时开启本地 pprof，用于排查高 CPU / UI 空转。
+	startPprofIfEnabled()
+
 	app := ui.NewApp(core.Backend, core.DB)
 	if err := app.Run(); err != nil {
 		slog.Error("界面退出", "err", err)

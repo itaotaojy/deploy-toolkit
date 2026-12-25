@@ -72,19 +72,33 @@ type App struct {
 	logFlushDue time.Time     // 距上次批量刷新的时间
 	logFlushMax time.Duration // 批量刷新的最大间隔（距上一帧刷新）
 
+	// 当前界面真正在看的日志目标（主线程写入、pump goroutine 读取，由 logMu 保护）：
+	// 只有目标匹配的日志事件才请求重绘；且正在运行（有 Spinner 持续出帧）时不再额外
+	// Invalidate，由动画帧顺带刷出最新日志，实现日志刷新与 loading 动画解耦。
+	logViewKind int    // logViewNone / logViewRun / logViewTail
+	logViewKey  string // runID 或 tailKey(hostID,path)
+
 	// ---------- 顶部导航与页面切换 ----------
-	navTab         int                       // 顶部页签：0=部署 1=主机 2=插件（旧入口，保留兼容）3=设置
-	settingsTab    int                       // 设置页子页签：0=通用 1=扩展 2=通知 3=集成 4=维护
-	scene          viewMode                  // 部署配置页的展示方式：卡片（默认）/ 列表
-	cfgFilter      string                    // 部署配置页状态筛选：""=全部 running success fail idle
-	cfgSearch      string                    // 部署配置页搜索关键字（按配置名 / 项目路径过滤）
-	homeMoreOpen   bool                      // 首页「⋯」更多菜单（导入 / 导出配置）
-	hostsMoreOpen  bool                      // 主机页「更多」菜单（导入 / 导出主机或命令）
-	detailMoreOpen bool                      // 配置页信息卡「更多」菜单（删除配置）
-	delCfgConfirm  bool                      // 删除配置确认弹窗
-	taskDrawerOpen bool                      // 右侧全局任务抽屉是否展开
-	runStages      map[string]map[string]int // runID -> 阶段(BUILD/UPLOAD/EXEC/HEALTH) -> 0 进行中 / 1 完成 / 2 失败
-	wizard         newConfigWizardState      // 新建配置 3 步向导状态
+	navTab         int      // 顶部页签：0=部署 1=主机 2=插件（旧入口，保留兼容）3=设置
+	settingsTab    int      // 设置页子页签：0=通用 1=扩展 2=通知 3=集成 4=维护
+	scene          viewMode // 部署配置页的展示方式：卡片（默认）/ 列表
+	cfgFilter      string   // 部署配置页状态筛选：""=全部 running success fail idle
+	cfgSearch      string   // 部署配置页搜索关键字（按配置名 / 项目路径过滤）
+	homeMoreOpen   bool     // 首页「⋯」更多菜单（导入 / 导出配置）
+	hostsMoreOpen  bool     // 主机页「更多」菜单（导入 / 导出主机或命令）
+	detailMoreOpen bool     // 配置页信息卡「更多」菜单（删除配置）
+	delCfgConfirm  bool     // 删除配置确认弹窗
+	taskDrawerOpen bool     // 右侧全局任务抽屉是否展开
+
+	// ---------- 首页配置卡片/列表的动作目标选择弹窗 ----------
+	homeTargetOpen   bool                      // 是否显示目标勾选弹窗
+	homeTargetCfg    model.DeployConfig        // 当前操作的配置
+	homeTargetAction string                    // deploy | restart | upload
+	homeTargetOpts   []actionTargetItem        // 可勾选的「产物 × 主机」目标
+	homeTargetSel    map[string]bool           // 目标勾选表
+	homeTargetFilter string                    // 目标搜索关键字
+	runStages        map[string]map[string]int // runID -> 阶段(BUILD/UPLOAD/EXEC/HEALTH) -> 0 进行中 / 1 完成 / 2 失败
+	wizard           newConfigWizardState      // 新建配置 3 步向导状态
 
 	// ---------- 批量选择（仅界面态，主线程读写） ----------
 	selectedCfgIDs  map[string]bool // 列表模式下勾选的部署配置 ID
@@ -98,13 +112,14 @@ type App struct {
 	savedCommands []string             // 命令库：上传后命令历史，可在详情页复用
 
 	// ---------- 运行态缓存（主线程加锁读取） ----------
-	logs       map[string][]logLine // runID -> 本进程收到的部署日志（最多保留 2000 行）
-	logLoaded  map[string]bool      // runID -> 是否已从 logs/runs/<runID>.log 载入过历史日志
-	runStatus  map[string]string    // runID -> running | done | failed
-	activeRun  map[string]string    // configID -> 正在运行的 runID
-	testResult map[string]string    // hostID -> 主机连通性测试结果文本
-	tailLines  map[string][]logLine // tailKey(hostID,path) -> 远程日志行（最多 2000 行）
-	tailActive map[string]bool      // tailKey -> 远程日志流是否仍在运行
+	logs         map[string][]logLine // runID -> 本进程收到的部署日志（最多保留 2000 行）
+	logLoaded    map[string]bool      // runID -> 是否已从 logs/runs/<runID>.log 载入过历史日志
+	runStatus    map[string]string    // runID -> queued | running | done | failed
+	activeRun    map[string]string    // configID -> 正在运行的 runID
+	testResult   map[string]string    // hostID -> 主机连通性测试结果文本
+	testResultOK map[string]bool      // hostID -> 最近一次探测是否成功（用于结果上色，避免靠文本猜测）
+	tailLines    map[string][]logLine // tailKey(hostID,path) -> 远程日志行（最多 2000 行）
+	tailActive   map[string]bool      // tailKey -> 远程日志流是否仍在运行
 
 	// ---------- 主机管理页：批量探测与页签 ----------
 	hostsTab     string // 主机管理内页签：hosts=主机，commands=命令库
@@ -206,8 +221,9 @@ type App struct {
 	hfTestSig    string   // 表单：发起测试时的表单签名（字段改动后旧结果自动视为过期）
 
 	// ---------- 部署配置详情页状态 ----------
-	detailOpen bool        // 是否正在显示详情页（部署配置页签内）
-	detail     detailState // 详情页的全部界面状态
+	detailOpen   bool        // 是否正在显示详情页（部署配置页签内）
+	detail       detailState // 详情页的全部界面状态
+	detailGitSeq int         // 详情页后台读取 Git 分支的请求序号（跨详情页开关保持递增，丢弃过期结果）
 
 	// ---------- 设置页“版本更新”状态 ----------
 	upd updateState
@@ -370,7 +386,7 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 	a := &App{
 		be:              be,
 		store:           s,
-		logFlushMax:     100 * time.Millisecond, // 日志批量刷新间隔：约 10fps
+		logFlushMax:     200 * time.Millisecond, // 日志批量刷新间隔：约 5fps（运行中由 Spinner 帧顺带刷新）
 		navTab:          0,
 		scene:           viewModeCard, // 需求：默认卡片展示
 		hostsTab:        "hosts",
@@ -383,6 +399,7 @@ func NewApp(be *backend.Backend, s *store.Store) *App {
 		runStatus:       map[string]string{},
 		activeRun:       map[string]string{},
 		testResult:      map[string]string{},
+		testResultOK:    map[string]bool{},
 		tailLines:       map[string][]logLine{},
 		tailActive:      map[string]bool{},
 		notifyTesting:   map[string]bool{},
@@ -485,7 +502,8 @@ func (a *App) pump() {
 	for evt := range a.be.Deps.Evt {
 		kind := a.apply(evt)
 		if kind == eventKindLog {
-			a.markLogDirty()
+			t := logTargetOf(evt)
+			a.markLogDirty(t.kind, t.key)
 		} else {
 			a.invalidate()
 		}
@@ -500,20 +518,60 @@ const (
 	eventKindLog                    // 日志行追加：节流批量刷新
 )
 
-// markLogDirty 把日志缓存标记为待刷新，并按批次间隔请求一次重绘：
-// 距上一帧刷新未满 logFlushMax 时只置脏，由后续事件或下一帧收尾，避免密集日志下
-// 每收到一行都产生一次 InvalidateRect / 整帧重建。
-func (a *App) markLogDirty() {
+// 日志查看目标类别（与 logViewKind 对应）。
+const (
+	logViewNone = iota // 当前界面没有展示日志区
+	logViewRun         // 详情页「运行」→ 部署过程日志（按 runID）
+	logViewTail        // 详情页远程日志 tail（按 tailKey）
+)
+
+type logTarget struct {
+	kind int
+	key  string
+}
+
+// logTargetOf 从日志类事件里取出它影响的目标，用于判断是否需要刷新当前界面。
+func logTargetOf(evt events.UiEvent) logTarget {
+	switch e := evt.(type) {
+	case events.DeployLog:
+		return logTarget{kind: logViewRun, key: e.RunID}
+	case events.DeployLogBatch:
+		return logTarget{kind: logViewRun, key: e.RunID}
+	case events.HostResult:
+		return logTarget{kind: logViewRun, key: e.RunID}
+	case events.TailLine:
+		return logTarget{kind: logViewTail, key: detailTailKey(e.HostID, e.Path)}
+	default:
+		return logTarget{kind: logViewNone}
+	}
+}
+
+// setLogViewTarget 由主线程在构建界面的过程中调用，记录当前正在展示的日志目标。
+func (a *App) setLogViewTarget(kind int, key string) {
 	a.logMu.Lock()
-	due := a.logFlushDue
+	a.logViewKind, a.logViewKey = kind, key
 	a.logMu.Unlock()
+}
+
+// markLogDirty 处理一条日志事件后的重绘：
+//   - 只有日志属于当前界面正在查看的日志目标时才需要重绘（首页/设置页/查看别的 run 的
+//     日志更新一律只入缓存，不触发整帧重建）；
+//   - 正在运行的任务页面有 Spinner 持续出帧，日志直接搭动画帧顺带刷新，不再额外
+//     Invalidate，实现日志刷新与 loading 动画解耦；
+//   - 其它情况（远程 tail 等）按 logFlushMax 节流合并刷新。
+func (a *App) markLogDirty(kind int, key string) {
+	a.logMu.Lock()
+	active := kind != logViewNone && a.logViewKind == kind && a.logViewKey == key
+	animating := kind == logViewRun && a.runStatus[key] == "running"
+	due := a.logFlushDue
 	now := time.Now()
-	if due.IsZero() || now.Sub(due) >= a.logFlushMax {
-		a.invalidate()
-		a.logMu.Lock()
+	if active && !animating && (due.IsZero() || now.Sub(due) >= a.logFlushMax) {
 		a.logFlushDue = now
 		a.logMu.Unlock()
+		a.invalidate()
+		return
 	}
+	a.logMu.Unlock()
 }
 
 // apply 在后台 goroutine 中处理一条 UiEvent；返回事件类别（日志类走批量刷新）。
@@ -524,6 +582,10 @@ func (a *App) apply(evt events.UiEvent) eventKind {
 		// 部署过程日志行：追加到对应 run 的缓存
 		a.appendLogLocked(e.RunID, e.Line, e.Level)
 		return eventKindLog
+	case events.DeployLogBatch:
+		// 批量日志：一次加锁追加多行，降低高频构建日志下的锁竞争
+		a.appendLogBatch(e.RunID, e.Items)
+		return eventKindLog
 
 	case events.DeployStarted:
 		// 部署/打包/重启开始：记录运行态，并让详情页切到这次运行
@@ -531,7 +593,10 @@ func (a *App) apply(evt events.UiEvent) eventKind {
 		if a.runStatus == nil {
 			a.runStatus = map[string]string{}
 		}
-		a.runStatus[e.RunID] = "running"
+		// 排队事件可能先于 DeployStarted 到达：排队状态已标记时不要覆盖回「运行中」
+		if a.runStatus[e.RunID] != "queued" {
+			a.runStatus[e.RunID] = "running"
+		}
 		if a.runStages == nil {
 			a.runStages = map[string]map[string]int{}
 		}
@@ -559,6 +624,20 @@ func (a *App) apply(evt events.UiEvent) eventKind {
 			a.logList.ScrollToEnd()
 		})
 		// 运行中任务数变化：主线程刷新托盘 ToolTip
+		a.queue = append(a.queue, a.syncTray)
+
+	case events.DeployQueued:
+		// 构建并发闸门：进入队列显示「待执行」，获得槽位后恢复「运行中」
+		a.logMu.Lock()
+		if a.runStatus == nil {
+			a.runStatus = map[string]string{}
+		}
+		if e.Queued {
+			a.runStatus[e.RunID] = "queued"
+		} else if a.runStatus[e.RunID] == "queued" {
+			a.runStatus[e.RunID] = "running"
+		}
+		a.logMu.Unlock()
 		a.queue = append(a.queue, a.syncTray)
 
 	case events.DeployFinished:
@@ -614,6 +693,7 @@ func (a *App) apply(evt events.UiEvent) eventKind {
 		// 主机测试结果：保存文本供主机列表展示；批量探测中同步累计进度。
 		a.mu.Lock()
 		a.testResult[e.HostID] = e.Message
+		a.testResultOK[e.HostID] = e.OK
 		if a.probeRunning {
 			a.probeDone++
 			if e.OK {
@@ -640,6 +720,7 @@ func (a *App) apply(evt events.UiEvent) eventKind {
 		a.probeTotal = e.Total
 		a.probeDone, a.probeOK, a.probeFail = 0, 0, 0
 		a.testResult = map[string]string{}
+		a.testResultOK = map[string]bool{}
 		a.mu.Unlock()
 
 	case events.ProbeAllFinished:
@@ -1061,6 +1142,29 @@ func (a *App) appendLogLocked(runID, line string, level events.LogLevel) {
 	a.logMu.Unlock()
 }
 
+// appendLogBatch 批量追加部署日志：与逐行追加保持相同的过滤/2000 行上限，但整批只加一次锁。
+func (a *App) appendLogBatch(runID string, items []events.DeployLogItem) {
+	if runID == "" || len(items) == 0 {
+		return
+	}
+	a.logMu.Lock()
+	if a.logs == nil {
+		a.logs = map[string][]logLine{}
+	}
+	lines := a.logs[runID]
+	for _, it := range items {
+		if isBlankLogLine(it.Line) {
+			continue
+		}
+		lines = append(lines, logLine{Text: it.Line, Level: it.Level})
+	}
+	if len(lines) > 2000 {
+		lines = lines[len(lines)-2000:]
+	}
+	a.logs[runID] = lines
+	a.logMu.Unlock()
+}
+
 // reloadSnapshots 刷新存储快照（自己加锁，供主线程队列调用）。
 func (a *App) reloadSnapshots() {
 	a.mu.Lock()
@@ -1189,7 +1293,7 @@ func (a *App) settingInt(key string, def int64) int64 {
 
 // view 每帧构建整个窗口界面（MyGo 声明式 UI：状态变化后重建视图树）。
 func (a *App) view(c *ui.Context) {
-	a.drain() // 先执行后台排队的任务（刷新快照、切换详情等）
+	a.drain()                      // 先执行后台排队的任务（刷新快照、切换详情等）
 	a.flushPendingResultNotifies() // 窗口恢复可见后，补弹挂起的应用内结果弹窗
 	// 主窗口可见且有未读结果时，视为用户已在查看，兜底清除任务栏标亮（聚焦/还原监听之外的保险）
 	if a.windowVisible() && a.hasUnreadResult() {
@@ -1205,6 +1309,9 @@ func (a *App) view(c *ui.Context) {
 	a.mu.Unlock()
 
 	t, p := a.theme(c)
+	// 每帧开始时先清空“正在查看的日志目标”，由本帧实际渲染的 logViewport 重新登记；
+	// 未展示日志区的页面（首页/设置页等）就不会被后台日志刷新拖着重绘。
+	a.setLogViewTarget(logViewNone, "")
 
 	ui.Column(c.Key("root")).Fill().Background(p.Canvas).Children(func() {
 		// 1) 顶部栏：品牌标识 + 页签轨道（部署配置 / 主机管理 / 设置）+ 运行态与版本号
@@ -1250,6 +1357,8 @@ func (a *App) view(c *ui.Context) {
 		// 8) 删除配置确认弹窗 / 新建配置向导
 		a.delConfigModal(c, p)
 		a.newConfigWizardModal(c, p)
+		// 9) 首页配置动作的部署目标勾选弹窗
+		a.homeTargetModal(c, p)
 	})
 }
 
@@ -1327,31 +1436,58 @@ func (a *App) topNav(c *ui.Context, t *ui.Theme, p appPalette) {
 			}
 		})
 
-		// ---------- 右：运行中任务胶囊（仅运行中显示，点击打开任务抽屉）+ 自绘窗口控制按钮 ----------
+		// ---------- 右：运行中/待执行任务胶囊（有活动任务时显示，点击打开任务抽屉）+ 自绘窗口控制按钮 ----------
 		ui.Row(c.Key("topnav-right")).Width(278).Height(navBarHeight).Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
 			a.logMu.Lock()
-			runningN := len(a.activeRun)
+			activeN := len(a.activeRun)
+			queuedN := 0
+			for _, rid := range a.activeRun {
+				if a.runStatus[rid] == "queued" {
+					queuedN++
+				}
+			}
 			a.logMu.Unlock()
+			runningN := activeN - queuedN
 			a.mu.Lock()
 			drawerOn := a.taskDrawerOpen
 			a.mu.Unlock()
-			if runningN > 0 {
+			if activeN > 0 {
+				label := fmt.Sprintf("运行中 %d", runningN)
+				if runningN == 0 {
+					label = fmt.Sprintf("待执行 %d", queuedN)
+				} else if queuedN > 0 {
+					label = fmt.Sprintf("运行中 %d · 待执行 %d", runningN, queuedN)
+				}
 				pill := ui.ButtonBase(c.Key("nav-running")).Padding(4, 11).Radius(999).Gap(6).AlignItems(ui.Center).
 					Background(p.AccentSoft).Border(1, p.AccentBorder).TextColor(p.AccentTextSoft).
-					Label(fmt.Sprintf("运行中 %d", runningN)).Tooltip("查看正在运行的任务")
+					Label(label).Tooltip("查看正在运行或排队待执行的任务")
+				if runningN == 0 {
+					pill.Background(p.WarningSoft).BorderColor(p.WarningText.Alpha(0.35)).TextColor(p.WarningText)
+				}
 				if drawerOn {
-					pill.Background(p.Accent).TextColor(p.AccentText)
+					if runningN == 0 {
+						pill.Background(p.WarningText).TextColor(p.WarningSoft)
+					} else {
+						pill.Background(p.Accent).TextColor(p.AccentText)
+					}
 				} else if pill.Hovered() {
 					pill.Background(p.Accent.Alpha(0.22))
 				}
-				// 转圈 loading 的颜色随胶囊状态联动：抽屉展开用反白，普通态用柔和强调文字色。
+				// 有任务在运行时用转圈 loading；纯待执行时用静态圆点，避免误以为正在执行。
 				spinnerColor := p.AccentTextSoft
 				if drawerOn {
 					spinnerColor = p.AccentText
 				}
+				if runningN == 0 {
+					spinnerColor = p.WarningText
+				}
 				pill.Children(func() {
-					ui.Spinner(c).TextColor(spinnerColor)
-					ui.Text(c, fmt.Sprintf("运行中 %d", runningN)).FontSize(12).FontWeight(600).SingleLine()
+					if runningN > 0 {
+						ui.Spinner(c).TextColor(spinnerColor)
+					} else {
+						ui.Box(c).Size(6, 6).Radius(3).Background(spinnerColor)
+					}
+					ui.Text(c, label).FontSize(12).FontWeight(600).SingleLine()
 				})
 				if pill.Clicked() {
 					a.taskDrawerOpen = !a.taskDrawerOpen

@@ -18,9 +18,9 @@ func runAt(id, status, trigger, start, finish string) model.DeployRun {
 
 func TestSummarizeRuns(t *testing.T) {
 	runs := []model.DeployRun{
-		runAt("r1", "success", "manual", "2026-12-22 10:00:00", "2026-12-22 10:01:30"), // 90s
+		runAt("r1", "success", "manual", "2026-12-22 10:00:00", "2026-12-22 10:01:30"),  // 90s
 		runAt("r2", "success", "restart", "2026-12-22 10:05:00", "2026-12-22 10:05:05"), // 5s
-		runAt("r3", "fail", "build", "2026-12-22 10:10:00", "2026-12-22 10:10:10"),     // 10s
+		runAt("r3", "fail", "build", "2026-12-22 10:10:00", "2026-12-22 10:10:10"),      // 10s
 		runAt("r4", "running", "manual", "2026-12-22 10:20:00", ""),
 	}
 	s := summarizeRuns(runs)
@@ -146,12 +146,9 @@ func TestParseRunStagesFail(t *testing.T) {
 	}
 }
 
-// TestHistoryStatsRender 渲染历史页签，验证概览指标、状态条、频次柱图相关文案都出现在界面上。
+// TestHistoryStatsRender 渲染历史页签：只展示近 14 天部署情况，不再展示 6 块概览卡片和状态分布条。
 func TestHistoryStatsRender(t *testing.T) {
 	app := newInteractionApp(t)
-	// 给当前配置补几条不同状态的历史记录
-	dir := t.TempDir()
-	_ = dir
 	rid1, _ := app.store.CreateRun("cfg-alpha", "manual")
 	_ = app.store.FinishRun(rid1, true, "[]")
 	rid2, _ := app.store.CreateRun("cfg-alpha", "build")
@@ -171,10 +168,28 @@ func TestHistoryStatsRender(t *testing.T) {
 	tt.Frame()
 	texts := tt.Texts()
 
-	want := []string{"总次数", "成功率", "成功", "失败", "平均耗时", "最长耗时", "近 14 天部署频次"}
-	for _, w := range want {
-		if !containsTextAny(texts, w) {
-			t.Errorf("历史页缺少指标文案 %q；文本: %v", w, texts)
+	if !containsTextAny(texts, "近 14 天部署情况") {
+		t.Errorf("历史页缺少「近 14 天部署情况」；文本: %v", texts)
+	}
+	for _, removed := range []string{"总次数", "成功率", "平均耗时", "最长耗时"} {
+		if containsTextAny(texts, removed) {
+			t.Errorf("历史页不应再展示概览指标 %q；文本: %v", removed, texts)
+		}
+	}
+
+	// 点击「查看日志」只展示日志面板，不再附带构建/上传/执行等阶段色块与耗时条
+	app.detail.histRunID = rid1
+	app.logMu.Lock()
+	app.logs[rid1] = []logLine{{Text: "[10:00:00] [BUILD] 构建完成", Level: events.LevelInfo}}
+	app.logMu.Unlock()
+	tt.Frame()
+	texts = tt.Texts()
+	if !containsTextAny(texts, "[10:00:00] [BUILD] 构建完成") {
+		t.Errorf("展开后应展示日志内容；文本: %v", texts)
+	}
+	for _, removed := range []string{"健康检查", "构建 ✓", "上传 ✓"} {
+		if containsTextAny(texts, removed) {
+			t.Errorf("展开日志时不应再展示阶段色块/耗时明细 %q；文本: %v", removed, texts)
 		}
 	}
 }

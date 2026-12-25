@@ -24,7 +24,7 @@ const (
 type homeItem struct {
 	cfg    model.DeployConfig
 	runID  string
-	status string // running | success | fail | ""
+	status string // queued | running | success | fail | ""
 }
 
 // homePage 部署配置总览页：标题区 + 状态筛选条 + 卡片/列表展示。
@@ -119,8 +119,8 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 		// ---------- 卡片模式（默认） ----------
 		if a.scene == viewModeCard {
 			if !grouped {
-				// GridView：虚拟化网格，按可用宽度自动排列列数；minWidth=360 保证每张卡片里的按钮一行放得下。
-				ui.GridView(c.Key("cfg-grid"), &a.cardGrid, len(filtered), 360, 172, func(i int) {
+				// GridView：虚拟化网格，按可用宽度自动排列列数；minWidth=390 保证部署/重启/上传/打包/详情一行放得下。
+				ui.GridView(c.Key("cfg-grid"), &a.cardGrid, len(filtered), 390, 172, func(i int) {
 					it := filtered[i]
 					a.configGridCard(c, p, it)
 				}).Grow(1).FillWidth().Gap(14)
@@ -153,7 +153,7 @@ func (a *App) homePage(c *ui.Context, t *ui.Theme) {
 // 这里用普通 Wrap 布局而非嵌套 GridView，保证整页只有外层一个滚动容器：
 // 滑动时不会出现「内层网格和外层页面一起滚动」的双层滚动错位感。
 func (a *App) groupedConfigCards(c *ui.Context, p appPalette, groups []homeGroup, availW float32) {
-	const minCardW, gap = float32(360), float32(14)
+	const minCardW, gap = float32(390), float32(14)
 	// 预留滚动条占用的少量宽度，避免最后一列卡片被挤到下一行
 	availW -= 10
 	if availW < minCardW {
@@ -245,6 +245,7 @@ func (a *App) viewSwitch(c *ui.Context, p appPalette) {
 // filterBar 状态筛选条：全部 / 运行中 / 成功 / 失败 / 未运行，带数量，可点击筛选。
 func (a *App) filterBar(c *ui.Context, p appPalette, counts map[string]int, total int) ui.Element {
 	runL, runFg, _, _ := statusStyle(p, "running")
+	queueL, queueFg, _, _ := statusStyle(p, "queued")
 	okL, okFg, _, _ := statusStyle(p, "success")
 	failL, failFg, _, _ := statusStyle(p, "fail")
 	idleL, idleFg, _, _ := statusStyle(p, "")
@@ -255,6 +256,7 @@ func (a *App) filterBar(c *ui.Context, p appPalette, counts map[string]int, tota
 		dot        bool
 	}{
 		{"", fmt.Sprintf("全部 %d", total), p.TextSecondary, false},
+		{"queued", fmt.Sprintf("%s %d", queueL, counts["queued"]), queueFg, true},
 		{"running", fmt.Sprintf("%s %d", runL, counts["running"]), runFg, true},
 		{"success", fmt.Sprintf("%s %d", okL, counts["success"]), okFg, true},
 		{"fail", fmt.Sprintf("%s %d", failL, counts["fail"]), failFg, true},
@@ -328,7 +330,7 @@ func (a *App) configGridCard(c *ui.Context, p appPalette, it homeItem) {
 // width == 0 时自适应铺满（未分组时的虚拟化 GridView）。
 func (a *App) configGridCardSized(c *ui.Context, p appPalette, it homeItem, width float32) {
 	cfg, status := it.cfg, it.status
-	running := status == "running"
+	running := status == "running" || status == "queued"
 	fg, bg := statusColors(p, status)
 
 	card := p.cardInteractive(ui.Column(c.Key("gcard-" + cfg.ID))).Padding(16).Gap(0)
@@ -367,22 +369,26 @@ func (a *App) configGridCardSized(c *ui.Context, p appPalette, it homeItem, widt
 		// 把操作区推到底部
 		ui.Box(c.Key("gcard-spacer-" + cfg.ID)).Grow(1)
 
-		// 操作区：部署（主） / 重启 / 打包 …… 详情（次）
+		// 操作区：部署（主） / 重启 / 上传 / 打包 …… 详情（次）
 		ui.Row(c.Key("gcard-actions-" + cfg.ID)).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			dep := appBtn(c, p, "deploy-"+cfg.ID, "部署", btnOpts{kind: btnPrimary, icon: iconPlay, disabled: running, tip: "构建并发布到远程主机"})
+			dep := appBtn(c, p, "deploy-"+cfg.ID, "部署", btnOpts{kind: btnPrimary, icon: iconPlay, disabled: running, tip: "勾选目标主机后构建并发布"})
 			if dep.Clicked() {
-				a.send(&events.StartDeployCmd{ConfigID: cfg.ID, SkipBuild: false})
+				a.openHomeTargetPicker(cfg, "deploy")
 			}
-			restart := appBtn(c, p, "restart-"+cfg.ID, "重启", btnOpts{kind: btnSecondary, icon: iconRestart, disabled: running, tip: "跳过构建与上传，直接执行远程重启"})
+			restart := appBtn(c, p, "restart-"+cfg.ID, "重启", btnOpts{kind: btnSecondary, icon: iconRestart, small: true, disabled: running, tip: "勾选目标主机，跳过构建与上传，直接执行远程重启"})
 			if restart.Clicked() {
-				a.send(&events.RestartOnlyCmd{ConfigID: cfg.ID})
+				a.openHomeTargetPicker(cfg, "restart")
 			}
-			build := appBtn(c, p, "build-"+cfg.ID, "打包", btnOpts{kind: btnSecondary, icon: iconPackage, disabled: running, tip: "只执行构建阶段，不上传、不执行远程命令"})
+			upload := appBtn(c, p, "upload-"+cfg.ID, "上传", btnOpts{kind: btnSecondary, icon: iconArrowUp, small: true, disabled: running, tip: "勾选目标主机，只把已有产物上传到这些目标"})
+			if upload.Clicked() {
+				a.openHomeTargetPicker(cfg, "upload")
+			}
+			build := appBtn(c, p, "build-"+cfg.ID, "打包", btnOpts{kind: btnSecondary, icon: iconPackage, small: true, disabled: running, tip: "只执行构建阶段，不上传、不执行远程命令"})
 			if build.Clicked() {
 				a.send(&events.BuildOnlyCmd{ConfigID: cfg.ID})
 			}
 			ui.Box(c.Key("gcard-actions-sp-" + cfg.ID)).Grow(1)
-			detail := appBtn(c, p, "detail-"+cfg.ID, "详情 →", btnOpts{kind: btnGhost})
+			detail := appBtn(c, p, "detail-"+cfg.ID, "详情 →", btnOpts{kind: btnGhost, small: true})
 			if detail.Clicked() {
 				a.openDetail(cfg)
 			}
@@ -399,7 +405,7 @@ func (a *App) configListHeader(c *ui.Context, p appPalette) {
 		ui.Row(c.Key("cfg-head-status")).Width(88).Justify(ui.Center).Children(func() {
 			ui.Text(c.Key("cfg-head-status-text"), "状态").FontSize(11.5).FontWeight(600).TextColor(p.TextMuted)
 		})
-		ui.Row(c.Key("cfg-head-actions")).Width(304).Justify(ui.End).Children(func() {
+		ui.Row(c.Key("cfg-head-actions")).Width(380).Justify(ui.End).Children(func() {
 			ui.Text(c.Key("cfg-head-actions-text"), "操作").FontSize(11.5).FontWeight(600).TextColor(p.TextMuted)
 		})
 	})
@@ -408,7 +414,7 @@ func (a *App) configListHeader(c *ui.Context, p appPalette) {
 // configListRow 列表模式下的一行部署配置。
 func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 	cfg, status := it.cfg, it.status
-	running := status == "running"
+	running := status == "running" || status == "queued"
 	fg, bg := statusColors(p, status)
 
 	row := p.cardInteractive(ui.Row(c.Key("cfg-"+cfg.ID))).Padding(12, 16).Gap(12).AlignItems(ui.Center)
@@ -450,14 +456,18 @@ func (a *App) configListRow(c *ui.Context, p appPalette, it homeItem) {
 		})
 
 		// 固定操作区：主操作突出，次要操作弱化，详情作为右侧链接。
-		ui.Row(c.Key("cfg-actions-" + cfg.ID)).Width(304).Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
-			dep := appBtn(c, p, "deploy-"+cfg.ID, "部署", btnOpts{kind: btnPrimary, icon: iconPlay, disabled: running})
+		ui.Row(c.Key("cfg-actions-" + cfg.ID)).Width(380).Justify(ui.End).Gap(6).AlignItems(ui.Center).Children(func() {
+			dep := appBtn(c, p, "deploy-"+cfg.ID, "部署", btnOpts{kind: btnPrimary, icon: iconPlay, disabled: running, tip: "勾选目标主机后构建并发布"})
 			if dep.Clicked() {
-				a.send(&events.StartDeployCmd{ConfigID: cfg.ID, SkipBuild: false})
+				a.openHomeTargetPicker(cfg, "deploy")
 			}
-			restart := appBtn(c, p, "restart-"+cfg.ID, "重启", btnOpts{kind: btnSecondary, icon: iconRestart, small: true, disabled: running, tip: "跳过构建与上传，直接执行远程重启"})
+			restart := appBtn(c, p, "restart-"+cfg.ID, "重启", btnOpts{kind: btnSecondary, icon: iconRestart, small: true, disabled: running, tip: "勾选目标主机，跳过构建与上传，直接执行远程重启"})
 			if restart.Clicked() {
-				a.send(&events.RestartOnlyCmd{ConfigID: cfg.ID})
+				a.openHomeTargetPicker(cfg, "restart")
+			}
+			upload := appBtn(c, p, "upload-"+cfg.ID, "上传", btnOpts{kind: btnSecondary, icon: iconArrowUp, small: true, disabled: running, tip: "勾选目标主机，只把已有产物上传到这些目标"})
+			if upload.Clicked() {
+				a.openHomeTargetPicker(cfg, "upload")
 			}
 			build := appBtn(c, p, "build-"+cfg.ID, "打包", btnOpts{kind: btnSecondary, icon: iconPackage, small: true, disabled: running, tip: "只执行构建阶段，不上传、不执行远程命令"})
 			if build.Clicked() {
@@ -479,7 +489,7 @@ func (a *App) homeListToolbar(c *ui.Context, p appPalette, filtered []homeItem) 
 	}
 	selectable := make([]homeItem, 0, len(filtered))
 	for _, it := range filtered {
-		if it.status != "running" {
+		if it.status != "running" && it.status != "queued" {
 			selectable = append(selectable, it)
 		}
 	}
@@ -546,13 +556,17 @@ func (a *App) deleteSelectedConfigs() {
 }
 
 // configRunState 计算某配置最近的运行 ID 与状态。
-// 返回值 status: "running" | "success" | "fail" | ""（从未运行）。
-// 优先使用 activeRun（本进程正在运行的任务，最准确），否则取 runs 中该配置的第一条。
+// 返回值 status: "queued"（排队待执行）| "running" | "success" | "fail" | ""（从未运行）。
+// 优先使用 activeRun（本进程正在运行/排队的任务，最准确），否则取 runs 中该配置的第一条。
 func (a *App) configRunState(cfgID string, runs []model.DeployRun, _ bool) (runID, status string) {
 	a.logMu.Lock()
 	activeID := a.activeRun[cfgID]
+	activeStatus := a.runStatus[activeID]
 	a.logMu.Unlock()
 	if activeID != "" {
+		if activeStatus == "queued" {
+			return activeID, "queued"
+		}
 		return activeID, "running"
 	}
 	for _, r := range runs {

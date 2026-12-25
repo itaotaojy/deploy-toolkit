@@ -84,7 +84,7 @@ type detailState struct {
 
 	// 日志过滤结果缓存：避免每帧对全部行重复 ToLower 子串匹配。
 	// 缓存按“过滤关键字 + 源切片版本号（行数与最后一行文本指纹）”判定是否可复用。
-	filterCacheKey   string   // 缓存命中标识：关键字 + 源版本指纹
+	filterCacheKey   string    // 缓存命中标识：关键字 + 源版本指纹
 	filterCacheLines []logLine // 上一次过滤得到的结果（空关键字时等于源切片副本）
 
 	// 日志文本选区自动复制
@@ -118,13 +118,14 @@ type detailState struct {
 	javaLang string // language level（空=不覆盖，跟随构建文件）
 
 	// ---------- Git 仓库分支（详情页顶部动作栏） ----------
-	gitDir          string   // 已读取分支的项目目录
-	gitRepo         bool     // 项目目录是否为 Git 仓库
-	gitBranch       string   // 当前实际检出的分支
-	gitBranches     []string // 下拉选项：本地分支 + 远端独有分支
-	gitBranchErr    string   // 读取分支失败原因（用于提示）
-	gitBranchBusy   bool     // 正在异步切换分支
-	gitBranchTarget string   // 正在切换的目标分支
+	gitDir           string   // 已读取分支的项目目录
+	gitRepo          bool     // 项目目录是否为 Git 仓库
+	gitBranch        string   // 当前实际检出的分支
+	gitBranches      []string // 下拉选项：本地分支 + 远端独有分支
+	gitBranchErr     string   // 读取分支失败原因（用于提示）
+	gitBranchBusy    bool     // 正在异步切换分支
+	gitBranchTarget  string   // 正在切换的目标分支
+	gitBranchLoading bool     // 正在后台读取项目目录分支
 
 	// ---------- Git 拉取与分支（Iter 12）表单校验错误 ----------
 	gitErrRemote  string
@@ -727,6 +728,7 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 	// 取运行状态（加锁读取）
 	status := a.detailRunStatus(cfg.ID, a.detail.runID)
 	running := status == "running"
+	active := running || status == "queued"
 
 	panel := p.card(ui.Column(c.Key("detail-head"))).FillWidth().Padding(16, 18).Gap(10)
 	panel.Children(func() {
@@ -768,7 +770,7 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 		ui.Box(c.Key("dh-divider")).FillWidth().Height(1).Background(p.Divider)
 
 		// ---------- 执行操作栏 ----------
-		a.detailActionBar(c, t, p, cfg, running)
+		a.detailActionBar(c, t, p, cfg, active)
 	})
 }
 
@@ -776,12 +778,12 @@ func (a *App) detailHeader(c *ui.Context, t *ui.Theme, p appPalette) {
 
 // actionTargetItem 面板中一条可勾选的执行目标：某产物条目下的某台主机（含远程目录）。
 type actionTargetItem struct {
-	EntryID  string
-	EntryNo  int    // 产物序号（1 起），用于展示
-	Artifact string // 产物路径（截断展示）
-	HostID   string
-	HostName string
-	Addr     string
+	EntryID   string
+	EntryNo   int    // 产物序号（1 起），用于展示
+	Artifact  string // 产物路径（截断展示）
+	HostID    string
+	HostName  string
+	Addr      string
 	RemoteDir string
 }
 
@@ -818,10 +820,10 @@ func (a *App) actionTargets() []actionTargetItem {
 	var items []actionTargetItem
 
 	type srcEntry struct {
-		id    string
+		id       string
 		artifact string
-		targets []struct {
-			hostID  string
+		targets  []struct {
+			hostID    string
 			remoteDir string
 		}
 	}
@@ -831,7 +833,7 @@ func (a *App) actionTargets() []actionTargetItem {
 			e := srcEntry{id: ef.ID, artifact: ef.Artifact}
 			for _, tg := range ef.Targets {
 				e.targets = append(e.targets, struct {
-					hostID  string
+					hostID    string
 					remoteDir string
 				}{hostID: tg.HostID, remoteDir: tg.RemoteDir})
 			}
@@ -842,7 +844,7 @@ func (a *App) actionTargets() []actionTargetItem {
 			se := srcEntry{id: e.ID, artifact: e.Artifact}
 			for _, tg := range e.Targets {
 				se.targets = append(se.targets, struct {
-					hostID  string
+					hostID    string
 					remoteDir string
 				}{hostID: tg.Host.ID, remoteDir: tg.RemoteDir})
 			}
@@ -859,7 +861,7 @@ func (a *App) actionTargets() []actionTargetItem {
 				HostID:    t.hostID,
 				HostName:  name,
 				Addr:      addr,
-				RemoteDir:  t.remoteDir,
+				RemoteDir: t.remoteDir,
 			})
 		}
 	}
@@ -1032,8 +1034,8 @@ func (a *App) detailTargetInline(c *ui.Context, p appPalette) {
 						ui.Box(c.Key("ti-opt-dot-"+key)).Size(12, 12).Radius(6).Border(1.5, p.BorderStrong).Shrink(0)
 					}
 					// 左侧：产物序号 + 主机名/地址；右侧：远程目录
-					ui.Column(c.Key("ti-opt-main-"+key)).Grow(1).Gap(2).Children(func() {
-						ui.Row(c.Key("ti-opt-host-row-"+key)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Column(c.Key("ti-opt-main-" + key)).Grow(1).Gap(2).Children(func() {
+						ui.Row(c.Key("ti-opt-host-row-" + key)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 							ui.Text(c.Key("ti-opt-host-"+key), label).FontSize(12.5).SingleLine()
 							ui.Text(c.Key("ti-opt-art-"+key), fmt.Sprintf("#%d %s", o.EntryNo, truncateMiddle(o.Artifact, 34))).
 								FontSize(11).Font("monospace").TextColor(p.TextMuted).SingleLine()
@@ -1092,9 +1094,9 @@ func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg mode
 			a.send(&events.BuildOnlyCmd{ConfigID: cfg.ID})
 		}
 
-		// 运行中才显示「停止」，避免误点
+		// 运行中/排队中才显示「停止」，避免误点
 		if running {
-			if appBtn(c, p, "detail-stop", "停止", btnOpts{kind: btnDanger, tip: "立即中止当前运行的任务"}).Clicked() {
+			if appBtn(c, p, "detail-stop", "停止", btnOpts{kind: btnDanger, tip: "立即中止当前排队或运行的任务"}).Clicked() {
 				// 优先停止该配置当前的 activeRun（防止详情页停留在历史 run 时点停止找不到目标任务）
 				runID := a.detail.runID
 				a.logMu.Lock()
@@ -1115,15 +1117,20 @@ func (a *App) detailActionBar(c *ui.Context, t *ui.Theme, p appPalette, cfg mode
 }
 
 // detailRunStatus 计算详情页当前查看的 run 的状态。
-// 若该 run 仍在 activeRun 中则为 running；否则从详情页运行记录里取（遗留的 running 视为异常中断 → fail）。
+// 若该 run 仍在 activeRun 中则按 runStatus 返回 running / queued；
+// 否则从详情页运行记录里取（遗留的 running 视为异常中断 → fail）。
 func (a *App) detailRunStatus(cfgID, runID string) string {
 	if runID == "" {
 		return ""
 	}
 	a.logMu.Lock()
 	activeID := a.activeRun[cfgID]
+	queued := activeID == runID && a.runStatus[runID] == "queued"
 	a.logMu.Unlock()
 	if activeID == runID {
+		if queued {
+			return "queued"
+		}
 		return "running"
 	}
 	for _, r := range a.detail.runs {
@@ -1135,6 +1142,17 @@ func (a *App) detailRunStatus(cfgID, runID string) string {
 		}
 	}
 	return ""
+}
+
+// runDisplayStatus 运行记录展示状态：当前仍在排队中的任务显示 queued，其余沿用落库状态。
+func (a *App) runDisplayStatus(cfgID, runID, stored string) string {
+	a.logMu.Lock()
+	queued := a.activeRun[cfgID] == runID && a.runStatus[runID] == "queued"
+	a.logMu.Unlock()
+	if queued {
+		return "queued"
+	}
+	return stored
 }
 
 // detailTabs 配置页的四个页签：运行 / 配置 / 自动化 / 历史。
@@ -1912,9 +1930,7 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			return
 		}
 
-		// 统计区：概览卡片 + 状态分布条 + 近 14 天频次柱图
-		a.detailStatsRow(c, p, runs)
-		a.detailStatusBar(c, p, runs)
+		// 统计区：只保留近 14 天部署情况
 		a.detailFreqChart(c, p, runs)
 
 		a.runList.FollowEnd = false
@@ -1923,6 +1939,7 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			hosts := parseRunSummary(r.Summary)
 			duration := runDurationText(r.StartedAt, r.FinishedAt)
 			selected := a.detail.histRunID == r.ID
+			runStatus := a.runDisplayStatus(r.ConfigID, r.ID, r.Status)
 			// 外层包裹容器用于在虚拟列表项之间留出间距
 			wrap := ui.Column(c.Key("run-wrap-"+r.ID)).FillWidth().Padding(0, 0, 8, 0)
 			wrap.Children(func() {
@@ -1933,7 +1950,7 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 				card.Children(func() {
 					// 第一行：状态 · 触发 · 编号 · 耗时 · 操作
 					ui.Row(c.Key("run-top-" + r.ID)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						a.statusBadge(c, "run-badge-"+r.ID, r.Status, "")
+						a.statusBadge(c, "run-badge-"+r.ID, runStatus, "")
 						chip(c, "run-trig-"+r.ID, triggerLabel(r.Trigger), p.TextSecondary, p.NeutralSoft, false)
 						ui.Text(c.Key("run-id-"+r.ID), shortID(r.ID)).Font("monospace").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 						ui.Box(c.Key("run-id-sp-" + r.ID)).Grow(1)
@@ -1999,7 +2016,11 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 								}
 							})
 						} else if r.Status == "running" {
-							ui.Text(c.Key("run-local-"+r.ID), "执行中…").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
+							localText := "执行中…"
+							if runStatus == "queued" {
+								localText = "排队等待执行…"
+							}
+							ui.Text(c.Key("run-local-"+r.ID), localText).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 						} else {
 							ui.Text(c.Key("run-local-"+r.ID), "本地构建，无目标主机").FontSize(11.5).TextColor(p.TextMuted).SingleLine()
 						}
@@ -2026,11 +2047,10 @@ func (a *App) detailHistoryTab(c *ui.Context, t *ui.Theme, p appPalette) {
 			status := "success"
 			for _, r := range runs {
 				if r.ID == a.detail.histRunID {
-					status = r.Status
+					status = a.runDisplayStatus(r.ConfigID, r.ID, r.Status)
 					break
 				}
 			}
-			a.detailStageTimeline(c, p, a.detail.histRunID)
 			a.detailHistoryLogPanel(c, t, p, a.detail.histRunID, status)
 		}
 	})

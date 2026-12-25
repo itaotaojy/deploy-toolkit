@@ -1,9 +1,8 @@
-// detail_stats.go 「历史」页签的统计信息：概览卡片、状态分布条、近 14 天部署频次柱图，
-// 以及从运行日志解析阶段起止的阶段时序条。统计范围仅限当前配置的运行记录。
+// detail_stats.go 「历史」页签的统计信息：近 14 天部署情况柱图，
+// 以及运行日志阶段标记解析（供单测/内部统计使用）。统计范围仅限当前配置的运行记录。
 package ui
 
 import (
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -122,114 +121,7 @@ func durationText(d time.Duration, fallback string) string {
 	return strconv.Itoa(int(d.Hours())) + " 小时 " + strconv.Itoa(int(d.Minutes())%60) + " 分"
 }
 
-// ---------- 概览卡片 ----------
-
-// histStatCard 一张概览指标卡：顶部浅色标签，下方加粗数值。
-func histStatCard(c *ui.Context, p appPalette, key, label, value string, valueColor ui.Color) {
-	card := p.card(ui.Column(c.Key(key))).Grow(1).FillWidth().Gap(5).Padding(12, 14)
-	card.Children(func() {
-		ui.Text(c.Key(key+"-label"), label).FontSize(11.5).TextColor(p.TextMuted).SingleLine()
-		ui.Text(c.Key(key+"-value"), value).FontSize(17).Bold().TextColor(valueColor).SingleLine()
-	})
-}
-
-// detailStatsRow 历史页签顶部的概览卡片行：总次数 / 成功率 / 成功 / 失败 / 平均耗时 / 最长耗时。
-func (a *App) detailStatsRow(c *ui.Context, p appPalette, runs []model.DeployRun) {
-	s := summarizeRuns(runs)
-	rate, hasRate := s.successRate()
-	avg := durationText(s.avg, "—")
-	longest := durationText(s.longest, "—")
-
-	rateColor := p.Text
-	if hasRate && s.success < s.fail {
-		rateColor = p.DangerText
-	} else if hasRate {
-		rateColor = p.SuccessText
-	}
-	cards := []struct {
-		key   string
-		label string
-		value string
-		color ui.Color
-	}{
-		{"stat-total", "总次数", strconv.Itoa(s.total), p.Text},
-		{"stat-rate", "成功率", rate, rateColor},
-		{"stat-ok", "成功", strconv.Itoa(s.success), p.SuccessText},
-		{"stat-fail", "失败", strconv.Itoa(s.fail), p.DangerText},
-		{"stat-avg", "平均耗时", avg, p.Text},
-		{"stat-longest", "最长耗时", longest, p.TextSecondary},
-	}
-	// 两行三列，窄窗口下卡片不会被挤压变形。
-	ui.Column(c.Key("hist-stats-col")).FillWidth().Gap(10).Children(func() {
-		for row := 0; row < 2; row++ {
-			ui.Row(c.Key("hist-stats-row-" + strconv.Itoa(row))).FillWidth().Gap(10).Children(func() {
-				for col := 0; col < 3; col++ {
-					idx := row*3 + col
-					if idx >= len(cards) {
-						continue
-					}
-					cd := cards[idx]
-					histStatCard(c, p, cd.key, cd.label, cd.value, cd.color)
-				}
-			})
-		}
-	})
-}
-
-// ---------- 状态分布条 ----------
-
-// detailStatusBar 状态分布堆叠条：按成功 / 失败 / 进行中占比分段着色，下方附图例计数。
-func (a *App) detailStatusBar(c *ui.Context, p appPalette, runs []model.DeployRun) {
-	s := summarizeRuns(runs)
-	if s.total == 0 {
-		return
-	}
-	segs := []statusSeg{
-		{s.success, p.Success},
-		{s.fail, p.Danger},
-		{s.running, p.Accent},
-	}
-
-	ui.Column(c.Key("hist-status-bar")).FillWidth().Gap(6).Children(func() {
-		bar := ui.Row(c.Key("hist-status-track")).FillWidth().Height(10).Radius(999).Background(p.NeutralSoft).Gap(2)
-		bar.Children(func() {
-			for i, sg := range segs {
-				if sg.count == 0 {
-					continue
-				}
-				ratio := float32(sg.count) / float32(s.total)
-				ui.Box(c.Key("hist-status-seg-"+strconv.Itoa(i))).Grow(ratio).Background(sg.color).Radius(999).Tooltip(
-					statusLabelCount(segs, i, s.total))
-			}
-		})
-		// 图例
-		ui.Row(c.Key("hist-status-legend")).Gap(14).AlignItems(ui.Center).Children(func() {
-			legend := func(key string, dot ui.Color, text string) {
-				ui.Row(c.Key(key)).Gap(5).AlignItems(ui.Center).Children(func() {
-					ui.Box(c.Key(key+"-dot")).Size(7, 7).Radius(3.5).Background(dot)
-					ui.Text(c.Key(key+"-txt"), text).FontSize(11).TextColor(p.TextSecondary).SingleLine()
-				})
-			}
-			legend("lg-ok", p.Success, "成功 "+strconv.Itoa(s.success))
-			legend("lg-fail", p.Danger, "失败 "+strconv.Itoa(s.fail))
-			legend("lg-running", p.Accent, "进行中 "+strconv.Itoa(s.running))
-		})
-	})
-}
-
-// statusSeg 状态分布条的一个分段。
-type statusSeg struct {
-	count int
-	color ui.Color
-}
-
-// statusLabelCount 段图例提示文本。
-func statusLabelCount(segs []statusSeg, idx, total int) string {
-	names := []string{"成功", "失败", "进行中"}
-	return names[idx] + " " + strconv.Itoa(segs[idx].count) + " / " + strconv.Itoa(total)
-}
-
-// ---------- 近 14 天部署频次柱图 ----------
+// ---------- 近 14 天部署情况柱图 ----------
 
 // dayBucket 某一天的部署计数。
 type dayBucket struct {
@@ -273,20 +165,31 @@ func freqByDay(runs []model.DeployRun, window int) []dayBucket {
 	return days
 }
 
-// detailFreqChart 近 14 天部署频次柱图：每天一根竖条，条内成功(绿)/失败(红)/进行中(蓝)分段堆叠。
+// detailFreqChart 近 14 天部署情况柱图：每天一根竖条，条内成功(绿)/失败(红)/进行中(蓝)分段堆叠。
 func (a *App) detailFreqChart(c *ui.Context, p appPalette, runs []model.DeployRun) {
 	days := freqByDay(runs, histWindowDays)
-	max := 0
+	max, windowTotal := 0, 0
 	for _, d := range days {
-		if n := d.success + d.fail + d.running; n > max {
+		n := d.success + d.fail + d.running
+		windowTotal += n
+		if n > max {
 			max = n
 		}
 	}
 	ui.Column(c.Key("hist-freq")).FillWidth().Gap(6).Children(func() {
 		ui.Row(c.Key("hist-freq-head")).AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c.Key("hist-freq-title"), "近 "+strconv.Itoa(histWindowDays)+" 天部署频次").FontSize(12.5).TextColor(p.TextSecondary).SingleLine()
+			ui.Text(c.Key("hist-freq-title"), "近 "+strconv.Itoa(histWindowDays)+" 天部署情况").FontSize(12.5).FontWeight(600).TextColor(p.TextSecondary).SingleLine()
 			ui.Box(c.Key("hist-freq-sp")).Grow(1)
-			ui.Text(c.Key("hist-freq-total"), "共 "+strconv.Itoa(len(runs))+" 次").FontSize(11).TextColor(p.TextMuted).SingleLine()
+			legend := func(key string, dot ui.Color, label string) {
+				ui.Row(c.Key(key)).Gap(5).AlignItems(ui.Center).Children(func() {
+					ui.Box(c.Key(key+"-dot")).Size(7, 7).Radius(3.5).Background(dot)
+					ui.Text(c.Key(key+"-txt"), label).FontSize(11).TextColor(p.TextSecondary).SingleLine()
+				})
+			}
+			legend("hf-legend-ok", p.Success, "成功")
+			legend("hf-legend-fail", p.Danger, "失败")
+			legend("hf-legend-run", p.Accent, "进行中")
+			ui.Text(c.Key("hist-freq-total"), "  共 "+strconv.Itoa(windowTotal)+" 次").FontSize(11).TextColor(p.TextMuted).SingleLine()
 		})
 		chart := ui.Row(c.Key("hist-freq-track")).FillWidth().Height(72).Gap(4).AlignItems(ui.End)
 		chart.Children(func() {
@@ -299,22 +202,22 @@ func (a *App) detailFreqChart(c *ui.Context, p appPalette, runs []model.DeployRu
 						h = 8
 					}
 				}
-				col := ui.Column(c.Key("hist-freq-col-"+strconv.Itoa(i))).Grow(1).FillWidth().Gap(3).AlignItems(ui.Center)
+				col := ui.Column(c.Key("hist-freq-col-" + strconv.Itoa(i))).Grow(1).FillWidth().Gap(3).AlignItems(ui.Center)
 				col.Children(func() {
-					bar := ui.Column(c.Key("hist-freq-bar-"+strconv.Itoa(i))).FillWidth().Height(h).Radius(4).Gap(1)
+					bar := ui.Column(c.Key("hist-freq-bar-" + strconv.Itoa(i))).FillWidth().Height(h).Radius(4).Gap(1)
 					bar.Tooltip(d.freqTooltip())
 					if total == 0 {
 						bar.Background(p.NeutralSoft)
 					} else {
 						bar.Children(func() {
 							if d.success > 0 {
-								ui.Box(c.Key("hist-freq-ok-"+strconv.Itoa(i))).Grow(float32(d.success)).FillWidth().Background(p.Success).Radius(2)
+								ui.Box(c.Key("hist-freq-ok-" + strconv.Itoa(i))).Grow(float32(d.success)).FillWidth().Background(p.Success).Radius(2)
 							}
 							if d.fail > 0 {
-								ui.Box(c.Key("hist-freq-fail-"+strconv.Itoa(i))).Grow(float32(d.fail)).FillWidth().Background(p.Danger).Radius(2)
+								ui.Box(c.Key("hist-freq-fail-" + strconv.Itoa(i))).Grow(float32(d.fail)).FillWidth().Background(p.Danger).Radius(2)
 							}
 							if d.running > 0 {
-								ui.Box(c.Key("hist-freq-run-"+strconv.Itoa(i))).Grow(float32(d.running)).FillWidth().Background(p.Accent).Radius(2)
+								ui.Box(c.Key("hist-freq-run-" + strconv.Itoa(i))).Grow(float32(d.running)).FillWidth().Background(p.Accent).Radius(2)
 							}
 						})
 					}
@@ -446,146 +349,3 @@ func parseRunStages(lines []string, date time.Time) []stageSpan {
 	}
 	return spans
 }
-
-// readRunLogLines 读取运行日志文件的全部行（阶段解析需要完整时间戳，读取上限放宽到 8MB）。
-func (a *App) readRunLogLines(runID string) []string {
-	logPath := ""
-	for _, r := range a.detail.runs {
-		if r.ID == runID && r.LogPath != "" {
-			logPath = r.LogPath
-			break
-		}
-	}
-	if logPath == "" {
-		a.mu.Lock()
-		for _, r := range a.runs {
-			if r.ID == runID && r.LogPath != "" {
-				logPath = r.LogPath
-				break
-			}
-		}
-		a.mu.Unlock()
-	}
-	if logPath == "" {
-		logPath = filepath.Join(a.be.Deps.RunsDir, runID+".log")
-	}
-	data, _, err := readFileTail(logPath, 8<<20)
-	if err != nil {
-		return nil
-	}
-	raw := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-	out := make([]string, 0, len(raw))
-	for _, l := range raw {
-		if t := strings.TrimRight(l, "\r"); !isBlankLogLine(t) {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-// stageBarColor 阶段结果 → 色块颜色。
-func stageBarColor(p appPalette, status string) ui.Color {
-	switch status {
-	case "fail":
-		return p.Danger
-	case "success":
-		return p.Success
-	case "running":
-		return p.Accent
-	default:
-		return p.NeutralSoft
-	}
-}
-
-// detailStageTimeline 展开历史运行时的阶段时序条：横向分段，段宽按阶段耗时占比。
-func (a *App) detailStageTimeline(c *ui.Context, p appPalette, runID string) {
-	var rec model.DeployRun
-	find := false
-	for _, r := range a.detail.runs {
-		if r.ID == runID {
-			rec = r
-			find = true
-			break
-		}
-	}
-	if !find {
-		return
-	}
-	date, _ := parseRunTime(rec.StartedAt)
-	if date.IsZero() {
-		date = time.Now()
-	}
-	lines := a.readRunLogLines(runID)
-	spans := parseRunStages(lines, date)
-
-	type timed struct {
-		sp   stageSpan
-		dur  time.Duration
-		used bool
-	}
-	ts := make([]timed, len(spans))
-	var total time.Duration
-	used := 0
-	for i, sp := range spans {
-		if sp.start.IsZero() {
-			ts[i] = timed{sp: sp, used: false}
-			continue
-		}
-		d := sp.end.Sub(sp.start)
-		if d < 0 {
-			d = 0
-		}
-		ts[i] = timed{sp: sp, dur: d, used: true}
-		total += d
-		used++
-	}
-	if used == 0 {
-		return
-	}
-
-	ui.Column(c.Key("hist-stage-timeline")).FillWidth().Gap(6).Children(func() {
-		ui.Row(c.Key("hist-stage-track")).FillWidth().Height(26).Gap(3).AlignItems(ui.Center).Children(func() {
-			for i, t := range ts {
-				if !t.used {
-					continue
-				}
-				ratio := float32(0.15)
-				if total > 0 {
-					ratio = float32(t.dur) / float32(total)
-					if ratio < 0.12 {
-						ratio = 0.12
-					}
-				}
-				seg := ui.Row(c.Key("hist-stage-seg-"+strconv.Itoa(i))).Grow(ratio).Height(20).Radius(6).
-					Background(stageBarColor(p, t.sp.status)).Padding(0, 8).AlignItems(ui.Center).Justify(ui.Center)
-				seg.Tooltip(t.sp.def.label + " · " + durationText(t.dur, "—"))
-				seg.Children(func() {
-					ui.Text(c.Key("hist-stage-txt-"+strconv.Itoa(i)), t.sp.def.label).FontSize(10.5).Bold().
-						TextColor(stageSegText(p, t.sp.status)).SingleLine()
-				})
-			}
-		})
-		// 阶段耗时明细行
-		ui.Row(c.Key("hist-stage-detail")).Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-			for _, t := range ts {
-				if !t.used {
-					continue
-				}
-				ui.Row(c.Key("hist-stage-det-"+t.sp.def.key)).Gap(5).AlignItems(ui.Center).Children(func() {
-					ui.Box(c.Key("hist-stage-dot-"+t.sp.def.key)).Size(6, 6).Radius(3).Background(stageBarColor(p, t.sp.status))
-					ui.Text(c.Key("hist-stage-det-label-"+t.sp.def.key), t.sp.def.label).FontSize(11).TextColor(p.TextSecondary).SingleLine()
-					ui.Text(c.Key("hist-stage-det-dur-"+t.sp.def.key), durationText(t.dur, "—")).FontSize(11).TextColor(p.TextMuted).SingleLine()
-				})
-			}
-		})
-	})
-}
-
-// stageSegText 色块上的文字颜色；中性灰底用次级文字色，其余用白色。
-func stageSegText(p appPalette, status string) ui.Color {
-	if status == "skipped" {
-		return p.TextSecondary
-	}
-	return p.InverseText
-}
-

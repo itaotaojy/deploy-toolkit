@@ -125,7 +125,7 @@ func (a *App) detailStageBar(c *ui.Context, p appPalette) {
 			if len(recCopy) == 0 && status == "success" {
 				dotColor, label, textColor = p.SuccessText, st.label+" ✓", p.TextSecondary
 			}
-			cell := ui.Row(c.Key("run-stage-"+st.key)).AlignItems(ui.Center).Gap(5).Shrink(0)
+			cell := ui.Row(c.Key("run-stage-" + st.key)).AlignItems(ui.Center).Gap(5).Shrink(0)
 			cell.Children(func() {
 				ui.Box(c.Key("run-stage-dot-"+st.key)).Size(6, 6).Radius(3).Background(dotColor)
 				ui.Text(c.Key("run-stage-txt-"+st.key), label).FontSize(12).TextColor(textColor).SingleLine()
@@ -134,6 +134,8 @@ func (a *App) detailStageBar(c *ui.Context, p appPalette) {
 		ui.Box(c.Key("run-stage-sp")).Grow(1)
 		if status == "running" {
 			ui.Text(c.Key("run-stage-live"), "运行中").FontSize(12).TextColor(p.AccentTextSoft)
+		} else if status == "queued" {
+			ui.Text(c.Key("run-stage-live"), "待执行").FontSize(12).TextColor(p.WarningText)
 		}
 	})
 }
@@ -146,20 +148,20 @@ func hasStage(m map[string]int, key string) bool {
 // ---------- 新建配置 3 步向导 ----------
 
 type newConfigWizardState struct {
-	open     bool
-	step     int // 0 选择项目 / 1 添加主机 / 2 确认
-	dir      string
-	name     string
-	remoteDir string
-	startCmd string
-	hostSel  map[string]bool
-	detType  string
-	detLabel string
-	detGoal  string
+	open        bool
+	step        int // 0 选择项目 / 1 添加主机 / 2 确认
+	dir         string
+	name        string
+	remoteDir   string
+	startCmd    string
+	hostSel     map[string]bool
+	detType     string
+	detLabel    string
+	detGoal     string
 	detArtifact string
-	detDir   string
-	detNote  string
-	err      string
+	detDir      string
+	detNote     string
+	err         string
 }
 
 // openNewConfig 打开新建配置 3 步向导（选择项目 → 添加主机 → 确认创建）。

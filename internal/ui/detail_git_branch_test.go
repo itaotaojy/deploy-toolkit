@@ -36,6 +36,20 @@ func initBranchTestRepo(t *testing.T) string {
 	return dir
 }
 
+// waitDetailGitLoaded 等待后台分支读取完成（期间持续处理 UI post 队列）。
+func waitDetailGitLoaded(t *testing.T, app *App) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		app.drain()
+		if !app.detail.gitBranchLoading {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("读取分支超时")
+}
+
 // TestDetailGitBranchLoadAndSwitch 验证详情页加载项目 Git 分支并切换本地分支。
 func TestDetailGitBranchLoadAndSwitch(t *testing.T) {
 	repo := initBranchTestRepo(t)
@@ -45,6 +59,11 @@ func TestDetailGitBranchLoadAndSwitch(t *testing.T) {
 	app.configs[0] = cfg
 	app.store.UpsertConfig(&cfg) // 刷新详情快照时使用同一目录
 	app.openDetail(cfg)
+	// 分支读取必须异步：openDetail 返回时尚未阻塞等待 git 子进程，只标记读取中
+	if !app.detail.gitBranchLoading {
+		t.Fatal("openDetail 应在后台读取分支，不应同步等待")
+	}
+	waitDetailGitLoaded(t, app)
 
 	if !app.detail.gitRepo || app.detail.gitBranch != "main" {
 		t.Fatalf("分支加载异常: repo=%v branch=%q err=%q", app.detail.gitRepo, app.detail.gitBranch, app.detail.gitBranchErr)
@@ -84,6 +103,7 @@ func TestDetailGitBranchNonRepo(t *testing.T) {
 	app.configs[0] = cfg
 	app.store.UpsertConfig(&cfg)
 	app.openDetail(cfg)
+	waitDetailGitLoaded(t, app)
 	if app.detail.gitRepo {
 		t.Fatal("普通目录不应识别为 Git 仓库")
 	}

@@ -329,6 +329,8 @@ func (b *Backend) stopRun(runID string) bool {
 		return true
 	}
 	b.Deps.RemoveStop(runID)
+	// 先把批处理中尚未落盘的日志刷出，保证追加的停止说明排在这些日志之后。
+	b.Deps.FlushLogBatch(runID)
 
 	// 往 run 日志文件追加一行停止说明（文件可能正被流水线持有，用追加模式打开写完即关）。
 	const stopLine = "[STOP] 用户点击停止，任务已中止"
@@ -544,6 +546,7 @@ func (b *Backend) startBuildOnly(config *model.DeployConfig, opts buildOnlyOpts)
 	b.mu.Lock()
 	b.buildLog[runID] = f
 	b.mu.Unlock()
+	b.Deps.RegisterLogBatch(runID, f)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	b.Deps.RegisterStop(runID, cancel)
@@ -552,6 +555,23 @@ func (b *Backend) startBuildOnly(config *model.DeployConfig, opts buildOnlyOpts)
 		defer cancel()
 		defer b.Deps.RemoveStop(runID)
 		defer b.closeBuildLog(runID)
+		// LIFO：先刷出并关闭日志批处理器，再关闭日志文件。
+		defer b.Deps.CloseLogBatch(runID)
+
+		// 全局构建并发闸门（与部署流水线共用）：超过上限的构建先排队，等前面构建结束后自动开始。
+		releaseSlot, acquired := b.Deps.TryAcquireBuildSlot()
+		if !acquired {
+			b.writeBuildLine(runID, f, fmt.Sprintf("[BUILD] 当前已有 %d 个构建任务在运行，本次已进入排队，等待空闲后自动开始…", pipeline.MaxConcurrentBuilds), events.LevelInfo)
+			if opts.uiToasts {
+				b.Deps.Evt <- events.Toast{OK: true, Message: "构建任务较多，已进入排队队列"}
+			}
+			releaseSlot, acquired = b.Deps.WaitBuildSlotQueued(ctx, runID, config.ID)
+			if !acquired {
+				// 排队期间被用户停止（stopRun 已提前落库并发出结束事件），这里只做资源清理。
+				return
+			}
+		}
+		defer releaseSlot()
 
 		label := ""
 		if opts.forceClean {
@@ -646,12 +666,16 @@ func (b *Backend) startBuildOnly(config *model.DeployConfig, opts buildOnlyOpts)
 		if runErr != nil {
 			result = runErr.Error()
 			b.writeBuildLine(runID, f, "[BUILD] [ERROR] 构建失败: "+runErr.Error(), events.LevelError)
+			b.Deps.CloseLogBatch(runID)
+			b.closeBuildLog(runID)
 			_ = b.Deps.Store.FinishRun(runID, false, "[]")
 			if opts.uiToasts {
 				b.Deps.Evt <- events.Toast{OK: false, Message: "构建失败: " + runErr.Error()}
 			}
 			b.notifyBuildResult(config, runID, logPath, trigger, false, runErr.Error())
 		} else {
+			b.Deps.CloseLogBatch(runID)
+			b.closeBuildLog(runID)
 			_ = b.Deps.Store.FinishRun(runID, true, "[]")
 			if opts.uiToasts {
 				b.Deps.Evt <- events.Toast{OK: true, Message: "构建成功"}
@@ -662,6 +686,7 @@ func (b *Backend) startBuildOnly(config *model.DeployConfig, opts buildOnlyOpts)
 		if strings.HasSuffix(opts.trigger, "_bot") && b.Deps.OnRunFinished != nil {
 			b.Deps.OnRunFinished(runID, ok, config, result)
 		}
+		b.Deps.FlushLogBatch(runID)
 		b.Deps.Evt <- events.DeployFinished{RunID: runID, OK: ok}
 	}()
 	return runID, nil
@@ -904,16 +929,20 @@ func (b *Backend) settingBool(key string, def bool) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// writeBuildLine 把仅打包日志同时推送到 UI 事件通道和日志文件。
+// writeBuildLine 把仅打包日志推送到 UI 事件通道和日志文件（有批处理器时合并批量写出）。
 func (b *Backend) writeBuildLine(runID string, f *os.File, line string, level events.LogLevel) {
 	// 纯空白行直接丢弃，避免构建工具刷空行导致界面/日志文件暴涨。
 	if strings.TrimSpace(line) == "" {
 		return
 	}
+	if b.Deps.AddLogLine(runID, line, level) {
+		return
+	}
 	b.Deps.Evt <- events.DeployLog{RunID: runID, Line: line, Level: level}
 	if f != nil {
+		// 不逐行 f.Sync()：os.File 写本身直达系统页缓存，其他进程/界面读取立即可见；
+		// 逐行 fsync 在大量构建日志下会带来明显 I/O 与 CPU 开销。
 		fmt.Fprintf(f, "[%s] %s\n", fmtTime(), line)
-		_ = f.Sync()
 	}
 }
 
